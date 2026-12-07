@@ -137,6 +137,15 @@ static void ssp_write(void *opaque, hwaddr off, uint64_t value, unsigned size)
     case 0x00:
         if (v & 0xc) {                  /* flush FIFOs */
             s->rx_len = s->rx_pos = 0;
+            if (!s->busy) {
+                s->tx_len = 0;
+            }
+        }
+        break;
+    case 0x0c:
+        if ((v & 2) && !s->busy) {      /* CS high: end polled xfer */
+            s->tx_len = 0;
+            s->rx_len = s->rx_pos = 0;
         }
         break;
     case 0x04:
@@ -159,6 +168,19 @@ static void ssp_write(void *opaque, hwaddr off, uint64_t value, unsigned size)
                 timer_mod_ns(s->xfer_timer,
                              qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
                              SSP_XFER_NS);
+            }
+        } else if (!s->busy && !(s->regs[0x0c / 4] & 2) &&
+                   s->tx_len < SSP_MAX_XFER) {
+            /* Polled byte-by-byte SPI0 transfer (XNU N31Peripherals) */
+            s->tx[s->tx_len++] = v;
+            if (s->rx_len < s->tx_len) {
+                s->rx[s->rx_len++] = 0;
+            }
+            if (s->tx_len == 5 && (s->tx[0] == 0x6c || s->tx[0] == 0x6d) &&
+                !(s->tx[0] == 0x6c && (s->tx[2] & 0x80) && s->tx[3])) {
+                s->tx_want = 5;
+                codec_xfer(s);
+                s->rx_pos = 4;
             }
         }
         break;
@@ -207,6 +229,8 @@ void nano7_codec_attach(MemoryRegion *parent, hwaddr base, qemu_irq irq)
     Nano7CodecState *s = g_new0(Nano7CodecState, 1);
 
     s->irq = irq;
+    s->creg[0x0000] = 0x42;
+    s->creg[0x0001] = 0x81;
     s->xfer_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, ssp_xfer_done, s);
     nano7_clock_track(s->xfer_timer, false);
     vmstate_register_any(NULL, &vmstate_codec, s);

@@ -1,0 +1,111 @@
+diff --git a/xnu/bsd/dev/arm/unix_syscalls.c b/xnu/bsd/dev/arm/unix_syscalls.c
+index b2e29c0..26df801 100644
+--- a/xnu/bsd/dev/arm/unix_syscalls.c
++++ b/xnu/bsd/dev/arm/unix_syscalls.c
+@@ -533,6 +533,31 @@ void unix_syscall(arm_saved_state_t * state)
+         }
+     }
+ 
++#if defined(BOARD_CONFIG_S5L8740_N31)
++    /* n31_sctrace=1: trace every BSD syscall of the first few processes (launchd diagnosis). */
++    {
++        static int n31_sc_enabled = -1;
++        static unsigned int n31_sc_count[8];
++        static unsigned int n31_sc_tid[8];
++        if (n31_sc_enabled < 0) {
++            int v = 0;
++            n31_sc_enabled = PE_parse_boot_argn("n31_sctrace", &v, sizeof(v)) ? v : 0;
++        }
++        if (n31_sc_enabled > 0 && p->p_pid > 0 && p->p_pid < 8 &&
++            n31_sc_count[p->p_pid] < (unsigned int)n31_sc_enabled) {
++            unsigned int tid = (unsigned int)thread_tid(thread);
++            unsigned int idx = ++n31_sc_count[p->p_pid];
++            unsigned int tididx = p->p_pid;
++            (void)tididx;
++            printf("N31-SC %u p%d t%x %u %s a=%x,%x,%x,%x\n", idx, p->p_pid, tid, code,
++                   syscallnames[code >= NUM_SYSENT ? 63 : code],
++                   (unsigned)uthread->uu_arg[0], (unsigned)uthread->uu_arg[1],
++                   (unsigned)uthread->uu_arg[2], (unsigned)uthread->uu_arg[3]);
++            /* remember tid for return-side correlation */
++            if (tididx < 8) n31_sc_tid[tididx] = tid;
++        }
++    }
++#endif
+ #if IOS7_COMPAT_PLATFORM
+     int lab_psynch_argument_error = 0;
+     if (!shift_args && (code == 303 || code == 304 || code == 305) &&
+@@ -973,6 +998,16 @@ void unix_syscall(arm_saved_state_t * state)
+ #if defined(BOARD_CONFIG_QSD8250_LEO)
+     ios7leo_frontier_bsd_return(state,error);
+ #endif
++#if defined(BOARD_CONFIG_S5L8740_N31)
++    {
++        extern int n31_sctrace_enabled(void);
++        if (n31_sctrace_enabled() && p->p_pid > 0 && p->p_pid < 8) {
++            printf("N31-SR p%d t%x %u e=%d r=%x,%x\n", p->p_pid,
++                   (unsigned)thread_tid(thread), code, error,
++                   (unsigned)uthread->uu_rval[0], (unsigned)uthread->uu_rval[1]);
++        }
++    }
++#endif
+ #if defined(BOARD_CONFIG_S5L8740_N31)
+     {
+         extern int n31_debug_enabled(void);
+diff --git a/xnu/bsd/kern/pthread_synch.c b/xnu/bsd/kern/pthread_synch.c
+index 564b1ce..eedc215 100644
+--- a/xnu/bsd/kern/pthread_synch.c
++++ b/xnu/bsd/kern/pthread_synch.c
+@@ -1292,6 +1292,17 @@ out:
+ int
+ workq_kernreturn(struct proc *p, struct workq_kernreturn_args  *uap, __unused int32_t *retval)
+ {
++#if defined(BOARD_CONFIG_S5L8740_N31)
++	{
++		extern int n31_sctrace_enabled(void);
++		if (n31_sctrace_enabled()) {
++			printf("N31-WQ p%d t%x workq_kernreturn opt=%x item=%x prio=%x aff=%x\n",
++			       p->p_pid, (unsigned)thread_tid(current_thread()),
++			       (unsigned)uap->options, (unsigned)uap->item,
++			       (unsigned)uap->prio, (unsigned)uap->affinity);
++		}
++	}
++#endif
+         struct workqueue *wq;
+ 	int error	= 0;
+ 
+@@ -1548,7 +1559,17 @@ workq_kernreturn(struct proc *p, struct workq_kernreturn_args  *uap, __unused in
+ 			error = EINVAL;
+ 			break;
+ 	}
+-	return (error);
++#if defined(BOARD_CONFIG_S5L8740_N31)
++	{
++		extern int n31_sctrace_enabled(void);
++		if (n31_sctrace_enabled()) {
++			printf("N31-WQR p%d t%x workq_kernreturn -> e=%d r=%x\n", p->p_pid,
++			       (unsigned)thread_tid(current_thread()), error,
++			       (unsigned)(*retval));
++		}
++	}
++#endif
++		return (error);
+ }
+ 
+ /*
+@@ -2856,3 +2877,16 @@ pthread_init(void)
+ 	psynch_zoneinit();
+ #endif /* PSYNCH */
+ }
++
++#if defined(BOARD_CONFIG_S5L8740_N31)
++#include <pexpert/pexpert.h>
++int n31_sctrace_enabled(void)
++{
++	static int cached = -1;
++	if (cached < 0) {
++		int v = 0;
++		cached = PE_parse_boot_argn("n31_sctrace", &v, sizeof(v)) ? (v != 0) : 0;
++	}
++	return cached;
++}
++#endif

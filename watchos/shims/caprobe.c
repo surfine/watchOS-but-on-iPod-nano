@@ -1,0 +1,1297 @@
+typedef unsigned long size_t;
+typedef unsigned int uint32_t;
+typedef int int32_t;
+extern void *dlopen(const char *, int);
+extern void *dlsym(void *, const char *);
+
+static int (*p_open)(const char *, int, int);
+static long (*p_read)(int, void *, size_t);
+static long (*p_write)(int, const void *, size_t);
+static int (*p_close)(int);
+static unsigned int (*p_sleep)(unsigned int);
+static int (*p_usleep)(unsigned int);
+static uint32_t (*p_IOHIDEventGetType)(void *);
+static long (*p_IOHIDEventGetIntegerValue)(void *, uint32_t);
+static float (*p_IOHIDEventGetFloatValue)(void *, uint32_t);
+static void *(*p_IOHIDEventGetChildren)(void *);
+static long (*p_CFArrayGetCount)(void *);
+static void *(*p_CFArrayGetValueAtIndex)(void *, long);
+static void (*p_CFRelease)(void *);
+static int (*p_pthread_create)(void *, const void *, void *(*)(void *), void *);
+static void (*p_dispatch_async_f)(void *, void *, void (*)(void *));
+static void *p_main_q;
+static int (*p_posix_spawn)(int *, const char *, const void *, const void *, char *const[], char *const[]);
+
+static void *(*p_objc_getClass)(const char *);
+static void *(*p_sel_registerName)(const char *);
+static void *(*p_class_getInstanceMethod)(void *, void *);
+static void *(*p_method_getImplementation)(void *);
+static void *(*p_method_setImplementation)(void *, void *);
+static void *(*p_objc_msgSend)(void *, void *, ...);
+static const char *(*p_object_getClassName)(void *);
+
+static void *(*p_IOSurfaceCreate)(void *);
+static void *(*p_IOSurfaceLookup)(uint32_t);
+static int (*p_IOSurfaceLock)(void *, uint32_t, uint32_t *);
+static int (*p_IOSurfaceUnlock)(void *, uint32_t, uint32_t *);
+static void *(*p_IOSurfaceGetBaseAddress)(void *);
+static uint32_t (*p_IOSurfaceGetID)(void *);
+
+static void *(*p_CGColorSpaceCreateDeviceRGB)(void);
+static void *(*p_CGBitmapContextCreate)(void *, size_t, size_t, size_t, size_t, void *, uint32_t);
+static void (*p_CGContextSaveGState)(void *);
+static void (*p_CGContextRestoreGState)(void *);
+static void (*p_CGContextTranslateCTM)(void *, float, float);
+static void (*p_CGContextScaleCTM)(void *, float, float);
+static void (*p_UIGraphicsPushContext)(void *);
+static void (*p_UIGraphicsPopContext)(void);
+
+#define O_RDONLY 0
+#define O_WRONLY 1
+#define O_CREAT 0x0200
+#define O_TRUNC 0x0400
+#define O_APPEND 0x0008
+
+typedef struct { float x, y; } mypt;
+typedef struct { float x, y, w, h; } cg_rect;
+
+static void (*p_CGContextDrawImage)(void *, cg_rect, void *);
+static void *(*p_CGBitmapContextCreateImage)(void *);
+static void (*p_CGContextRelease)(void *);
+static void (*p_CGColorSpaceRelease)(void *);
+static void (*p_CGImageRelease)(void *);
+
+static int fd = -1;
+static int fd_con = -1;
+static char lbuf[200];
+
+static int streq(const char *a, const char *b)
+{
+    if (!a || !b) return 0;
+    while (*a && *b) {
+        if (*a != *b) return 0;
+        a++; b++;
+    }
+    return (*a == 0 && *b == 0);
+}
+
+static int appc(char *d, int n, const char *s)
+{
+    while (s && *s && n < 190) d[n++] = *s++;
+    return n;
+}
+
+static void emit(int n)
+{
+    if (fd >= 0) p_write(fd, lbuf, (size_t)n);
+    if (fd_con >= 0) p_write(fd_con, lbuf, (size_t)n);
+}
+
+static void log1(const char *a)
+{
+    int n = appc(lbuf, 0, a);
+    lbuf[n++] = '\n';
+    emit(n);
+}
+
+static void log_s(const char *a, const char *b)
+{
+    int n = appc(lbuf, 0, a);
+    n = appc(lbuf, n, b ? b : "(null)");
+    lbuf[n++] = '\n';
+    emit(n);
+}
+
+static void log2(const char *a, unsigned int v)
+{
+    int i, n = appc(lbuf, 0, a);
+    lbuf[n++] = '0'; lbuf[n++] = 'x';
+    for (i = 7; i >= 0; i--) {
+        unsigned int nib = (v >> (i * 4)) & 15;
+        lbuf[n++] = (char)(nib < 10 ? '0' + nib : 'a' + nib - 10);
+    }
+    lbuf[n++] = '\n';
+    emit(n);
+}
+
+static void *nsstr(const char *s)
+{
+    void *cls = p_objc_getClass("NSString");
+    return p_objc_msgSend(cls, p_sel_registerName("stringWithUTF8String:"), s);
+}
+
+static void *nsnum(int v)
+{
+    void *cls = p_objc_getClass("NSNumber");
+    return p_objc_msgSend(cls, p_sel_registerName("numberWithInt:"), v);
+}
+
+struct icon_map_entry {
+    const char *bid;
+    const char *path;
+};
+
+static const struct icon_map_entry g_app_icons[] = {
+    {"com.apple.ActivityMonitorApp", "/Applications/ActivityMonitorApp.app/Activity88@2x.png"},
+    {"com.apple.MobileSMS", "/Applications/MobileSMS.app/Messages88.png"},
+    {"com.apple.NanoAlarm", "/Applications/NanoAlarm.app/icon_alarm_app_launcher_88px@2x.png"},
+    {"com.apple.NanoCalendar", "/Applications/NanoCalendar.app/AppIcon-88@2x.png"},
+    {"com.apple.NanoCamera", "/Applications/NanoCamera.app/AppIcon-88@2x.png"},
+    {"com.apple.NanoMail", "/Applications/NanoMail.app/Mail88@2x.png"},
+    {"com.apple.NanoMaps", "/Applications/NanoMaps.app/Maps88.png"},
+    {"com.apple.NanoMusic", "/Applications/NanoMusic.app/AppIcon-88@2x.png"},
+    {"com.apple.NanoPassbook", "/Applications/NanoPassbook.app/AppIcon-88@2x.png"},
+    {"com.apple.NanoPhone", "/Applications/NanoPhone.app/Phone88.png"},
+    {"com.apple.NanoPhotos", "/Applications/NanoPhotos.app/Icon-longlook-88h@2x.png"},
+    {"com.apple.NanoRemote", "/Applications/NanoRemote.app/AppIcon-88x88@2x.png"},
+    {"com.apple.NanoSettings", "/Applications/NanoSettings.app/settings_88x88@2x.png"},
+    {"com.apple.NanoStopwatch", "/Applications/NanoStopwatch.app/AppIcon24x24@2x.png"},
+    {"com.apple.private.NanoTimer", "/Applications/NanoTimer.app/AppIcon24x24@2x.png"},
+    {"com.apple.weather.watchapp", "/Applications/NanoWeather.app/AppIcon24x24@2x.png"},
+    {"com.apple.NanoWorldClock", "/Applications/NanoWorldClock.app/icon_worldclock_88px.png"},
+    {"com.apple.SessionTrackerApp", "/Applications/SessionTrackerApp.app/Workout88@2x.png"},
+    {"com.apple.stocks.watchapp", "/Applications/Stocks.app/AppIcon24x24@2x.png"}
+};
+#define NUM_APP_ICONS 19
+
+static int lookup_icon_slot(const char *bid)
+{
+    for (int i = 0; i < NUM_APP_ICONS; i++) {
+        if (streq(bid, g_app_icons[i].bid)) return i;
+    }
+    return -1;
+}
+
+static uint32_t g_icon_pool[24][44 * 44];
+static void *g_circ_icons[NUM_APP_ICONS];
+
+static void *make_circular_icon(void *imgCls, void *img, int slot)
+{
+    if (!img || slot < 0 || slot >= 24) return img;
+    if (!p_CGColorSpaceCreateDeviceRGB || !p_CGBitmapContextCreate ||
+        !p_CGContextDrawImage || !p_CGBitmapContextCreateImage) {
+        return img;
+    }
+    void *cgImg = p_objc_msgSend(img, p_sel_registerName("CGImage"));
+    if (!cgImg) return img;
+
+    uint32_t *buf = g_icon_pool[slot];
+    volatile uint32_t *vp = buf;
+    for (int i = 0; i < 44 * 44; i++) vp[i] = 0x00000000u;
+
+    void *cs = p_CGColorSpaceCreateDeviceRGB();
+    if (!cs) return img;
+    void *ctx = p_CGBitmapContextCreate(buf, 44, 44, 8, 44 * 4, cs, 0x2002);
+    if (!ctx) {
+        if (p_CGColorSpaceRelease) p_CGColorSpaceRelease(cs);
+        return img;
+    }
+    cg_rect r = {6.0f, 6.0f, 32.0f, 32.0f};
+    ((void (*)(void *, cg_rect, void *))p_CGContextDrawImage)(ctx, r, cgImg);
+
+    for (int y = 0; y < 44; y++) {
+        float dy = (float)y - 21.5f;
+        for (int x = 0; x < 44; x++) {
+            float dx = (float)x - 21.5f;
+            if (dx * dx + dy * dy > 15.5f * 15.5f) {
+                buf[y * 44 + x] = 0x00000000u;
+            }
+        }
+    }
+
+    void *out_cg = p_CGBitmapContextCreateImage(ctx);
+    if (p_CGContextRelease) p_CGContextRelease(ctx);
+    if (p_CGColorSpaceRelease) p_CGColorSpaceRelease(cs);
+    if (!out_cg) return img;
+
+    void *out_img = p_objc_msgSend(imgCls, p_sel_registerName("imageWithCGImage:"), out_cg);
+    if (p_CGImageRelease) p_CGImageRelease(out_cg);
+    return out_img ? out_img : img;
+}
+
+static void *g_mvc = 0;
+static void *g_surf = 0;
+static void *g_ctx = 0;
+static uint32_t *g_base = 0;
+static int g_setup_done = 0;
+static int g_in_clock_mode = 0;
+static void *g_clock_vc = 0;
+static int g_worker_started = 0;
+static int g_tick = 0;
+static int g_launched_app = 0;
+static uint32_t g_last_nonblack = 0;
+static int g_is_carousel = 0;
+static int g_using_shared_surf = 0;
+
+static unsigned int (*orig_handleHID)(void *, void *, void *);
+static void (*orig_viewDidAppear)(void *, void *, int);
+static void (*orig_tappedIcon)(void *, void *, void *);
+static void (*orig_sendEvent)(void *, void *, void *);
+
+static uint32_t g_attached_sid = 0;
+static int g_post_exit_recreate = 0;
+
+static void ensure_surface(void)
+{
+    if (g_ctx || !p_IOSurfaceCreate || !p_CGBitmapContextCreate) return;
+    if (!g_is_carousel && p_IOSurfaceLookup && p_open && p_read && p_close) {
+        int sf = p_open("/tmp/n31_surfid.bin", O_RDONLY, 0);
+        if (sf >= 0) {
+            uint32_t sid = 0;
+            long sr = p_read(sf, &sid, sizeof(sid));
+            p_close(sf);
+            if (sr == (long)sizeof(sid) && sid != 0) {
+                g_surf = p_IOSurfaceLookup(sid);
+                if (g_surf) {
+                    g_using_shared_surf = 1;
+                    g_attached_sid = sid;
+                    log2("[CAP] attached shared IOSurface ID=", sid);
+                }
+            }
+        }
+    }
+    if (!g_surf) {
+        void *dict = p_objc_msgSend(p_objc_getClass("NSMutableDictionary"), p_sel_registerName("dictionary"));
+        p_objc_msgSend(dict, p_sel_registerName("setObject:forKey:"), nsnum(240), nsstr("IOSurfaceWidth"));
+        p_objc_msgSend(dict, p_sel_registerName("setObject:forKey:"), nsnum(432), nsstr("IOSurfaceHeight"));
+        p_objc_msgSend(dict, p_sel_registerName("setObject:forKey:"), nsnum(4), nsstr("IOSurfaceBytesPerElement"));
+        p_objc_msgSend(dict, p_sel_registerName("setObject:forKey:"), nsnum(960), nsstr("IOSurfaceBytesPerRow"));
+        p_objc_msgSend(dict, p_sel_registerName("setObject:forKey:"), nsnum(414720), nsstr("IOSurfaceAllocSize"));
+        p_objc_msgSend(dict, p_sel_registerName("setObject:forKey:"), nsnum(0x42475241), nsstr("IOSurfacePixelFormat"));
+        p_objc_msgSend(dict, p_sel_registerName("setObject:forKey:"), nsnum(1), nsstr("IOSurfaceIsGlobal"));
+        g_surf = p_IOSurfaceCreate(dict);
+        log2("[CAP] created IOSurface=", (unsigned)g_surf);
+        if (!g_surf) return;
+        if (p_IOSurfaceGetID) {
+            uint32_t sid = p_IOSurfaceGetID(g_surf);
+            log2("[CAP] IOSurface ID=", sid);
+            if (g_is_carousel && sid != 0 && p_open && p_write && p_close) {
+                int sf = p_open("/tmp/n31_surfid.bin", O_WRONLY | O_CREAT | O_TRUNC, 0666);
+                if (sf >= 0) {
+                    p_write(sf, &sid, sizeof(sid));
+                    p_close(sf);
+                }
+            }
+        }
+    }
+    if (p_IOSurfaceLock) p_IOSurfaceLock(g_surf, 0, 0);
+    g_base = p_IOSurfaceGetBaseAddress ? (uint32_t *)p_IOSurfaceGetBaseAddress(g_surf) : 0;
+    if (g_base) {
+        void *cs = p_CGColorSpaceCreateDeviceRGB();
+        g_ctx = p_CGBitmapContextCreate(g_base, 240, 432, 8, 960, cs, 0x2002);
+        log2("[CAP] CGBitmapContext=", (unsigned)g_ctx);
+    }
+    if (p_IOSurfaceUnlock) p_IOSurfaceUnlock(g_surf, 0, 0);
+}
+
+static void recreate_surface(void)
+{
+    if (!g_is_carousel) return;
+    if (g_ctx && p_CGContextRelease) { p_CGContextRelease(g_ctx); g_ctx = 0; }
+    if (g_surf && p_CFRelease) { p_CFRelease(g_surf); g_surf = 0; }
+    g_base = 0;
+    ensure_surface();
+}
+
+static void sync_shared_surface(void)
+{
+    if (g_is_carousel || !p_open || !p_read || !p_close) return;
+    int sf = p_open("/tmp/n31_surfid.bin", O_RDONLY, 0);
+    if (sf < 0) return;
+    uint32_t sid = 0;
+    long sr = p_read(sf, &sid, sizeof(sid));
+    p_close(sf);
+    if (sr == (long)sizeof(sid) && sid != 0 && sid != g_attached_sid) {
+        if (g_ctx && p_CGContextRelease) { p_CGContextRelease(g_ctx); g_ctx = 0; }
+        if (g_surf && p_CFRelease) { p_CFRelease(g_surf); g_surf = 0; }
+        g_base = 0;
+        g_attached_sid = 0;
+    }
+}
+
+static void render_window_to_surface(void *win)
+{
+    ensure_surface();
+    if (!g_ctx || !g_base || !win) return;
+    if (p_IOSurfaceLock) p_IOSurfaceLock(g_surf, 0, 0);
+    volatile uint32_t *vp = g_base;
+    for (int i = 0; i < 240 * 432; i++) vp[i] = 0xff010101u;
+    p_CGContextSaveGState(g_ctx);
+    p_CGContextTranslateCTM(g_ctx, 0.0f, 432.0f);
+    p_CGContextScaleCTM(g_ctx, 1.0f, -1.0f);
+    if (p_UIGraphicsPushContext) p_UIGraphicsPushContext(g_ctx);
+    void *layer = p_objc_msgSend(win, p_sel_registerName("layer"));
+    if (layer) {
+        p_objc_msgSend(layer, p_sel_registerName("renderInContext:"), g_ctx);
+    }
+    if (p_UIGraphicsPopContext) p_UIGraphicsPopContext();
+    p_CGContextRestoreGState(g_ctx);
+
+    uint32_t nonblack = 0;
+    for (int i = 0; i < 240 * 432; i += 64) {
+        if ((g_base[i] & 0x00ffffffu) != 0x00010101u) nonblack++;
+    }
+    if (nonblack > 0) g_base[27 * 240 + 15] |= 0x00010101u;
+    if (p_IOSurfaceUnlock) p_IOSurfaceUnlock(g_surf, 0, 0);
+
+    static int rcnt = 0;
+    g_last_nonblack = nonblack;
+    rcnt++;
+    if (rcnt <= 20) log2("[CAP] rendered frame nonblack=", nonblack);
+}
+
+static void clear_surface_black(void)
+{
+    if (!g_surf || !g_base) return;
+    if (p_IOSurfaceLock) p_IOSurfaceLock(g_surf, 0, 0);
+    volatile uint32_t *vp = g_base;
+    for (int i = 0; i < 240 * 432; i++) vp[i] = 0xff000000u;
+    if (p_IOSurfaceUnlock) p_IOSurfaceUnlock(g_surf, 0, 0);
+}
+
+static unsigned int hook_allowAppLaunch(void *self, void *cmd)
+{
+    (void)self;
+    (void)cmd;
+    return 1;
+}
+
+static unsigned int hook_launchableDuringSetup(void *self, void *cmd)
+{
+    (void)self;
+    (void)cmd;
+    return 1;
+}
+
+static unsigned int hook_canLaunchApp(void *self, void *cmd, void *app, int bg, void *url, void **err)
+{
+    (void)self; (void)cmd; (void)bg; (void)url;
+    void *bid = app ? p_objc_msgSend(app, p_sel_registerName("bundleIdentifier")) : 0;
+    const char *cbid = bid ? (const char *)p_objc_msgSend(bid, p_sel_registerName("UTF8String")) : 0;
+    if (cbid && streq(cbid, "com.apple.nanobuddy")) {
+        return 0;
+    }
+    if (err) *err = 0;
+    return 1;
+}
+
+static uint32_t g_fg_seq = 0;
+static void write_fg_touch(uint32_t seq, int x, int y, uint32_t touch);
+static void enter_clock_mode(void);
+
+static void hook_tappedIcon(void *self, void *cmd, void *bid)
+{
+    (void)cmd;
+    const char *cbid = bid ? (const char *)p_objc_msgSend(bid, p_sel_registerName("UTF8String")) : 0;
+    log_s("[CAP] TAPPED ICON bid=", cbid);
+    if (cbid && streq(cbid, "com.apple.clock")) {
+        enter_clock_mode();
+        return;
+    }
+    write_fg_touch(0, 0, 0, 0);
+    void *amCls = p_objc_getClass("IOSSHLApplicationsManager");
+    void *am = amCls ? p_objc_msgSend(amCls, p_sel_registerName("sharedInstance")) : 0;
+    void *app = (am && bid) ? p_objc_msgSend(am, p_sel_registerName("applicationWithBundleIdentifier:"), bid) : 0;
+    void *wsCls = p_objc_getClass("IOSSHLMainWorkspace");
+    void *ws = wsCls ? p_objc_msgSend(wsCls, p_sel_registerName("sharedInstance")) : 0;
+    if (ws && app) {
+        unsigned int ok = (unsigned int)p_objc_msgSend(ws, p_sel_registerName("activateApplication:"), app);
+        log2("[CAP] tap activate ok=", ok);
+        if (ok) return;
+    }
+    if (orig_tappedIcon) orig_tappedIcon(self, cmd, bid);
+}
+
+static void populate_icons(void *lvc, void *lview, int verbose)
+{
+    if (!lvc || !lview) return;
+    void *subs = p_objc_msgSend(lview, p_sel_registerName("subviews"));
+    unsigned int scnt = subs ? (unsigned int)p_objc_msgSend(subs, p_sel_registerName("count")) : 0;
+    if (scnt == 0) return;
+    void *s0 = p_objc_msgSend(subs, p_sel_registerName("objectAtIndex:"), 0);
+    void *s0subs = p_objc_msgSend(s0, p_sel_registerName("subviews"));
+    unsigned int s0cnt = s0subs ? (unsigned int)p_objc_msgSend(s0subs, p_sel_registerName("count")) : 0;
+    void *c = s0cnt > 0 ? p_objc_msgSend(s0subs, p_sel_registerName("objectAtIndex:"), 0) : 0;
+    void *csubs = c ? p_objc_msgSend(c, p_sel_registerName("subviews")) : 0;
+    unsigned int ccnt = csubs ? (unsigned int)p_objc_msgSend(csubs, p_sel_registerName("count")) : 0;
+
+    if (ccnt <= 1) {
+        void *ig = p_objc_msgSend(lvc, p_sel_registerName("valueForKey:"), nsstr("_iconGraph"));
+        void *ips = p_objc_msgSend(lvc, p_sel_registerName("valueForKey:"), nsstr("_iconPositionsStore"));
+        if (ig) {
+            for (int i = 0; i < NUM_APP_ICONS; i++) {
+                p_objc_msgSend(ig, p_sel_registerName("addNodeWithBundleIdentifier:"), nsstr(g_app_icons[i].bid));
+            }
+            if (ips) p_objc_msgSend(lvc, p_sel_registerName("store:updatedIconGraph:"), ips, ig);
+        }
+        p_objc_msgSend(s0, p_sel_registerName("loadIconViews"));
+        s0subs = p_objc_msgSend(s0, p_sel_registerName("subviews"));
+        s0cnt = s0subs ? (unsigned int)p_objc_msgSend(s0subs, p_sel_registerName("count")) : 0;
+        c = s0cnt > 0 ? p_objc_msgSend(s0subs, p_sel_registerName("objectAtIndex:"), 0) : 0;
+        csubs = c ? p_objc_msgSend(c, p_sel_registerName("subviews")) : 0;
+        ccnt = csubs ? (unsigned int)p_objc_msgSend(csubs, p_sel_registerName("count")) : 0;
+    }
+
+    if (ccnt > 0) {
+        void *imgCls = p_objc_getClass("UIImage");
+        unsigned int pop_cnt = 0;
+        unsigned int log_idx = 0;
+        for (unsigned int i = 0; i < ccnt; i++) {
+            void *ic = p_objc_msgSend(csubs, p_sel_registerName("objectAtIndex:"), i);
+            const char *cn = p_object_getClassName ? p_object_getClassName(ic) : 0;
+            if (streq(cn, "CSLUIApplicationIconView") && imgCls) {
+                void *node = p_objc_msgSend(ic, p_sel_registerName("node"));
+                void *bid = node ? p_objc_msgSend(node, p_sel_registerName("bundleIdentifier")) : 0;
+                const char *cbid = bid ? (const char *)p_objc_msgSend(bid, p_sel_registerName("UTF8String")) : 0;
+                int slot = lookup_icon_slot(cbid);
+                void *img = 0;
+                if (slot >= 0) {
+                    if (!g_circ_icons[slot]) {
+                        void *raw = p_objc_msgSend(imgCls, p_sel_registerName("imageWithContentsOfFile:"), nsstr(g_app_icons[slot].path));
+                        void *circ = make_circular_icon(imgCls, raw, slot);
+                        if (circ) g_circ_icons[slot] = p_objc_msgSend(circ, p_sel_registerName("retain"));
+                    }
+                    img = g_circ_icons[slot];
+                }
+                if (img) {
+                    p_objc_msgSend(ic, p_sel_registerName("setIcon:"), img);
+                    pop_cnt++;
+                }
+                p_objc_msgSend(ic, p_sel_registerName("setHidden:"), 0);
+                ((void (*)(void *, void *, float))p_objc_msgSend)(ic, p_sel_registerName("setAlpha:"), 1.0f);
+                if (verbose && log_idx < 3) {
+                    log_idx++;
+                    mypt pt = ((mypt (*)(void *, void *))p_objc_msgSend)(ic, p_sel_registerName("center"));
+                    void *isubs2 = p_objc_msgSend(ic, p_sel_registerName("subviews"));
+                    unsigned int icnt2 = isubs2 ? (unsigned int)p_objc_msgSend(isubs2, p_sel_registerName("count")) : 0;
+                    void *icl = p_objc_msgSend(ic, p_sel_registerName("layer"));
+                    void *iccont = icl ? p_objc_msgSend(icl, p_sel_registerName("contents")) : 0;
+                    log_s("[CAP] ic bid=", cbid);
+                    log2("[CAP]   cx=", (unsigned int)(int)pt.x);
+                    log2("[CAP]   cy=", (unsigned int)(int)pt.y);
+                    log2("[CAP]   subs=", icnt2);
+                    log2("[CAP]   lcontents=", (unsigned int)iccont);
+                }
+            }
+        }
+        if (verbose) log2("[CAP] populated icons=", pop_cnt);
+        if ((unsigned int)p_objc_msgSend(s0, p_sel_registerName("respondsToSelector:"), p_sel_registerName("revealViews:"))) {
+            p_objc_msgSend(s0, p_sel_registerName("revealViews:"), csubs);
+        }
+        if ((unsigned int)p_objc_msgSend(s0, p_sel_registerName("respondsToSelector:"), p_sel_registerName("centerContentView"))) {
+            p_objc_msgSend(s0, p_sel_registerName("centerContentView"));
+        }
+        p_objc_msgSend(s0, p_sel_registerName("layoutIconsForcedApply:forcedSubview:"), 1, 0);
+    }
+}
+
+static volatile int g_rendering = 0;
+static volatile int g_app_rendering = 0;
+
+static void setup_app_grid_and_render(void *ctx_unused)
+{
+    (void)ctx_unused;
+    if (!g_mvc || !p_objc_msgSend) { g_rendering = 0; return; }
+    g_tick++;
+    void *wsCls = p_objc_getClass("IOSSHLMainWorkspace");
+    void *ws = wsCls ? p_objc_msgSend(wsCls, p_sel_registerName("sharedInstance")) : 0;
+    unsigned int hasFg = ws ? (unsigned int)p_objc_msgSend(ws, p_sel_registerName("hasForegroundApplication")) : 0;
+    if (hasFg) {
+        g_rendering = 0;
+        return;
+    }
+
+    void *lvc = p_objc_msgSend(g_mvc, p_sel_registerName("launcherViewController"));
+    void *lpar = lvc ? p_objc_msgSend(lvc, p_sel_registerName("parentViewController")) : 0;
+    void *lview = lvc ? p_objc_msgSend(lvc, p_sel_registerName("view")) : 0;
+    void *mview = p_objc_msgSend(g_mvc, p_sel_registerName("view"));
+    void *mwin = mview ? p_objc_msgSend(mview, p_sel_registerName("window")) : 0;
+
+    if (g_setup_done && g_in_clock_mode) {
+        if (g_post_exit_recreate > 0) {
+        g_post_exit_recreate--;
+        if (g_post_exit_recreate == 0) recreate_surface();
+    }
+
+    render_window_to_surface(mwin);
+        if (mview) {
+            ((void (*)(void *, void *, float))p_objc_msgSend)(
+                mview, p_sel_registerName("setAlpha:"), (g_tick & 1) ? 0.999f : 1.0f
+            );
+        }
+        g_rendering = 0;
+        return;
+    }
+
+    if (!g_setup_done && lvc) {
+        g_setup_done = 1;
+        if (lpar) {
+            void *top = p_objc_msgSend(lpar, p_sel_registerName("topViewController"));
+            if (top && top != lvc) {
+                g_clock_vc = p_objc_msgSend(top, p_sel_registerName("retain"));
+                log_s("[CAP] saved g_clock_vc=", p_object_getClassName ? p_object_getClassName(top) : "(?)");
+            }
+            p_objc_msgSend(lpar, p_sel_registerName("popToViewController:animated:"), lvc, 0);
+        }
+        p_objc_msgSend(lvc, p_sel_registerName("setViewMode:animated:"), 1, 0);
+        populate_icons(lvc, lview, 1);
+        if (mview) {
+            p_objc_msgSend(mview, p_sel_registerName("setNeedsLayout"));
+            p_objc_msgSend(mview, p_sel_registerName("layoutIfNeeded"));
+        }
+    } else if (g_setup_done && g_last_nonblack < 0x100 && lvc) {
+        unsigned int vm = (unsigned int)p_objc_msgSend(lvc, p_sel_registerName("viewMode"));
+        if (vm == 1) {
+            if (lpar) p_objc_msgSend(lpar, p_sel_registerName("popToViewController:animated:"), lvc, 0);
+            p_objc_msgSend(lvc, p_sel_registerName("setViewMode:animated:"), 1, 0);
+            populate_icons(lvc, lview, 0);
+            if (mview) {
+                p_objc_msgSend(mview, p_sel_registerName("setNeedsLayout"));
+                p_objc_msgSend(mview, p_sel_registerName("layoutIfNeeded"));
+            }
+        }
+    }
+
+    if (g_post_exit_recreate > 0) {
+        g_post_exit_recreate--;
+        if (g_post_exit_recreate == 0) recreate_surface();
+    }
+
+    render_window_to_surface(mwin);
+    if (mview) {
+        ((void (*)(void *, void *, float))p_objc_msgSend)(
+            mview, p_sel_registerName("setAlpha:"), (g_tick & 1) ? 0.999f : 1.0f
+        );
+    }
+    g_rendering = 0;
+}
+
+static void enter_clock_mode(void)
+{
+    if (!g_mvc || !p_objc_msgSend) return;
+    g_in_clock_mode = 1;
+    void *lvc = p_objc_msgSend(g_mvc, p_sel_registerName("launcherViewController"));
+    void *lpar = lvc ? p_objc_msgSend(lvc, p_sel_registerName("parentViewController")) : 0;
+    void *cvc = g_clock_vc;
+    if (!cvc && (unsigned int)p_objc_msgSend(g_mvc, p_sel_registerName("respondsToSelector:"), p_sel_registerName("clockViewController"))) {
+        cvc = p_objc_msgSend(g_mvc, p_sel_registerName("clockViewController"));
+    }
+    log2("[CAP] enter_clock cvc=", (unsigned int)cvc);
+    if (lpar && cvc) {
+        void *top = p_objc_msgSend(lpar, p_sel_registerName("topViewController"));
+        if (top != cvc) {
+            p_objc_msgSend(lpar, p_sel_registerName("pushViewController:animated:"), cvc, 0);
+        }
+    } else if (lvc) {
+        p_objc_msgSend(lvc, p_sel_registerName("setViewMode:animated:"), 3, 0);
+    }
+    void *top2 = lpar ? p_objc_msgSend(lpar, p_sel_registerName("topViewController")) : 0;
+    log_s("[CAP] enter_clock top=", (top2 && p_object_getClassName) ? p_object_getClassName(top2) : "(nil)");
+    setup_app_grid_and_render(0);
+}
+
+static void enter_app_grid_mode(void)
+{
+    if (!g_mvc || !p_objc_msgSend) return;
+    g_in_clock_mode = 0;
+    void *lvc = p_objc_msgSend(g_mvc, p_sel_registerName("launcherViewController"));
+    void *lpar = lvc ? p_objc_msgSend(lvc, p_sel_registerName("parentViewController")) : 0;
+    if (lpar && lvc) p_objc_msgSend(lpar, p_sel_registerName("popToViewController:animated:"), lvc, 0);
+    if (lvc) p_objc_msgSend(lvc, p_sel_registerName("setViewMode:animated:"), 1, 0);
+    log1("[CAP] enter_app_grid");
+    setup_app_grid_and_render(0);
+}
+
+static void on_crown_press(void *ctx)
+{
+    (void)ctx;
+    void *wsCls = p_objc_getClass("IOSSHLMainWorkspace");
+    void *ws = wsCls ? p_objc_msgSend(wsCls, p_sel_registerName("sharedInstance")) : 0;
+    unsigned int hasFg = ws ? (unsigned int)p_objc_msgSend(ws, p_sel_registerName("hasForegroundApplication")) : 0;
+    log2("[CAP] CROWN PRESS! hasFg=", hasFg);
+    if (hasFg && ws) {
+        log1("[CAP] CROWN exiting fg app");
+        g_fg_seq++;
+        write_fg_touch(g_fg_seq, 0, 0, 2);
+        if (p_usleep) p_usleep(400000);
+        write_fg_touch(0, 0, 0, 0);
+        if ((unsigned int)p_objc_msgSend(ws, p_sel_registerName("respondsToSelector:"), p_sel_registerName("activateShellWithInterruption:resultBlock:"))) {
+            p_objc_msgSend(ws, p_sel_registerName("activateShellWithInterruption:resultBlock:"), 1, 0);
+        }
+        if ((unsigned int)p_objc_msgSend(ws, p_sel_registerName("respondsToSelector:"), p_sel_registerName("terminateAllApps"))) {
+            p_objc_msgSend(ws, p_sel_registerName("terminateAllApps"));
+        }
+        p_objc_msgSend(ws, p_sel_registerName("suspendAllPresentations"));
+        g_in_clock_mode = 0;
+        recreate_surface();
+        g_post_exit_recreate = 4;
+        enter_app_grid_mode();
+    } else if (g_mvc) {
+        if (g_in_clock_mode) {
+            enter_app_grid_mode();
+        } else {
+            enter_clock_mode();
+        }
+    }
+}
+
+static void on_crown_up(void *ctx)
+{
+    (void)ctx;
+    void *wsCls = p_objc_getClass("IOSSHLMainWorkspace");
+    void *ws = wsCls ? p_objc_msgSend(wsCls, p_sel_registerName("sharedInstance")) : 0;
+    unsigned int hasFg = ws ? (unsigned int)p_objc_msgSend(ws, p_sel_registerName("hasForegroundApplication")) : 0;
+    if (hasFg) {
+        g_fg_seq++;
+        write_fg_touch(g_fg_seq, 0, -80, 3);
+        log1("[CAP] CROWN SCROLL UP");
+    } else if (g_mvc) {
+        void *lvc = p_objc_msgSend(g_mvc, p_sel_registerName("launcherViewController"));
+        if (lvc) {
+            p_objc_msgSend(lvc, p_sel_registerName("setViewMode:animated:"), 1, 0);
+            setup_app_grid_and_render(0);
+        }
+    }
+}
+
+static void on_crown_down(void *ctx)
+{
+    (void)ctx;
+    void *wsCls = p_objc_getClass("IOSSHLMainWorkspace");
+    void *ws = wsCls ? p_objc_msgSend(wsCls, p_sel_registerName("sharedInstance")) : 0;
+    unsigned int hasFg = ws ? (unsigned int)p_objc_msgSend(ws, p_sel_registerName("hasForegroundApplication")) : 0;
+    if (hasFg) {
+        g_fg_seq++;
+        write_fg_touch(g_fg_seq, 0, 80, 4);
+        log1("[CAP] CROWN SCROLL DOWN");
+    } else if (g_mvc) {
+        void *lvc = p_objc_msgSend(g_mvc, p_sel_registerName("launcherViewController"));
+        if (lvc) {
+            p_objc_msgSend(lvc, p_sel_registerName("setViewMode:animated:"), 3, 0);
+            setup_app_grid_and_render(0);
+        }
+    }
+}
+
+static void on_side_btn(void *ctx)
+{
+    (void)ctx;
+    void *wsCls = p_objc_getClass("IOSSHLMainWorkspace");
+    void *ws = wsCls ? p_objc_msgSend(wsCls, p_sel_registerName("sharedInstance")) : 0;
+    unsigned int hasFg = ws ? (unsigned int)p_objc_msgSend(ws, p_sel_registerName("hasForegroundApplication")) : 0;
+    if (hasFg) {
+        g_fg_seq++;
+        write_fg_touch(g_fg_seq, 0, 0, 5);
+        log1("[CAP] SIDE/BACK BTN");
+    } else if (g_mvc) {
+        if (g_in_clock_mode) {
+            enter_app_grid_mode();
+        } else {
+            enter_clock_mode();
+        }
+    }
+}
+
+static void *worker_fn(void *arg)
+{
+    (void)arg;
+    if (p_sleep) p_sleep(5);
+    while (1) {
+        if (!g_rendering && p_dispatch_async_f && p_main_q) {
+            g_rendering = 1;
+            p_dispatch_async_f(p_main_q, 0, setup_app_grid_and_render);
+        }
+        if (p_sleep) p_sleep(2);
+    }
+    return 0;
+}
+
+struct fg_touch_msg {
+    uint32_t seq;
+    int32_t x;
+    int32_t y;
+    uint32_t touch;
+};
+static uint32_t g_seen_seq = 0;
+static volatile int g_has_pending_touch = 0;
+static int g_pending_x = 0;
+static int g_pending_y = 0;
+static uint32_t g_pending_op = 1;
+
+static void write_fg_touch(uint32_t seq, int x, int y, uint32_t touch)
+{
+    if (!p_open || !p_write || !p_close) return;
+    int f = p_open("/tmp/n31_fgtouch.bin", O_WRONLY | O_CREAT | O_TRUNC, 0666);
+    if (f >= 0) {
+        struct fg_touch_msg m = { seq, x, y, touch };
+        p_write(f, &m, sizeof(m));
+        p_close(f);
+    }
+}
+
+static void *find_scrollable_view(void *v, int depth)
+{
+    if (!v || depth > 14 || !p_objc_msgSend) return 0;
+    if ((unsigned int)p_objc_msgSend(v, p_sel_registerName("isHidden"))) return 0;
+    void *svCls = p_objc_getClass("UIScrollView");
+    if (svCls && (unsigned int)p_objc_msgSend(v, p_sel_registerName("isKindOfClass:"), svCls)) {
+        mypt sz = ((mypt (*)(void *, void *))p_objc_msgSend)(v, p_sel_registerName("contentSize"));
+        cg_rect b = ((cg_rect (*)(void *, void *))p_objc_msgSend)(v, p_sel_registerName("bounds"));
+        if (sz.y > b.h + 4.0f) return v;
+    }
+    void *subs = p_objc_msgSend(v, p_sel_registerName("subviews"));
+    unsigned int sc = subs ? (unsigned int)p_objc_msgSend(subs, p_sel_registerName("count")) : 0;
+    for (unsigned int i = 0; i < sc; i++) {
+        void *found = find_scrollable_view(p_objc_msgSend(subs, p_sel_registerName("objectAtIndex:"), i), depth + 1);
+        if (found) return found;
+    }
+    return 0;
+}
+
+static int pop_nav_recursive(void *vc, int depth)
+{
+    if (!vc || depth > 8 || !p_objc_msgSend) return 0;
+    void *pvc = p_objc_msgSend(vc, p_sel_registerName("presentedViewController"));
+    if (pvc) {
+        if (pop_nav_recursive(pvc, depth + 1)) return 1;
+        p_objc_msgSend(vc, p_sel_registerName("dismissViewControllerAnimated:completion:"), 0, 0);
+        log1("[CAP] app dismissed modal!");
+        return 1;
+    }
+    void *navCls = p_objc_getClass("UINavigationController");
+    if (navCls && (unsigned int)p_objc_msgSend(vc, p_sel_registerName("isKindOfClass:"), navCls)) {
+        void *vcs = p_objc_msgSend(vc, p_sel_registerName("viewControllers"));
+        unsigned int cnt = vcs ? (unsigned int)p_objc_msgSend(vcs, p_sel_registerName("count")) : 0;
+        if (cnt > 1) {
+            p_objc_msgSend(vc, p_sel_registerName("popViewControllerAnimated:"), 0);
+            log1("[CAP] app popped nav!");
+            return 1;
+        }
+    }
+    void *ch = p_objc_msgSend(vc, p_sel_registerName("childViewControllers"));
+    unsigned int cc = ch ? (unsigned int)p_objc_msgSend(ch, p_sel_registerName("count")) : 0;
+    for (unsigned int i = 0; i < cc; i++) {
+        if (pop_nav_recursive(p_objc_msgSend(ch, p_sel_registerName("objectAtIndex:"), i), depth + 1)) return 1;
+    }
+    return 0;
+}
+
+static void handle_app_pending_touch(void *kw)
+{
+    if (!g_has_pending_touch || !kw || !p_objc_msgSend) return;
+    g_has_pending_touch = 0;
+    uint32_t op = g_pending_op;
+    if (op == 3 || op == 4) {
+        void *sv = find_scrollable_view(kw, 0);
+        if (sv) {
+            mypt off = ((mypt (*)(void *, void *))p_objc_msgSend)(sv, p_sel_registerName("contentOffset"));
+            mypt sz = ((mypt (*)(void *, void *))p_objc_msgSend)(sv, p_sel_registerName("contentSize"));
+            cg_rect b = ((cg_rect (*)(void *, void *))p_objc_msgSend)(sv, p_sel_registerName("bounds"));
+            float ny = off.y + (float)g_pending_y;
+            float maxy = sz.y - b.h;
+            if (maxy < 0.0f) maxy = 0.0f;
+            if (ny < 0.0f) ny = 0.0f;
+            if (ny > maxy) ny = maxy;
+            mypt npt = { off.x, ny };
+            ((void (*)(void *, void *, mypt, int))p_objc_msgSend)(sv, p_sel_registerName("setContentOffset:animated:"), npt, 0);
+            log2("[CAP] app scrolled y=", (unsigned int)(int)ny);
+        } else {
+            log1("[CAP] app no scrollable view");
+        }
+        return;
+    }
+    if (op == 5) {
+        void *rvc = p_objc_msgSend(kw, p_sel_registerName("rootViewController"));
+        pop_nav_recursive(rvc, 0);
+        return;
+    }
+    mypt pt = { (float)g_pending_x, (float)g_pending_y };
+    log2("[CAP] app handle touch x=", (unsigned int)g_pending_x);
+    log2("[CAP] app handle touch y=", (unsigned int)g_pending_y);
+
+    void *hit = ((void *(*)(void *, void *, mypt, void *))p_objc_msgSend)(
+        kw, p_sel_registerName("hitTest:withEvent:"), pt, 0);
+    const char *hcls = (hit && p_object_getClassName) ? p_object_getClassName(hit) : "(nil)";
+    log_s("[CAP] app hit cls=", hcls);
+
+    void *uiCtrlCls = p_objc_getClass("UIControl");
+    void *uiSwCls = p_objc_getClass("UISwitch");
+    void *tvCellCls = p_objc_getClass("UITableViewCell");
+    void *tvCls = p_objc_getClass("UITableView");
+    void *cvCellCls = p_objc_getClass("UICollectionViewCell");
+    void *cvCls = p_objc_getClass("UICollectionView");
+
+    int handled = 0;
+    void *v = hit;
+    void *cell = 0;
+    void *cvcell = 0;
+    for (int depth = 0; v && depth < 16; depth++) {
+        if (!cell && !cvcell && uiCtrlCls && (unsigned int)p_objc_msgSend(v, p_sel_registerName("isKindOfClass:"), uiCtrlCls)) {
+            if (uiSwCls && (unsigned int)p_objc_msgSend(v, p_sel_registerName("isKindOfClass:"), uiSwCls)) {
+                unsigned int isOn = (unsigned int)p_objc_msgSend(v, p_sel_registerName("isOn"));
+                p_objc_msgSend(v, p_sel_registerName("setOn:animated:"), isOn ? 0 : 1, 0);
+                p_objc_msgSend(v, p_sel_registerName("sendActionsForControlEvents:"), (1u << 12));
+            } else {
+                p_objc_msgSend(v, p_sel_registerName("sendActionsForControlEvents:"), (1u << 0) | (1u << 6));
+            }
+            log1("[CAP] app fired UIControl");
+            handled = 1;
+            break;
+        }
+        if (!cell && tvCellCls && (unsigned int)p_objc_msgSend(v, p_sel_registerName("isKindOfClass:"), tvCellCls)) {
+            cell = v;
+        }
+        if (cell && tvCls && (unsigned int)p_objc_msgSend(v, p_sel_registerName("isKindOfClass:"), tvCls)) {
+            void *ip = p_objc_msgSend(v, p_sel_registerName("indexPathForCell:"), cell);
+            if (ip) {
+                p_objc_msgSend(v, p_sel_registerName("selectRowAtIndexPath:animated:scrollPosition:"), ip, 0, 0);
+                void *del = p_objc_msgSend(v, p_sel_registerName("delegate"));
+                if (del && (unsigned int)p_objc_msgSend(del, p_sel_registerName("respondsToSelector:"), p_sel_registerName("tableView:didSelectRowAtIndexPath:"))) {
+                    p_objc_msgSend(del, p_sel_registerName("tableView:didSelectRowAtIndexPath:"), v, ip);
+                    log1("[CAP] app selected row!");
+                }
+            }
+            handled = 1;
+            break;
+        }
+        if (!cvcell && cvCellCls && (unsigned int)p_objc_msgSend(v, p_sel_registerName("isKindOfClass:"), cvCellCls)) {
+            cvcell = v;
+        }
+        if (cvcell && cvCls && (unsigned int)p_objc_msgSend(v, p_sel_registerName("isKindOfClass:"), cvCls)) {
+            void *ip = p_objc_msgSend(v, p_sel_registerName("indexPathForCell:"), cvcell);
+            if (ip) {
+                p_objc_msgSend(v, p_sel_registerName("selectItemAtIndexPath:animated:scrollPosition:"), ip, 0, 0);
+                void *del = p_objc_msgSend(v, p_sel_registerName("delegate"));
+                if (del && (unsigned int)p_objc_msgSend(del, p_sel_registerName("respondsToSelector:"), p_sel_registerName("collectionView:didSelectItemAtIndexPath:"))) {
+                    p_objc_msgSend(del, p_sel_registerName("collectionView:didSelectItemAtIndexPath:"), v, ip);
+                    log1("[CAP] app selected cv item!");
+                }
+            }
+            handled = 1;
+            break;
+        }
+        v = p_objc_msgSend(v, p_sel_registerName("superview"));
+    }
+    if (!handled && pt.y < 52.0f && pt.x < 100.0f) {
+        void *rvc = p_objc_msgSend(kw, p_sel_registerName("rootViewController"));
+        pop_nav_recursive(rvc, 0);
+    }
+}
+
+static void render_app_fn(void *ctx_unused)
+{
+    (void)ctx_unused;
+    static int app_logged = 0;
+    void *appCls = p_objc_getClass("UIApplication");
+    void *app = appCls ? p_objc_msgSend(appCls, p_sel_registerName("sharedApplication")) : 0;
+    if (!app) { g_app_rendering = 0; return; }
+    unsigned int state = (unsigned int)p_objc_msgSend(app, p_sel_registerName("applicationState"));
+    void *wins = p_objc_msgSend(app, p_sel_registerName("windows"));
+    unsigned int wc = wins ? (unsigned int)p_objc_msgSend(wins, p_sel_registerName("count")) : 0;
+    void *kw = p_objc_msgSend(app, p_sel_registerName("keyWindow"));
+    if (!kw && wc > 0) {
+        kw = p_objc_msgSend(wins, p_sel_registerName("objectAtIndex:"), 0);
+    }
+    if (!app_logged) {
+        app_logged = 1;
+        log2("[CAP] fg app=", (unsigned int)app);
+        log2("[CAP] fg wins count=", wc);
+        log2("[CAP] fg kw=", (unsigned int)kw);
+    }
+    if (state == 0 && kw) {
+        handle_app_pending_touch(kw);
+        sync_shared_surface();
+        render_window_to_surface(kw);
+        ((void (*)(void *, void *, float))p_objc_msgSend)(
+            kw, p_sel_registerName("setAlpha:"), (g_tick++ & 1) ? 0.999f : 1.0f
+        );
+    } else if (state != 0) {
+        if (!g_using_shared_surf) clear_surface_black();
+    }
+    g_app_rendering = 0;
+}
+
+static void *hid_coord_event(void *hev)
+{
+    if (!hev) return 0;
+    void *ch = p_IOHIDEventGetChildren ? p_IOHIDEventGetChildren(hev) : 0;
+    long cnt = (ch && p_CFArrayGetCount) ? p_CFArrayGetCount(ch) : 0;
+    if (cnt > 0 && p_CFArrayGetValueAtIndex) {
+        void *c0 = p_CFArrayGetValueAtIndex(ch, 0);
+        if (c0) return c0;
+    }
+    return hev;
+}
+
+static void hook_sendEvent(void *self, void *cmd, void *ev)
+{
+    static int ev_log = 0;
+    if (ev_log < 20 && ev && p_objc_msgSend) {
+        ev_log++;
+        log2("[CAP] app sendEvent #", (unsigned int)ev_log);
+        void *hev = ((unsigned int)p_objc_msgSend(ev, p_sel_registerName("respondsToSelector:"), p_sel_registerName("_hidEvent")))
+            ? p_objc_msgSend(ev, p_sel_registerName("_hidEvent")) : 0;
+        if (hev && p_IOHIDEventGetType && p_IOHIDEventGetType(hev) == 11) {
+            void *cev = hid_coord_event(hev);
+            long touch = p_IOHIDEventGetIntegerValue ? p_IOHIDEventGetIntegerValue(hev, 0xb0009) : 0;
+            float fx = p_IOHIDEventGetFloatValue ? p_IOHIDEventGetFloatValue(cev, 0xb0000) : 0.0f;
+            float fy = p_IOHIDEventGetFloatValue ? p_IOHIDEventGetFloatValue(cev, 0xb0001) : 0.0f;
+            log2("[CAP]   app touch=", (unsigned int)touch);
+            log2("[CAP]   app tx=", (unsigned int)(int)fx);
+            log2("[CAP]   app ty=", (unsigned int)(int)fy);
+        }
+    }
+    if (orig_sendEvent) orig_sendEvent(self, cmd, ev);
+    if (!g_app_rendering && p_dispatch_async_f && p_main_q) {
+        g_app_rendering = 1;
+        p_dispatch_async_f(p_main_q, 0, render_app_fn);
+    }
+}
+
+static void *app_worker_fn(void *arg)
+{
+    (void)arg;
+    if (p_sleep) p_sleep(2);
+    int tick = 0;
+    while (1) {
+        int trigger = 0;
+        if (p_open && p_read && p_close) {
+            int f = p_open("/tmp/n31_fgtouch.bin", O_RDONLY, 0);
+            if (f >= 0) {
+                struct fg_touch_msg m = {0, 0, 0, 0};
+                long nr = p_read(f, &m, sizeof(m));
+                p_close(f);
+                if (nr == (long)sizeof(m) && m.seq != 0 && m.seq != g_seen_seq) {
+                    g_seen_seq = m.seq;
+                    if (m.touch == 2) {
+                        if (g_is_carousel == 0 && !g_using_shared_surf) clear_surface_black();
+                    } else if (m.touch == 1 || m.touch == 3 || m.touch == 4 || m.touch == 5) {
+                        g_pending_x = m.x;
+                        g_pending_y = m.y;
+                        g_pending_op = m.touch;
+                        g_has_pending_touch = 1;
+                        trigger = 1;
+                    }
+                }
+            }
+        }
+        tick++;
+        if ((trigger || (tick & 7) == 0) && !g_app_rendering && p_dispatch_async_f && p_main_q) {
+            g_app_rendering = 1;
+            p_dispatch_async_f(p_main_q, 0, render_app_fn);
+        }
+        if (p_usleep) p_usleep(250000);
+        else if (p_sleep) p_sleep(1);
+    }
+    return 0;
+}
+
+static float g_down_x = 0.0f;
+static float g_down_y = 0.0f;
+static int g_has_down = 0;
+
+static void hook_carousel_sendEvent(void *self, void *cmd, void *ev)
+{
+    if (orig_sendEvent) orig_sendEvent(self, cmd, ev);
+    if (!ev || !p_objc_msgSend) return;
+    void *hev = ((unsigned int)p_objc_msgSend(ev, p_sel_registerName("respondsToSelector:"), p_sel_registerName("_hidEvent")))
+        ? p_objc_msgSend(ev, p_sel_registerName("_hidEvent")) : 0;
+    static void *g_last_hev = 0;
+    if (hev && hev == g_last_hev) return;
+    if (hev) g_last_hev = hev;
+    static int evl = 0;
+    if (evl < 10) {
+        evl++;
+        log2("[CAP] carousel sendEvent hev=", (unsigned int)hev);
+    }
+    if (hev && p_IOHIDEventGetType && p_IOHIDEventGetType(hev) == 11) {
+        void *cev = hid_coord_event(hev);
+        long mask = p_IOHIDEventGetIntegerValue ? p_IOHIDEventGetIntegerValue(hev, 0xb0007) : 0;
+        long touch = p_IOHIDEventGetIntegerValue ? p_IOHIDEventGetIntegerValue(hev, 0xb0009) : 0;
+        float fx = p_IOHIDEventGetFloatValue ? p_IOHIDEventGetFloatValue(cev, 0xb0000) : 0.0f;
+        float fy = p_IOHIDEventGetFloatValue ? p_IOHIDEventGetFloatValue(cev, 0xb0001) : 0.0f;
+        int tx = (int)fx;
+        int ty = (int)fy;
+        static int hlog = 0;
+        if (hlog < 20) {
+            hlog++;
+            log2("[CAP] carousel hid mask=", (unsigned int)mask);
+            log2("[CAP]   touch=", (unsigned int)touch);
+            log2("[CAP]   tx=", (unsigned int)tx);
+            log2("[CAP]   ty=", (unsigned int)ty);
+        }
+        if (touch && (tx > 0 || ty > 0) && g_mvc) {
+            float ftx = (float)tx;
+            float fty = (float)ty;
+            void *wsCls = p_objc_getClass("IOSSHLMainWorkspace");
+            void *ws = wsCls ? p_objc_msgSend(wsCls, p_sel_registerName("sharedInstance")) : 0;
+            unsigned int hasFg = ws ? (unsigned int)p_objc_msgSend(ws, p_sel_registerName("hasForegroundApplication")) : 0;
+            void *lvc = p_objc_msgSend(g_mvc, p_sel_registerName("launcherViewController"));
+            unsigned int vm = lvc ? (unsigned int)p_objc_msgSend(lvc, p_sel_registerName("viewMode")) : 0;
+            if (hasFg) {
+                g_fg_seq++;
+                write_fg_touch(g_fg_seq, tx, ty, 1);
+                log2("[CAP] fwd fg touch x=", (unsigned int)tx);
+                log2("[CAP] fwd fg touch y=", (unsigned int)ty);
+            } else if (!g_in_clock_mode && lvc && vm == 1) {
+                void *lview = p_objc_msgSend(lvc, p_sel_registerName("view"));
+                void *subs = lview ? p_objc_msgSend(lview, p_sel_registerName("subviews")) : 0;
+                unsigned int scnt = subs ? (unsigned int)p_objc_msgSend(subs, p_sel_registerName("count")) : 0;
+                void *s0 = scnt > 0 ? p_objc_msgSend(subs, p_sel_registerName("objectAtIndex:"), 0) : 0;
+                void *s0subs = s0 ? p_objc_msgSend(s0, p_sel_registerName("subviews")) : 0;
+                unsigned int s0cnt = s0subs ? (unsigned int)p_objc_msgSend(s0subs, p_sel_registerName("count")) : 0;
+                void *c = s0cnt > 0 ? p_objc_msgSend(s0subs, p_sel_registerName("objectAtIndex:"), 0) : 0;
+                void *csubs = c ? p_objc_msgSend(c, p_sel_registerName("subviews")) : 0;
+                unsigned int ccnt = csubs ? (unsigned int)p_objc_msgSend(csubs, p_sel_registerName("count")) : 0;
+                void *best_bid = 0;
+                float best_d2 = 28.0f * 28.0f;
+                for (unsigned int i = 0; i < ccnt; i++) {
+                    void *ic = p_objc_msgSend(csubs, p_sel_registerName("objectAtIndex:"), i);
+                    mypt cpt = ((mypt (*)(void *, void *))p_objc_msgSend)(ic, p_sel_registerName("center"));
+                    float sx = 120.0f + cpt.x;
+                    float sy = 216.0f + cpt.y;
+                    float ex = ftx - sx;
+                    float ey = fty - sy;
+                    float d2 = ex * ex + ey * ey;
+                    if (d2 < best_d2) {
+                        void *node = p_objc_msgSend(ic, p_sel_registerName("node"));
+                        void *bid = node ? p_objc_msgSend(node, p_sel_registerName("bundleIdentifier")) : 0;
+                        if (bid) {
+                            best_d2 = d2;
+                            best_bid = bid;
+                        }
+                    }
+                }
+                if (best_bid) {
+                    const char *cbid = (const char *)p_objc_msgSend(best_bid, p_sel_registerName("UTF8String"));
+                    log_s("[CAP] carousel hit bid=", cbid);
+                    recreate_surface();
+                    hook_tappedIcon(lvc, 0, best_bid);
+                } else {
+                    float cx = ftx - 120.0f;
+                    float cy = fty - 216.0f;
+                    if (cx * cx + cy * cy < 26.0f * 26.0f) {
+                        enter_clock_mode();
+                    }
+                }
+            }
+        }
+    }
+}
+
+static void *g_autotest_player = 0;
+static void autotest_play_audio(void)
+{
+    static int done = 0;
+    if (done) return;
+    done = 1;
+    if (!p_open) return;
+    int afd = p_open("/private/var/mobile/n31_autotest_audio", O_RDONLY, 0);
+    if (afd < 0) return;
+    p_close(afd);
+    dlopen("/System/Library/Frameworks/AVFoundation.framework/AVFoundation", 2);
+    void *nsurlCls = p_objc_getClass("NSURL");
+    void *avpCls = p_objc_getClass("AVAudioPlayer");
+    if (!nsurlCls || !avpCls) { log1("[CAP] autotest: no NSURL/AVAudioPlayer"); return; }
+    void *url = p_objc_msgSend(nsurlCls, p_sel_registerName("fileURLWithPath:"),
+        nsstr("/private/var/mobile/Media/iTunes_Control/Music/F00/TRK001.m4a"));
+    void *err = 0;
+    void *alloc = p_objc_msgSend(avpCls, p_sel_registerName("alloc"));
+    void *player = p_objc_msgSend(alloc, p_sel_registerName("initWithContentsOfURL:error:"), url, &err);
+    log2("[CAP] autotest player=", (unsigned int)player);
+    log2("[CAP] autotest err=", (unsigned int)err);
+    if (player) {
+        g_autotest_player = player;
+        p_objc_msgSend(player, p_sel_registerName("prepareToPlay"));
+        unsigned int ok = (unsigned int)p_objc_msgSend(player, p_sel_registerName("play"));
+        log2("[CAP] autotest play ok=", ok);
+    }
+}
+
+static void hook_viewDidAppear(void *self, void *cmd, int anim)
+{
+    g_mvc = self;
+    log2("[CAP] mvc viewDidAppear self=", (unsigned)self);
+    if (orig_viewDidAppear) orig_viewDidAppear(self, cmd, anim);
+    autotest_play_audio();
+    if (!g_worker_started && p_pthread_create) {
+        g_worker_started = 1;
+        unsigned long tid[4] = {0, 0, 0, 0};
+        p_pthread_create(tid, 0, worker_fn, 0);
+        log1("[CAP] started render worker thread");
+    }
+}
+
+static unsigned int hook_handleHID(void *self, void *cmd, void *ev)
+{
+    static int hid_log = 0;
+    if (ev && p_IOHIDEventGetType) {
+        uint32_t t = p_IOHIDEventGetType(ev);
+        if (hid_log < 30) {
+            hid_log++;
+            log2("[CAP] HID type=", t);
+        }
+        if (t == 3 && p_IOHIDEventGetIntegerValue) {
+            long down = p_IOHIDEventGetIntegerValue(ev, 0x30002);
+            long usage = p_IOHIDEventGetIntegerValue(ev, 0x30001);
+            if (down != 0) {
+                log2("[CAP] HID KEY DOWN usage=", (unsigned int)usage);
+                if (p_dispatch_async_f && p_main_q) {
+                    if (usage == 0x40) {
+                        p_dispatch_async_f(p_main_q, 0, on_crown_press);
+                    } else if (usage == 0xe9) {
+                        p_dispatch_async_f(p_main_q, 0, on_crown_up);
+                    } else if (usage == 0xea) {
+                        p_dispatch_async_f(p_main_q, 0, on_crown_down);
+                    } else if (usage == 0xcd) {
+                        p_dispatch_async_f(p_main_q, 0, on_side_btn);
+                    }
+                }
+            }
+        }
+    }
+    unsigned int r = orig_handleHID ? orig_handleHID(self, cmd, ev) : 0;
+    if (!g_rendering && g_mvc && p_dispatch_async_f && p_main_q) {
+        g_rendering = 1;
+        p_dispatch_async_f(p_main_q, 0, setup_app_grid_and_render);
+    }
+    return r;
+}
+
+static void swizzle(void *cls, const char *name, void **orig, void *hook)
+{
+    if (!cls) return;
+    void *sel = p_sel_registerName(name);
+    void *m = p_class_getInstanceMethod(cls, sel);
+    if (!m) return;
+    *orig = p_method_getImplementation(m);
+    p_method_setImplementation(m, hook);
+    log1("[CAP] hooked");
+}
+
+static int hook_ret1(void *self, void *sel) {
+    return 1;
+}
+
+__attribute__((constructor)) static void caprobe_init(void)
+{
+    void *h = dlopen("/usr/lib/libSystem.B.dylib", 2);
+    p_open = dlsym((void *)-2, "open");
+    p_read = dlsym((void *)-2, "read");
+    p_write = dlsym((void *)-2, "write");
+    p_close = dlsym((void *)-2, "close");
+    p_sleep = dlsym((void *)-2, "sleep");
+    p_usleep = dlsym((void *)-2, "usleep");
+    void *hiok = dlopen("/System/Library/Frameworks/IOKit.framework/IOKit", 2);
+    p_IOHIDEventGetType = dlsym(hiok ? hiok : (void *)-2, "IOHIDEventGetType");
+    p_IOHIDEventGetIntegerValue = dlsym(hiok ? hiok : (void *)-2, "IOHIDEventGetIntegerValue");
+    p_IOHIDEventGetFloatValue = dlsym(hiok ? hiok : (void *)-2, "IOHIDEventGetFloatValue");
+    p_IOHIDEventGetChildren = dlsym(hiok ? hiok : (void *)-2, "IOHIDEventGetChildren");
+    void *hcf = dlopen("/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation", 2);
+    p_CFArrayGetCount = dlsym(hcf ? hcf : (void *)-2, "CFArrayGetCount");
+    p_CFArrayGetValueAtIndex = dlsym(hcf ? hcf : (void *)-2, "CFArrayGetValueAtIndex");
+    p_CFRelease = dlsym(hcf ? hcf : (void *)-2, "CFRelease");
+    p_pthread_create = dlsym((void *)-2, "pthread_create");
+    p_dispatch_async_f = dlsym((void *)-2, "dispatch_async_f");
+    p_main_q = dlsym((void *)-2, "_dispatch_main_q");
+    p_posix_spawn = dlsym((void *)-2, "posix_spawn");
+    if (!p_open || !p_write) { p_open = dlsym(h, "open"); p_write = dlsym(h, "write"); }
+    if (!p_read || !p_close) { p_read = dlsym(h, "read"); p_close = dlsym(h, "close"); }
+    if (p_open && p_write) {
+        fd = p_open("/private/var/mobile/caprobe.txt", O_WRONLY | O_CREAT | O_APPEND, 0666);
+        if (fd < 0) fd = p_open("/tmp/caprobe.txt", O_WRONLY | O_CREAT | O_APPEND, 0666);
+        fd_con = p_open("/dev/console", O_WRONLY, 0);
+    }
+    log1("[CAP] loaded v51");
+
+    if (p_open) {
+        int afd = p_open("/private/var/mobile/n31_autotest_audio", O_RDONLY, 0);
+        if (afd >= 0) {
+            p_close(afd);
+            void *h_av = dlopen("/System/Library/Frameworks/AVFoundation.framework/AVFoundation", 2);
+            (void)h_av;
+        }
+    }
+
+    void *ho = dlopen("/usr/lib/libobjc.A.dylib", 2);
+    p_objc_getClass = dlsym(ho, "objc_getClass");
+    p_sel_registerName = dlsym(ho, "sel_registerName");
+    p_class_getInstanceMethod = dlsym(ho, "class_getInstanceMethod");
+    p_method_getImplementation = dlsym(ho, "method_getImplementation");
+    p_method_setImplementation = dlsym(ho, "method_setImplementation");
+    p_objc_msgSend = dlsym(ho, "objc_msgSend");
+    p_object_getClassName = dlsym(ho, "object_getClassName");
+    if (!p_objc_getClass) return;
+
+    void *hio = dlopen("/System/Library/Frameworks/IOSurface.framework/IOSurface", 2);
+    p_IOSurfaceCreate = dlsym(hio ? hio : (void *)-2, "IOSurfaceCreate");
+    p_IOSurfaceLookup = dlsym(hio ? hio : (void *)-2, "IOSurfaceLookup");
+    p_IOSurfaceLock = dlsym(hio ? hio : (void *)-2, "IOSurfaceLock");
+    p_IOSurfaceUnlock = dlsym(hio ? hio : (void *)-2, "IOSurfaceUnlock");
+    p_IOSurfaceGetBaseAddress = dlsym(hio ? hio : (void *)-2, "IOSurfaceGetBaseAddress");
+    p_IOSurfaceGetID = dlsym(hio ? hio : (void *)-2, "IOSurfaceGetID");
+
+    void *hcg = dlopen("/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics", 2);
+    p_CGColorSpaceCreateDeviceRGB = dlsym(hcg ? hcg : (void *)-2, "CGColorSpaceCreateDeviceRGB");
+    p_CGBitmapContextCreate = dlsym(hcg ? hcg : (void *)-2, "CGBitmapContextCreate");
+    p_CGContextSaveGState = dlsym(hcg ? hcg : (void *)-2, "CGContextSaveGState");
+    p_CGContextRestoreGState = dlsym(hcg ? hcg : (void *)-2, "CGContextRestoreGState");
+    p_CGContextTranslateCTM = dlsym(hcg ? hcg : (void *)-2, "CGContextTranslateCTM");
+    p_CGContextScaleCTM = dlsym(hcg ? hcg : (void *)-2, "CGContextScaleCTM");
+    p_CGContextDrawImage = dlsym(hcg ? hcg : (void *)-2, "CGContextDrawImage");
+    p_CGBitmapContextCreateImage = dlsym(hcg ? hcg : (void *)-2, "CGBitmapContextCreateImage");
+    p_CGContextRelease = dlsym(hcg ? hcg : (void *)-2, "CGContextRelease");
+    p_CGColorSpaceRelease = dlsym(hcg ? hcg : (void *)-2, "CGColorSpaceRelease");
+    p_CGImageRelease = dlsym(hcg ? hcg : (void *)-2, "CGImageRelease");
+
+    void *hui = dlopen("/System/Library/Frameworks/UIKit.framework/UIKit", 2);
+    p_UIGraphicsPushContext = dlsym(hui ? hui : (void *)-2, "UIGraphicsPushContext");
+    p_UIGraphicsPopContext = dlsym(hui ? hui : (void *)-2, "UIGraphicsPopContext");
+
+    void *mvc = p_objc_getClass("CSLUIMainViewController");
+    if (!mvc) {
+        void *bndCls = p_objc_getClass("NSBundle");
+        void *mb = bndCls ? p_objc_msgSend(bndCls, p_sel_registerName("mainBundle")) : 0;
+        void *bid = mb ? p_objc_msgSend(mb, p_sel_registerName("bundleIdentifier")) : 0;
+        const char *cbid = bid ? (const char *)p_objc_msgSend(bid, p_sel_registerName("UTF8String")) : 0;
+        log_s("[CAP] non-Carousel app=", cbid);
+        if (cbid && !streq(cbid, "com.apple.nanobuddy") && !streq(cbid, "com.apple.Setup") && !streq(cbid, "com.apple.PreBoard")) {
+            if (streq(cbid, "com.apple.NanoMusic")) {
+                dlopen("/System/Library/PrivateFrameworks/NanoMusicCore.framework/NanoMusicCore", 2);
+                void *armCls = p_objc_getClass("NMCAudioRoutingManager");
+                void *psmCls = p_objc_getClass("NMCPlaybackSourceManager");
+                void *orig_dummy = 0;
+                swizzle(armCls, "hasPickedVirtualAudioRoute", &orig_dummy, (void *)hook_ret1);
+                swizzle(armCls, "isSpeakerRouteEnabled", &orig_dummy, (void *)hook_ret1);
+                swizzle(psmCls, "playbackSource", &orig_dummy, (void *)hook_ret1);
+                log1("[CAP] NanoMusic local+3.5mm audio hooks installed!");
+            }
+            void *uiAppCls = p_objc_getClass("UIApplication");
+            swizzle(uiAppCls, "sendEvent:", (void **)&orig_sendEvent, (void *)hook_sendEvent);
+            if (p_pthread_create) {
+                unsigned long tid[4] = {0, 0, 0, 0};
+                p_pthread_create(tid, 0, app_worker_fn, 0);
+                log1("[CAP] started non-Carousel app render worker!");
+            }
+        }
+        return;
+    }
+    g_is_carousel = 1;
+
+    void *hid = p_objc_getClass("IOSSHLHIDHandler");
+    swizzle(hid, "HandleHIDEvent:", (void **)&orig_handleHID, (void *)hook_handleHID);
+    swizzle(mvc, "viewDidAppear:", (void **)&orig_viewDidAppear, (void *)hook_viewDidAppear);
+    void *cUiAppCls = p_objc_getClass("UIApplication");
+    swizzle(cUiAppCls, "sendEvent:", (void **)&orig_sendEvent, (void *)hook_carousel_sendEvent);
+    void *lvcCls = p_objc_getClass("CSLLauncherViewController");
+    swizzle(lvcCls, "tappedIconWithBundleIdentifier:", (void **)&orig_tappedIcon, (void *)hook_tappedIcon);
+    void *wsCls = p_objc_getClass("IOSSHLWorkspace");
+    void *orig_allow = 0;
+    swizzle(wsCls, "shouldAllowAppLaunch", &orig_allow, (void *)hook_allowAppLaunch);
+    void *orig_can = 0;
+    swizzle(wsCls, "canLaunchApplication:launchIntoBackground:url:error:", &orig_can, (void *)hook_canLaunchApp);
+    void *appCls = p_objc_getClass("IOSSHLApplication");
+    void *orig_lds = 0;
+    swizzle(appCls, "isLaunchableDuringSetup", &orig_lds, (void *)hook_launchableDuringSetup);
+    log1("[CAP] init v51 done");
+}

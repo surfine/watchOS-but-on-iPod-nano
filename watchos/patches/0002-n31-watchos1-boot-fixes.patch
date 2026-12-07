@@ -1,0 +1,657 @@
+diff --git a/xnu/bsd/dev/arm/unix_syscalls.c b/xnu/bsd/dev/arm/unix_syscalls.c
+index b2e29c0..e0618c2 100644
+--- a/xnu/bsd/dev/arm/unix_syscalls.c
++++ b/xnu/bsd/dev/arm/unix_syscalls.c
+@@ -533,6 +533,101 @@ void unix_syscall(arm_saved_state_t * state)
+         }
+     }
+ 
++#if defined(BOARD_CONFIG_S5L8740_N31)
++    /* n31_sctrace=1: trace every BSD syscall of the first few processes (launchd diagnosis). */
++    {
++        static int n31_sc_enabled = -1;
++        static unsigned int n31_sc_count[9];
++        if (n31_sc_enabled < 0) {
++            int v = 0;
++            n31_sc_enabled = PE_parse_boot_argn("n31_sctrace", &v, sizeof(v)) ? v : 0;
++        }
++        int n31_slot = n31_sctrace_slot(p);
++        if (n31_sc_enabled > 0 && n31_slot > 0 &&
++            n31_sc_count[n31_slot] < (unsigned int)n31_sc_enabled) {
++            unsigned int tid = (unsigned int)thread_tid(thread);
++            unsigned int idx = ++n31_sc_count[n31_slot];
++            if (code == 336) {
++                uint32_t sw2[8]; unsigned wi;
++                for (wi = 0; wi < 8; wi++)
++                    (void)copyin((user_addr_t)(state->sp + 4U * wi), &sw2[wi], sizeof(uint32_t));
++                printf("N31 PIARGS sp=%x r8=%x r9=%x r10=%x stack=%x,%x,%x,%x,%x,%x,%x,%x\n",
++                       (unsigned)state->sp, (unsigned)state->r[8], (unsigned)state->r[9],
++                       (unsigned)state->r[10], sw2[0], sw2[1], sw2[2], sw2[3],
++                       sw2[4], sw2[5], sw2[6], sw2[7]);
++            }
++            if (code == 336)
++                printf("N31 PIARGS r0=%x r1=%x r2=%x r3=%x r4=%x r5=%x r6=%x r7=%x lr=%x\n",
++                       (unsigned)state->r[0], (unsigned)state->r[1], (unsigned)state->r[2],
++                       (unsigned)state->r[3], (unsigned)state->r[4], (unsigned)state->r[5],
++                       (unsigned)state->r[6], (unsigned)state->r[7], (unsigned)state->lr);
++            printf("N31-SC %u p%d t%x %u %s a=%x,%x,%x,%x", idx, p->p_pid, tid, code,
++                   syscallnames[code >= NUM_SYSENT ? 63 : code],
++                   (unsigned)uthread->uu_arg[0], (unsigned)uthread->uu_arg[1],
++                   (unsigned)uthread->uu_arg[2], (unsigned)uthread->uu_arg[3]);
++            /* path-taking calls: also print the user path string */
++            if (code == 5 || code == 338 || code == 33 || code == 398 || code == 423 ||
++                code == 58 || code == 340 || code == 341 || code == 220 || code == 221) {
++                char n31_path[160];
++                size_t n31_plen = 0;
++                n31_path[0] = '\0';
++                (void)copyinstr((user_addr_t)uthread->uu_arg[0], n31_path, sizeof(n31_path) - 1, &n31_plen);
++                n31_path[sizeof(n31_path) - 1] = '\0';
++                printf(" path=%s", n31_path);
++            }
++            printf("\n");
++        }
++        /* n31_ustack=<secs>: once the system has been up <secs> seconds, dump the
++         * user stack (Thumb return-address candidates) of every thread of the
++         * traced process the first time it enters a syscall. */
++        static int n31_ustack_after = -1;
++        if (n31_ustack_after < 0) {
++            int v = 0;
++            n31_ustack_after = PE_parse_boot_argn("n31_ustack", &v, sizeof(v)) ? v : 0;
++        }
++        if (n31_ustack_after > 0 && n31_slot > 0) {
++            unsigned tid = (unsigned)thread_tid(thread);
++            static unsigned n31_us_tids[96];
++            static unsigned long long n31_us_last[96][8];
++            unsigned slot_i;
++            for (slot_i = 0; slot_i < 96 && n31_us_tids[slot_i] && n31_us_tids[slot_i] != tid; slot_i++) {}
++            if (slot_i < 96) {
++                clock_sec_t secs = 0;
++                clock_usec_t usecs = 0;
++                uint32_t words[160];
++                unsigned n = 0, k;
++                n31_us_tids[slot_i] = tid;
++                clock_get_system_microtime(&secs, &usecs);
++                /* from <secs> uptime: one sample per thread for each distinct
++                 * syscall number (so polling loops get a stack too) */
++                unsigned word = code >> 6, bit = code & 63U;   /* no shifts >= 64 (UB on ARM) */
++                if (secs < (clock_sec_t)n31_ustack_after || word >= 8 ||
++                    (n31_us_last[slot_i][word] & (1ULL << bit)))
++                    goto n31_ustack_out;
++                n31_us_last[slot_i][word] |= 1ULL << bit;
++                for (; n < 160; n++) {
++                    if (copyin((user_addr_t)(state->sp + 4U * n), &words[n], sizeof(words[n])) != 0)
++                        break;
++                }
++                printf("N31-USTACK p%d(%s) t%x %s pc=%x lr=%x sp=%x:", p->p_pid, p->p_comm, tid,
++                       syscallnames[code >= NUM_SYSENT ? 63 : code],
++                       (unsigned)state->pc, (unsigned)state->lr, (unsigned)state->sp);
++                for (k = 0; k < n; k++) {
++                    uint32_t w = words[k];
++                    /* code addresses (Thumb return addresses are odd) inside the
++                     * dyld cache / app text */
++                    if (w >= 0x1fe00000U && w < 0x34000000U)
++                        printf(" +%u:%x%s", k, w, (w & 1U) ? "" : "(e)");
++                }
++                printf("\n");
++            }
++n31_ustack_out: ;
++        }
++    }
++#endif
++#if defined(BOARD_CONFIG_S5L8740_N31)
++extern int n31_sctrace_slot(proc_t p);
++#endif
+ #if IOS7_COMPAT_PLATFORM
+     int lab_psynch_argument_error = 0;
+     if (!shift_args && (code == 303 || code == 304 || code == 305) &&
+@@ -841,9 +936,55 @@ void unix_syscall(arm_saved_state_t * state)
+             (void)copyinstr((user_addr_t)state->r[first + 5], rbuf, sizeof(rbuf), &rlen);
+         if (!rbuf[0] && state->r[first + 4])
+             (void)copyinstr((user_addr_t)state->r[first + 4], rbuf, sizeof(rbuf), &rlen);
+-        printf("N31 abort_with_payload pid=%d(%s) ns=%u code=0x%x/%x r4=0x%x r5=0x%x lr=0x%x reason=%s\n",
++        printf("N31 abort_with_payload pid=%d(%s) ns=%u code=0x%x/%x a3=0x%x a4=0x%x a5=0x%x a6=0x%x lr=0x%x reason=%s\n",
+                p->p_pid, p->p_comm, state->r[first], state->r[first + 1], state->r[first + 2],
+-               state->r[first + 4], state->r[first + 5], state->lr, rbuf);
++               state->r[first + 3], state->r[first + 4], state->r[first + 5],
++               state->r[first + 6], state->lr, rbuf);
++        {
++            /* arg3 is payload (often a message string); show a printable prefix. */
++            char pbuf[96];
++            size_t plen = 0;
++            if (state->r[first + 3] > 0x1000U) {
++                pbuf[0] = '\0';
++                if (copyinstr((user_addr_t)state->r[first + 3], pbuf, sizeof(pbuf), &plen) == 0 &&
++                    pbuf[0] >= 0x20 && pbuf[0] < 0x7f)
++                    printf("N31 abort payload3=\"%s\"\n", pbuf);
++            }
++        }
++        {
++            /* Dump the caller stack so the abort site can be resolved against the cache. */
++            uint32_t sw[128];
++            unsigned sn = 0, sk;
++            for (; sn < 128; sn++)
++                if (copyin((user_addr_t)(state->sp + 4U * sn), &sw[sn], sizeof(sw[sn])) != 0)
++                    break;
++            {
++                /* Walk the ARM frame-pointer chain: at r7 the prologue saved
++                 * {old r7, lr}; this names the abort caller even when the direct
++                 * return address is not in the first stack words. */
++                uint32_t fpp = state->r[7];
++                unsigned fi;
++                printf("N31 abort frames r7=%x:", (unsigned)fpp);
++                for (fi = 0; fi < 20 && fpp >= 0x1000U && fpp < 0x3ff00000U; fi++) {
++                    uint32_t save_fp = 0, save_lr = 0;
++                    if (copyin((user_addr_t)fpp, &save_fp, sizeof(save_fp)) != 0 ||
++                        copyin((user_addr_t)(fpp + 4), &save_lr, sizeof(save_lr)) != 0)
++                        break;
++                    printf(" f%u=%x", fi, save_lr);
++                    if (save_fp <= fpp)
++                        break;
++                    fpp = save_fp;
++                }
++                printf("\n");
++            }
++            printf("N31 abort stack pc=%x sp=%x:", (unsigned)state->pc, (unsigned)state->sp);
++            for (sk = 0; sk < sn; sk++) {
++                uint32_t w = sw[sk];
++                if (w >= 0x1a000000U && w < 0x34000000U)
++                    printf(" +%u:%x%s", sk, w, (w & 1U) ? "" : "(e)");
++            }
++            printf("\n");
++        }
+         psignal(p, SIGABRT);
+         error = 0;
+         uthread->uu_rval[0] = 0;
+@@ -859,6 +1000,23 @@ void unix_syscall(arm_saved_state_t * state)
+                p->p_comm, p->p_pid, code, state->r[first], state->r[first + 1], state->lr);
+         error = ENOSYS;
+         uthread->uu_rval[0] = 0;
++    } else if (code == 336 && ios7_compat_vmabi_enabled() && ios7_compat_ios_ver() >= 10) {
++        /* iOS 10 armv7k/fat libsyscall passes proc_info() with the AAPCS 64-bit
++         * alignment: r3 = pad, r4:r5 = arg64, r6 = buffer, r8 = buffersize.
++         * The generic 32-bit marshaller reads arg as r3:r4, buffer as r5 and size
++         * as r6, which produced EFAULT for every proc_pidinfo() call (libxpc then
++         * aborts at launchd startup). Marshal it here instead. */
++        extern int proc_info_internal(int callnum, int pid, int flavor, uint64_t arg,
++                                      user_addr_t buffer, uint32_t buffersize, int32_t *retval);
++        unsigned int first = shift_args ? 1 : 0;
++        uint64_t a64 = ((uint64_t)state->r[first + 5] << 32) | (uint64_t)state->r[first + 4];
++        uint32_t bsize = state->r[8];
++        if (bsize == 0 || bsize > 0x10000)
++            bsize = 0x400;
++        error = proc_info_internal((int)state->r[first], (int)state->r[first + 1],
++                                   (int)state->r[first + 2], a64,
++                                   (user_addr_t)state->r[first + 6], bsize,
++                                   &uthread->uu_rval[0]);
+     } else if (code == 295) {
+         /* Legacy iOS 4.x/5.x shared_region_map_np(fd, count, mappings) -> map with slide=0 */
+         unsigned int first = shift_args ? 1 : 0;
+@@ -973,6 +1131,37 @@ void unix_syscall(arm_saved_state_t * state)
+ #if defined(BOARD_CONFIG_QSD8250_LEO)
+     ios7leo_frontier_bsd_return(state,error);
+ #endif
++#if defined(BOARD_CONFIG_S5L8740_N31)
++    {
++        extern int n31_sctrace_enabled(void);
++        static unsigned int n31_sc_count_total = 0;
++        if (n31_sctrace_enabled() && n31_sctrace_slot(p) > 0) {
++            printf("N31-SR p%d t%x %u e=%d r=%x,%x\n", p->p_pid,
++                   (unsigned)thread_tid(thread), code, error,
++                   (unsigned)uthread->uu_rval[0], (unsigned)uthread->uu_rval[1]);
++            /* launchd jobs have no stderr file: echo what they write to fd 1/2
++             * (abort reasons, assertion text) so the serial log shows them. */
++            if ((code == 4 || code == 397) && error == 0 && n31_sc_count_total < 96 &&
++                ((unsigned)uthread->uu_arg[0] == 1 || (unsigned)uthread->uu_arg[0] == 2)) {
++                char n31_msg[208];
++                size_t n31_len = 0, n31_i;
++                unsigned n31_n = (unsigned)uthread->uu_rval[0];
++                if (n31_n > sizeof(n31_msg) - 1)
++                    n31_n = sizeof(n31_msg) - 1;
++                if (copyin((user_addr_t)uthread->uu_arg[1], n31_msg, n31_n) == 0) {
++                    n31_sc_count_total++;
++                    for (n31_i = 0; n31_i < n31_n; n31_i++)
++                        if (n31_msg[n31_i] != '\n' && (unsigned char)n31_msg[n31_i] < 0x20U)
++                            n31_msg[n31_i] = '.';
++                    n31_msg[n31_n] = '\0';
++                    n31_len = 0;
++                    printf("N31-W p%d fd=%u: %s\n", p->p_pid,
++                           (unsigned)uthread->uu_arg[0], n31_msg);
++                }
++            }
++        }
++    }
++#endif
+ #if defined(BOARD_CONFIG_S5L8740_N31)
+     {
+         extern int n31_debug_enabled(void);
+diff --git a/xnu/bsd/kern/bsd_init.c b/xnu/bsd/kern/bsd_init.c
+index af71bb3..61b8976 100644
+--- a/xnu/bsd/kern/bsd_init.c
++++ b/xnu/bsd/kern/bsd_init.c
+@@ -148,6 +148,11 @@
+ #include <vm/vm_protos.h>		/* for vnode_pager_bootstrap() */
+ #include <miscfs/devfs/devfsdefs.h>	/* for devfs_kernel_mount() */
+ #include <mach/host_priv.h>		/* for host_set_exception_ports() */
++#if defined(BOARD_CONFIG_S5L8740_N31)
++#include <ipc/ipc_types.h>
++#include <mach/port.h>
++#include <mach/task_special_ports.h>
++#endif
+ #include <kern/host.h>			/* for host_priv_self() */
+ #include <vm/vm_kern.h>			/* for kmem_suballoc() */
+ #include <sys/semaphore.h>		/* for psem_lock_init() */
+@@ -1138,6 +1143,34 @@ bsdinit_task(void)
+ 	bsd_init_task = get_threadtask(thread);
+ 	init_task_failure_data[0] = 0;
+ 
++#if defined(BOARD_CONFIG_S5L8740_N31)
++	{
++		/* iOS 10's libxpc requires the task to have a bootstrap port
++		 * (TASK_BOOTSTRAP_PORT, special port 4); this kernel never installed one,
++		 * so launchd's xpc_bootstrap_pipe() failed and libxpc aborted. Give init
++		 * a fresh receive-right port that it can serve its XPC namespace on. */
++		extern kern_return_t mach_port_allocate(ipc_space_t, mach_port_right_t,
++		                                        mach_port_name_t *);
++		extern kern_return_t ipc_object_copyin(ipc_space_t, mach_port_name_t,
++		                                       mach_msg_type_name_t, ipc_port_t *);
++		extern kern_return_t task_set_special_port(task_t, int, ipc_port_t);
++		extern void ipc_port_release_send(ipc_port_t);
++		ipc_space_t space = get_task_ipcspace(current_task());
++		mach_port_name_t bname = MACH_PORT_NULL;
++		ipc_port_t bport = (ipc_port_t)0;
++		kern_return_t kr1 = mach_port_allocate(space, MACH_PORT_RIGHT_RECEIVE, &bname);
++		kern_return_t kr2 = KERN_FAILURE, kr3 = KERN_FAILURE;
++		if (kr1 == KERN_SUCCESS)
++			kr2 = ipc_object_copyin(space, bname, MACH_MSG_TYPE_MAKE_SEND, &bport);
++		if (kr2 == KERN_SUCCESS)
++			kr3 = task_set_special_port(current_task(), TASK_BOOTSTRAP_PORT, bport);
++		if (kr2 == KERN_SUCCESS && kr3 != KERN_SUCCESS && bport != (ipc_port_t)0)
++			ipc_port_release_send(bport);
++		printf("N31 bootstrap port: name=0x%x kr=%d/%d/%d\n",
++		       (unsigned)bname, (int)kr1, (int)kr2, (int)kr3);
++	}
++#endif
++
+ #if CONFIG_MACF
+ 	mac_cred_label_associate_user(p->p_ucred);
+ 	mac_task_label_update_cred (p->p_ucred, (struct task *) p->task);
+diff --git a/xnu/bsd/kern/kern_event.c b/xnu/bsd/kern/kern_event.c
+index e968c9e..fda732b 100644
+--- a/xnu/bsd/kern/kern_event.c
++++ b/xnu/bsd/kern/kern_event.c
+@@ -203,6 +203,39 @@ static struct filterops vm_filtops = {
+ };
+ #endif /* VM_PRESSURE_EVENTS */
+ 
++/* Memory-pressure filter (EVFILT_MEMORYSTATUS): registration must succeed so that
++ * libdispatch/libsystem can set up their pressure sources; events are not generated
++ * by this kernel, which is enough for clients that only need the kevent to register. */
++static int	filt_msattach(struct knote *kn);
++static void	filt_msdetach(struct knote *kn);
++static int	filt_ms(struct knote *kn, long hint);
++static struct filterops memorystatus_filtops = {
++	.f_attach = filt_msattach,
++	.f_detach = filt_msdetach,
++	.f_event = filt_ms,
++};
++
++static int
++filt_msattach(struct knote *kn)
++{
++	kn->kn_flags |= EV_CLEAR;
++	return 0;
++}
++
++static void
++filt_msdetach(struct knote *kn)
++{
++	(void)kn;
++}
++
++static int
++filt_ms(struct knote *kn, long hint)
++{
++	(void)kn;
++	(void)hint;
++	return 0;
++}
++
+ extern struct filterops fs_filtops;
+ 
+ extern struct filterops sig_filtops;
+@@ -283,6 +316,7 @@ static struct filterops *sysfilt_ops[] = {
+ 	&bad_filtops,			/* EVFILT_VM */
+ #endif
+ 	&file_filtops,			/* EVFILT_SOCK */
++	&memorystatus_filtops,		/* EVFILT_MEMORYSTATUS */
+ };
+ 
+ /*
+diff --git a/xnu/bsd/kern/kern_exec.c b/xnu/bsd/kern/kern_exec.c
+index 85116d7..33c5367 100644
+--- a/xnu/bsd/kern/kern_exec.c
++++ b/xnu/bsd/kern/kern_exec.c
+@@ -3124,8 +3124,14 @@ exec_extract_strings(struct image_params *imgp)
+ 			int v = 0;
+ 			n31_ios_ver = PE_parse_boot_argn("ios_ver", &v, sizeof(v)) ? v : 0;
+ 		}
++		static int n31_no_ui = -1;
++		if (n31_no_ui < 0) {
++			int v = 0;
++			/* n31_noui=1: userland without /usr/lib/libn31ui.dylib (e.g. watchOS). */
++			n31_no_ui = PE_parse_boot_argn("n31_noui", &v, sizeof(v)) ? v : 0;
++		}
+ 		boolean_t is_app = FALSE;
+-		if (n31_ios_ver >= 6 && imgp->ip_strings) {
++		if (n31_ios_ver >= 6 && imgp->ip_strings && !n31_no_ui) {
+ 			const char *p = imgp->ip_strings;
+ 			for (int k = 0; k < 512 && p[k]; k++) {
+ 				if (p[k] == '.' && p[k+1] == 'a' && p[k+2] == 'p' && p[k+3] == 'p' && p[k+4] == '/') {
+diff --git a/xnu/bsd/kern/kern_mib.c b/xnu/bsd/kern/kern_mib.c
+index c8727f0..63147bc 100644
+--- a/xnu/bsd/kern/kern_mib.c
++++ b/xnu/bsd/kern/kern_mib.c
+@@ -401,9 +401,9 @@ SYSCTL_COMPAT_INT (_hw, HW_TB_FREQ,      tbfrequency_compat, CTLFLAG_RD | CTLFLA
+ SYSCTL_PROC(_hw, HW_MACHINE,      machine, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_MASKED | CTLFLAG_LOCKED, 0, HW_MACHINE, sysctl_hw_generic, "A", "");
+ SYSCTL_PROC(_hw, HW_MODEL,        model, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_MASKED | CTLFLAG_LOCKED, 0, HW_MODEL, sysctl_hw_generic, "A", "");
+ #if defined(BOARD_CONFIG_S5L8740_N31)
+-static char n31_hw_targettype[] = "N42";
+-static char n31_hw_target[]     = "N42AP";
+-static char n31_hw_product[]    = "iPhone5,2";
++char n31_hw_targettype[32] = "N42";   /* overridable by n31_board= (N31Peripherals.cpp) */
++char n31_hw_target[32]     = "N42AP";
++char n31_hw_product[32]    = "iPhone5,2";
+ SYSCTL_STRING(_hw, OID_AUTO, targettype, CTLFLAG_RD | CTLFLAG_LOCKED, n31_hw_targettype, 0, "");
+ SYSCTL_STRING(_hw, OID_AUTO, target,     CTLFLAG_RD | CTLFLAG_LOCKED, n31_hw_target, 0, "");
+ SYSCTL_STRING(_hw, OID_AUTO, product,    CTLFLAG_RD | CTLFLAG_LOCKED, n31_hw_product, 0, "");
+@@ -508,6 +508,16 @@ sysctl_mib_init(void)
+ 	cputype = cpu_type();
+ 	cpusubtype = cpu_subtype();
+ 	cputhreadtype = cpu_threadtype();
++#if defined(BOARD_CONFIG_S5L8740_N31)
++	{
++		/* n31_cpusubtype=<n>: report a different hw.cpusubtype (e.g. 11 = ARM_V7K
++		 * for watchOS armv7k userland) without changing the real CPU. */
++		extern int PE_parse_boot_argn(const char *, void *, int);
++		int n31_sub = 0;
++		if (PE_parse_boot_argn("n31_cpusubtype", &n31_sub, sizeof(n31_sub)) && n31_sub > 0)
++			cpusubtype = n31_sub;
++	}
++#endif
+ #if defined(__i386__) || defined (__x86_64__)
+     cpu64bit = (_get_cpu_capabilities() & k64Bit) == k64Bit;
+ #elif defined(__arm__)
+diff --git a/xnu/bsd/kern/proc_info.c b/xnu/bsd/kern/proc_info.c
+index 341028f..160923c 100644
+--- a/xnu/bsd/kern/proc_info.c
++++ b/xnu/bsd/kern/proc_info.c
+@@ -156,6 +156,16 @@ uint64_t get_dispatchqueue_offset_from_proc(void *p)
+ int
+ proc_info(__unused struct proc *p, struct proc_info_args * uap, int32_t *retval)
+ {
++#if defined(BOARD_CONFIG_S5L8740_N31)
++	if (p != NULL && p->p_pid == 1) {
++		static int n31_pi_logs = 0;
++		if (n31_pi_logs++ < 32)
++			printf("N31 proc_info call=%d pid=%d flavor=%u arg=0x%llx buf=0x%x size=%u\n",
++			       uap->callnum, uap->pid, (unsigned)uap->flavor,
++			       (unsigned long long)uap->arg, (unsigned)uap->buffer,
++			       (unsigned)uap->buffersize);
++	}
++#endif
+ 	return(proc_info_internal(uap->callnum, uap->pid, uap->flavor, uap->arg, uap->buffer, uap->buffersize, retval));
+ }
+ 
+diff --git a/xnu/bsd/kern/pthread_synch.c b/xnu/bsd/kern/pthread_synch.c
+index 564b1ce..6e152a9 100644
+--- a/xnu/bsd/kern/pthread_synch.c
++++ b/xnu/bsd/kern/pthread_synch.c
+@@ -125,6 +125,9 @@ extern kern_return_t mach_port_deallocate(ipc_space_t, mach_port_name_t);
+ extern kern_return_t semaphore_signal_internal_trap(mach_port_name_t);
+ 
+ extern void workqueue_thread_yielded(void);
++#if defined(BOARD_CONFIG_S5L8740_N31)
++extern int n31_wq_pthread80(void);
++#endif
+ 
+ #if defined(__i386__) || defined(__x86_64__)
+ extern boolean_t is_useraddr64_canonical(uint64_t addr64);
+@@ -1292,6 +1295,18 @@ out:
+ int
+ workq_kernreturn(struct proc *p, struct workq_kernreturn_args  *uap, __unused int32_t *retval)
+ {
++#if defined(BOARD_CONFIG_S5L8740_N31)
++	{
++		extern int n31_sctrace_enabled(void);
++		extern int n31_sctrace_slot(proc_t p);
++		if (n31_sctrace_enabled() && n31_sctrace_slot(p) > 0) {
++			printf("N31-WQ p%d t%x workq_kernreturn opt=%x item=%x prio=%x aff=%x\n",
++			       p->p_pid, (unsigned)thread_tid(current_thread()),
++			       (unsigned)uap->options, (unsigned)uap->item,
++			       (unsigned)uap->prio, (unsigned)uap->affinity);
++		}
++	}
++#endif
+         struct workqueue *wq;
+ 	int error	= 0;
+ 
+@@ -1382,6 +1397,20 @@ workq_kernreturn(struct proc *p, struct workq_kernreturn_args  *uap, __unused in
+ 					while (bit < 5 && !(qmask & (1U << bit)))
+ 						bit++;
+ 					priority = bit;
++					/*
++					 * n31_wq_p80=1: libpthread-80 (iOS 8.0 / watchOS 1.0, 12S12130e)
++					 * decodes the worker flags {9,0x11,0x15,0x19} back to
++					 * {0x1ff,0x2ff,0x4ff,0x8ff}. A request coded (1<<(3-bit))<<8
++					 * must therefore start a worker flagged ios8_qos_pri[bit+1],
++					 * not ios8_qos_pri[bit] (which lands one root-queue level
++					 * too low, so the worker finds nothing and exits).
++					 */
++					if (n31_wq_pthread80()) {
++						if (bit < 5)
++							priority = bit + 1;
++						else
++							priority = 5;
++					}
+ 				} else if (qlow == 5U) {
+ 					priority = 0;
+ 				} else if (qlow == 9U) {
+@@ -1548,7 +1577,18 @@ workq_kernreturn(struct proc *p, struct workq_kernreturn_args  *uap, __unused in
+ 			error = EINVAL;
+ 			break;
+ 	}
+-	return (error);
++#if defined(BOARD_CONFIG_S5L8740_N31)
++	{
++		extern int n31_sctrace_enabled(void);
++		extern int n31_sctrace_slot(proc_t p);
++		if (n31_sctrace_enabled() && n31_sctrace_slot(p) > 0) {
++			printf("N31-WQR p%d t%x workq_kernreturn -> e=%d r=%x\n", p->p_pid,
++			       (unsigned)thread_tid(current_thread()), error,
++			       (unsigned)(*retval));
++		}
++	}
++#endif
++		return (error);
+ }
+ 
+ /*
+@@ -2856,3 +2896,46 @@ pthread_init(void)
+ 	psynch_zoneinit();
+ #endif /* PSYNCH */
+ }
++
++#if defined(BOARD_CONFIG_S5L8740_N31)
++#include <pexpert/pexpert.h>
++int n31_sctrace_enabled(void)
++{
++	static int cached = -1;
++	if (cached < 0) {
++		int v = 0;
++		cached = PE_parse_boot_argn("n31_sctrace", &v, sizeof(v)) ? (v != 0) : 0;
++	}
++	return cached;
++}
++
++/* Trace slot for a process: 1..7 for the first processes, 8 for the process
++ * named by the n31_scname=<comm> boot-arg (e.g. n31_scname=SwitchBoard). */
++int n31_sctrace_slot(proc_t p)
++{
++	static int name_inited = 0;
++	static char name[MAXCOMLEN + 1];
++
++	if (!name_inited) {
++		name_inited = 1;
++		if (!PE_parse_boot_argn("n31_scname", name, sizeof(name)))
++			name[0] = 0;
++	}
++	if (name[0])
++		return strncmp(p->p_comm, name, sizeof(p->p_comm)) == 0 ? 8 : 0;
++	return (p->p_pid > 0 && p->p_pid < 8) ? p->p_pid : 0;
++}
++#endif
++
++#if defined(BOARD_CONFIG_S5L8740_N31)
++/* libpthread-80 worker-flag decoding (iOS 8.0 era userland such as watchOS 1.0). */
++int n31_wq_pthread80(void)
++{
++	static int cached = -1;
++	if (cached < 0) {
++		int v = 0;
++		cached = PE_parse_boot_argn("n31_wq_p80", &v, sizeof(v)) ? (v != 0) : 0;
++	}
++	return cached;
++}
++#endif
+diff --git a/xnu/bsd/sys/event.h b/xnu/bsd/sys/event.h
+index 0443c6a..9a5862d 100644
+--- a/xnu/bsd/sys/event.h
++++ b/xnu/bsd/sys/event.h
+@@ -76,9 +76,10 @@
+ 
+ #ifdef PRIVATE
+ #define EVFILT_SOCK		(-13)	/* Socket events */
++#define EVFILT_MEMORYSTATUS	(-14)	/* Memory pressure events (iOS 8+) */
+ #endif /* PRIVATE */
+ 
+-#define EVFILT_SYSCOUNT		13
++#define EVFILT_SYSCOUNT		14
+ #define EVFILT_THREADMARKER	EVFILT_SYSCOUNT /* Internal use only */
+ 
+ #pragma pack(4)
+diff --git a/xnu/iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/IOS7LeoDisplay.cpp b/xnu/iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/IOS7LeoDisplay.cpp
+index 7d282b8..9c91c85 100644
+--- a/xnu/iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/IOS7LeoDisplay.cpp
++++ b/xnu/iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/IOS7LeoDisplay.cpp
+@@ -2608,6 +2608,12 @@ IOReturn IOS7LabFramebufferClient::externalMethod(uint32_t selector,
+     IOReturn result=performExternalMethod(selector,args,&note);
+     if(prerequisite)leo_graphics_prereq_result(graphicsClient,graphicsOwnerPID,selector,result);
+     if(watched)noteGraphics(LEO_GRAPHICS_EVENT_METHOD,selector,result,note);
++    if(n31_debug_enabled())
++        IOLog("N31-FB p%u sel=%u sin=%u stin=%u sout=%u stout=%u -> %x\n",
++              (unsigned)graphicsOwnerPID,(unsigned)selector,
++              args?(unsigned)args->scalarInputCount:0u,args?(unsigned)args->structureInputSize:0u,
++              args?(unsigned)args->scalarOutputCount:0u,args?(unsigned)args->structureOutputSize:0u,
++              (unsigned)result);
+     return result;
+ }
+ 
+@@ -2629,13 +2635,15 @@ IOReturn IOS7LabFramebufferClient::performExternalMethod(uint32_t selector,
+         /* iPhone OS 1.1.5 submits 0x80 (128) bytes;
+          * iOS 2/3/4.2.1 (iPod2,1) SwapEnd submits 0x8c (140) bytes (2 layers);
+          * iOS 4.3.5 (iPod3,1) SwapEnd submits 0xd8 (216) bytes (3 layers);
++         * watchOS 1.0 (12S12130e) SwapEnd submits 0x13c (316) bytes, same layout as iOS 8;
+          * iOS 8.4.1 (iPod5,1) SwapEnd submits 0x14c (332) bytes (w[6]=tx, w[7]=layer0 surf);
+          * iOS 9.3.5 (iPod5,1) SwapEnd submits 0x220 (544) bytes (w[6]=tx, w[7]=layer0 surf);
+          * iOS 10.3.4 (iPhone5,2) SwapEnd submits 0x254 (596) bytes (w[6]=tx, w[7]=layer0 surf).
+          * All 0x80/0x8c/0xd8 have w4[0]=tx, w4[1]=layer0 surf. */
+         if (!args->scalarInputCount && args->structureInput &&
+             (args->structureInputSize == 0x80U || args->structureInputSize == 0x8cU ||
+-             args->structureInputSize == 0xd8U || args->structureInputSize == 0x138U ||
++             args->structureInputSize == 0xd8U || args->structureInputSize == 0x13cU ||
++             args->structureInputSize == 0x138U ||
+              args->structureInputSize == 0x14cU || args->structureInputSize == 0x220U ||
+              args->structureInputSize == 0x254U) &&
+             !args->scalarOutputCount && !args->structureOutputSize) {
+@@ -2645,7 +2653,8 @@ IOReturn IOS7LabFramebufferClient::performExternalMethod(uint32_t selector,
+             memset(w4, 0, sizeof(w4));
+             memcpy(w4, args->structureInput, csz);
+             bool is_ios10_swap = (args->structureInputSize == 0x254U);
+-            bool is_ios8_swap = (args->structureInputSize == 0x138U ||
++            bool is_ios8_swap = (args->structureInputSize == 0x13cU ||
++                                 args->structureInputSize == 0x138U ||
+                                  args->structureInputSize == 0x14cU ||
+                                  args->structureInputSize == 0x220U);
+             uint32_t req_tx = is_ios10_swap ? w4[14] : (is_ios8_swap ? w4[6] : w4[0]);
+@@ -3086,6 +3095,12 @@ IOReturn IOS7LabFramebufferClient::performExternalMethod(uint32_t selector,
+         !args->scalarOutputCount && !args->structureOutputSize) {
+         return kIOReturnSuccess;
+     }
++    /* watchOS 1.0 (12S12130e) render server (hidd.nonui) issues sel 51 with one
++     * scalar during startup; accept it so the display bring-up continues. */
++    if (selector == 51 && args->scalarInputCount == 1 && !args->structureInputSize &&
++        !args->scalarOutputCount && !args->structureOutputSize) {
++        return kIOReturnSuccess;
++    }
+ #endif
+     if (args->scalarInputCount || args->structureInputSize || args->structureOutputSize) {
+ #if defined(BOARD_CONFIG_S5L8740_N31)
+diff --git a/xnu/iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/N31Peripherals.cpp b/xnu/iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/N31Peripherals.cpp
+index 2be737e..f8a83d4 100644
+--- a/xnu/iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/N31Peripherals.cpp
++++ b/xnu/iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/N31Peripherals.cpp
+@@ -2213,9 +2213,32 @@ void n31_register_peripherals(IOService *platform)
+             /* Keep IODeviceTree:/compatible as N72AP (1x non-Retina iPod, no baseband/camera)
+              * so SpringBoard, VirtualAudio, and MobileGestalt stay 100% healthy on all releases,
+              * while reporting the exact per-OS ProductType (model) + ChipID for Finder/iTunes sync. */
++            /* n31_board=<Board>[/Product]: present another board identity, e.g.
++             * N28aAP/Watch1,2 for the watchOS 1.0 factory image (FactoryDiags and Celestial
++             * pick per-device configuration by board name and have no entry for N72). */
++            char n31Board[96] = {0};
++            if (PE_parse_boot_argn("n31_board", n31Board, sizeof(n31Board) - 2)) {
++                char *product = strchr(n31Board, '/');
++                if (product) { *product++ = '\0'; dtModel = product; }
++                IOLog("N31 board override: compatible=%s model=%s\n", n31Board, dtModel);
++            }
+             if (dtRoot) {
+                 OSData *dModel = OSData::withBytes(dtModel, (unsigned int)(strlen(dtModel) + 1));
+                 if (dModel) { dtRoot->setProperty("model", dModel); dModel->release(); }
++                if (n31Board[0]) {
++                    char compat[128];
++                    size_t used = strlcpy(compat, n31Board, sizeof(compat) - 16) + 1;
++                    used += strlcpy(compat + used, "AppleARM", sizeof(compat) - used - 1) + 1;
++                    OSData *dCompat = OSData::withBytes(compat, (unsigned int)used);
++                    if (dCompat) { dtRoot->setProperty("compatible", dCompat); dCompat->release(); }
++                    extern char n31_hw_targettype[], n31_hw_target[], n31_hw_product[];
++                    strlcpy(n31_hw_product, dtModel, 32);
++                    strlcpy(n31_hw_target, n31Board, 32);
++                    strlcpy(n31_hw_targettype, n31Board, 32);
++                    size_t tl = strlen(n31_hw_targettype);
++                    if (tl > 2 && !strcmp(n31_hw_targettype + tl - 2, "AP"))
++                        n31_hw_targettype[tl - 2] = '\0';
++                }
+                 IORegistryEntry *chosen = dtRoot->childFromPath("chosen", gIODTPlane);
+                 if (chosen) {
+                     OSData *dChip = OSData::withBytes(&dtChipId, sizeof(dtChipId));
+diff --git a/xnu/pexpert/arm/pe_s5l8740_n31.c b/xnu/pexpert/arm/pe_s5l8740_n31.c
+index 48c2d2b..a8dc72a 100644
+--- a/xnu/pexpert/arm/pe_s5l8740_n31.c
++++ b/xnu/pexpert/arm/pe_s5l8740_n31.c
+@@ -1584,8 +1584,15 @@ void S5L8740_handle_interrupt(void *context)
+             for (unsigned i = 0; i < 16u; i++) gN31ProfProcs[i].ticks = 0;
+         }
+ 
+-        /* In NanoEmu, drain any queued host->guest test control bytes from UART3 RX */
+-        if (gN31UartBase && !n31_is_real_hw() && (gN31TickCount % 5u) == 0u) {
++        /* In NanoEmu, drain any queued host->guest test control bytes from UART3 RX.
++         * n31_ctl=1 forces this on emulators whose LCD model makes n31_is_real_hw()
++         * report real silicon (NanoEmu does), so TCH/BTN injection still works. */
++        static int n31_ctl_force = -1;
++        if (n31_ctl_force < 0) {
++            int v = 0;
++            n31_ctl_force = PE_parse_boot_argn("n31_ctl", &v, sizeof(v)) ? v : 0;
++        }
++        if (gN31UartBase && (n31_ctl_force || !n31_is_real_hw()) && (gN31TickCount % 5u) == 0u) {
+             for (unsigned n = 0; n < 128u && (REG32(gN31UartBase + UART_UTRSTAT) & 1u); n++) {
+                 n31_ctl_push_byte((uint8_t)(REG32(gN31UartBase + UART_URXH) & 0xffu));
+             }
