@@ -1,0 +1,41 @@
+watchOS 3.0 (14S281a) scanout: pick the newest non-black offscreen surface
+
+The 2.1 line renders through the CPU compositor shim, which draws into its own
+IOSurface; the 2.1 driver picked that surface up with NONBLACK-PICK because the
+layer surface backboardd submitted stayed black (no GPU). watchOS 3.0 submits a
+real layer surface id in its 0x220 SwapEnd, but that surface is still never
+rasterized, so the same pick has to run for the 0x220/armv7k path as well.
+
+---
+
+--- a/xnu/iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/IOS7LeoDisplay.cpp
++++ b/xnu/iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/IOS7LeoDisplay.cpp
+@@ -2743,6 +2743,10 @@
+          * All 0x80/0x8c/0xd8 have w4[0]=tx, w4[1]=layer0 surf. */
+         const bool watch2Swap = args->structureInputSize == 0x248U &&
+             ios7_compat_ios_ver() == 9 && n31_armv7k_opted_in();
++        /* watchOS 3.0 (14S281a InternalUI) submits 0x220 with a real layer surface id,
++         * but backboardd never rasterizes it (no GPU), so the submitted surface stays black.
++         * Pick the newest 240x432 offscreen surface that actually has pixels instead. */
++        const bool watch3Swap = args->structureInputSize == 0x220U && ios7_compat_armv7k();
+         if (!args->scalarInputCount && args->structureInput &&
+             (watch2Swap || args->structureInputSize == 0x80U || args->structureInputSize == 0x8cU ||
+              args->structureInputSize == 0xd8U || args->structureInputSize == 0x13cU ||
+@@ -2838,7 +2842,7 @@
+                       is_ios10_swap ? w4[18] : (is_ios8_swap ? w4[10] : 0U));
+             }
+ #if defined(BOARD_CONFIG_S5L8740_N31)
+-            if (watch2Swap && surf == 0) {
++            if ((watch2Swap && surf == 0) || watch3Swap) {
+                 /* N31DIAG H2 probe: across 120 historical dumps w[7..10] were always 0, while
+                  * w[1]==w[3] was a per-boot constant small id. Test it against real ownership. */
+                 uint32_t cw = 0, ch = 0;
+@@ -2884,7 +2888,7 @@
+                 if (pick) {
+                     IOLog("N31DIAG NONBLACK-PICK swap=%u surf=%u nonblack=%u\n", swapIdx, pick, pickNb);
+                     surf = pick;
+-                } else {
++                } else if (watch2Swap) {
+                     pick = w1ok ? w4[1] : (w3ok ? w4[3] : 0U);
+                     if (pick) {
+                         static unsigned int fbLogs;
