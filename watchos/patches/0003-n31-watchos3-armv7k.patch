@@ -1,0 +1,937 @@
+diff --git a/n31/tools/hfs_fix_owners.py b/n31/tools/hfs_fix_owners.py
+index 8d06fcb..b6ef772 100644
+--- a/n31/tools/hfs_fix_owners.py
++++ b/n31/tools/hfs_fix_owners.py
+@@ -77,6 +77,11 @@ def main():
+         installd_id = find_child(var_id, "installd") if var_id else None
+         db_id = find_child(var_id, "db") if var_id else None
+         lsd_id = find_child(db_id, "lsd") if db_id else None
++        lsd_container_id = var_id
++        for component in ("containers", "Data", "System", "com.apple.lsd"):
++            if lsd_container_id is None:
++                break
++            lsd_container_id = find_child(lsd_container_id, component)
+         print(f"CNIDs: private={priv_id} var={var_id} mobile={mobile_id} Keychains={keychains_id} installd={installd_id} lsd={lsd_id}")
+ 
+         def is_under(target_id, pid, cid):
+@@ -101,7 +106,8 @@ def main():
+         fixed_secd = 0
+         fixed_instd = 0
+         for data_off, rec_type, parent_id, cnid in leaf_records:
+-            if is_under(mobile_id, parent_id, cnid) or is_under(lsd_id, parent_id, cnid):
++            if any(is_under(folder, parent_id, cnid)
++                   for folder in (mobile_id, lsd_id, lsd_container_id)):
+                 uid, gid = 501, 501
+                 fixed_mobile += 1
+             elif is_under(keychains_id, parent_id, cnid):
+diff --git a/n31/xboot/pack_bundle.py b/n31/xboot/pack_bundle.py
+index 7daad63..85c3542 100755
+--- a/n31/xboot/pack_bundle.py
++++ b/n31/xboot/pack_bundle.py
+@@ -9,6 +9,7 @@ import os
+ import struct
+ import subprocess
+ import sys
++import uuid
+ 
+ PHYS_BASE = 0x08000000
+ VIRT_BASE = 0x80000000
+@@ -96,7 +97,7 @@ class DTNode:
+             out += ch.serialize()
+         return bytes(out)
+ 
+-def build_device_tree(ramdisk_pa=0, ramdisk_len=0):
++def build_device_tree(ramdisk_pa=0, ramdisk_len=0, platform_uuid=None):
+     mem_map_props = [
+         ("name", b"memory-map\x00"),
+     ]
+@@ -170,6 +171,13 @@ def build_device_tree(ramdisk_pa=0, ramdisk_len=0):
+         ("udid-version", struct.pack("<I", 1)),
+     ])
+ 
++    children = [chosen, cpus, arm_io, product]
++    if platform_uuid is not None:
++        children.append(DTNode([
++            ("name", b"options\x00"),
++            ("platform-uuid", platform_uuid.bytes),
++        ]))
++
+     root = DTNode([
+         ("name", b"device-tree\x00"),
+         ("model", b"iPod2,1\x00"),
+@@ -182,7 +190,7 @@ def build_device_tree(ramdisk_pa=0, ramdisk_len=0):
+         ("clock-frequency", struct.pack("<I", 24000000)),
+         ("#address-cells", struct.pack("<I", 1)),
+         ("#size-cells", struct.pack("<I", 1)),
+-    ], children=[chosen, cpus, arm_io, product])
++    ], children=children)
+ 
+     return root.serialize()
+ 
+@@ -240,6 +248,8 @@ def main():
+     ap.add_argument("--ramdisk", default=None)
+     ap.add_argument("--manifest", default=None)
+     ap.add_argument("--bootargs", default="-v serial=3 debug=0x8 amfi_allow_any_signature=1 cs_enforcement_disable=1")
++    ap.add_argument("--platform-uuid", type=uuid.UUID,
++                    help="publish a stable host UUID through the device tree")
+     ap.add_argument("--keep-syms", action="store_true", help="Keep ~988 KiB __LINKEDIT in DRAM (default strips to reclaim RAM)")
+     ap.add_argument("--out", required=True)
+     args = ap.parse_args()
+@@ -284,14 +294,14 @@ def main():
+         with open(args.ramdisk, "rb") as f:
+             ramdisk_bytes = f.read()
+         # Placeholder DT size estimate to place ramdisk after DT
+-        tmp_dt = build_device_tree(0x08800000, len(ramdisk_bytes))
++        tmp_dt = build_device_tree(0x08800000, len(ramdisk_bytes), args.platform_uuid)
+         ramdisk_pa = align_up(dt_pa + len(tmp_dt), 0x1000)
+         ramdisk_len = align_up(len(ramdisk_bytes), 0x1000)
+-        dt_bytes = build_device_tree(ramdisk_pa, ramdisk_len)
++        dt_bytes = build_device_tree(ramdisk_pa, ramdisk_len, args.platform_uuid)
+         assert dt_pa + len(dt_bytes) <= ramdisk_pa
+         top_pa = align_up(ramdisk_pa + ramdisk_len, 0x4000)
+     else:
+-        dt_bytes = build_device_tree(0, 0)
++        dt_bytes = build_device_tree(platform_uuid=args.platform_uuid)
+         top_pa = align_up(dt_pa + len(dt_bytes), 0x4000)
+ 
+     bootargs_bytes = build_boot_args(top_pa, dt_va, len(dt_bytes), args.bootargs)
+diff --git a/xnu/bsd/dev/arm/unix_syscalls.c b/xnu/bsd/dev/arm/unix_syscalls.c
+index e0618c2..6dbaa22 100644
+--- a/xnu/bsd/dev/arm/unix_syscalls.c
++++ b/xnu/bsd/dev/arm/unix_syscalls.c
+@@ -77,6 +77,7 @@
+ #include <sys/proc_internal.h>
+ #include <sys/user.h>
+ #include <sys/sysproto.h>
++#include <sys/syscall.h>
+ #include <sys/sysent.h>
+ #include <sys/ucontext.h>
+ #include <sys/wait.h>
+@@ -394,6 +395,47 @@ ios7lab_psynch_stack_tail(uint32_t code, uint32_t userSP,
+ }
+ 
+ 
++#if defined(BOARD_CONFIG_S5L8740_N31)
++static int
++n31_armv7k_psynch_cv(unsigned int code, const arm_saved_state_t *state,
++                     uint32_t *arguments)
++{
++    const uint32_t *regs = state->r;
++    uint32_t stack[5];
++    size_t stack_size = code == SYS_psynch_cvbroad ? 16 : sizeof(stack);
++
++    /* The libsyscall stub saves r4,r5,r6,r8 before loading argument
++     * words 4..7. Remaining words begin at the original SP + 16. */
++    int error = copyin((user_addr_t)state->sp + 32, stack, stack_size);
++    if (error)
++        return error;
++
++    /* Skip r1 padding before cvlsgen and pack the remaining words
++     * into the existing 32-bit syscall structures. */
++    arguments[1] = regs[2];
++    arguments[2] = regs[3];
++    arguments[3] = regs[4];
++    arguments[4] = regs[5];
++    arguments[5] = regs[6];
++    switch (code) {
++    case SYS_psynch_cvbroad:
++        arguments[6] = regs[8];
++        memcpy(arguments + 7, stack, stack_size);
++        break;
++    case SYS_psynch_cvsignal:
++        /* r8 is padding before the two 64-bit values on the stack. */
++        memcpy(arguments + 6, stack, stack_size);
++        break;
++    case SYS_psynch_cvwait:
++        arguments[6] = regs[8];
++        arguments[7] = stack[0]; /* flags */
++        memcpy(arguments + 8, stack + 2, 3 * sizeof(uint32_t));
++        break;
++    }
++    return 0;
++}
++#endif
++
+ /* Scoped legacy event-queue compatibility: a real kqueue and CLOEXEC,
+  * intentionally without fd-guard enforcement, as in the accepted QEMU path. */
+ static int
+@@ -533,6 +575,60 @@ void unix_syscall(arm_saved_state_t * state)
+         }
+     }
+ 
++#if defined(BOARD_CONFIG_S5L8740_N31)
++    if (!shift_args && n31_armv7k_syscall_abi() && code == SYS_mmap) {
++        /* __mmap loads fd, padding, and off_t into r4, r5, r6:r8. */
++        uint64_t offset = ((uint64_t)state->r[8] << 32) | state->r[6];
++        memcpy((char *)uthread->uu_arg + offsetof(struct mmap_args, pos),
++               &offset, sizeof(offset));
++    }
++    if (!shift_args && n31_armv7k_syscall_abi() &&
++        (code == SYS_pread || code == SYS_pread_nocancel ||
++         code == SYS_pwrite || code == SYS_pwrite_nocancel)) {
++        /* The armv7k ARM stubs load the aligned off_t into r4:r5.
++         * Copy it to the kernel argument structure, skipping r3. */
++        uint64_t offset = ((uint64_t)state->r[5] << 32) | state->r[4];
++        _Static_assert(offsetof(struct pread_args, offset) ==
++                       offsetof(struct pread_nocancel_args, offset) &&
++                       offsetof(struct pread_args, offset) ==
++                       offsetof(struct pwrite_args, offset) &&
++                       offsetof(struct pread_args, offset) ==
++                       offsetof(struct pwrite_nocancel_args, offset),
++                       "positional I/O argument layouts differ");
++        memcpy((char *)uthread->uu_arg + offsetof(struct pread_args, offset),
++               &offset, sizeof(offset));
++    }
++    if (!shift_args && n31_armv7k_syscall_abi()) {
++        /* These stubs leave a register gap before off_t in r2:r3. */
++        uint64_t offset = ((uint64_t)state->r[3] << 32) | state->r[2];
++        char *arguments = (char *)uthread->uu_arg;
++        switch (code) {
++        case SYS_psynch_mutexwait:
++        case SYS_psynch_mutexdrop:
++            /* r3 is padding before the 64-bit owner ID. */
++            uthread->uu_arg[3] = state->r[4];
++            uthread->uu_arg[4] = state->r[5];
++            uthread->uu_arg[5] = state->r[6];
++            break;
++        case SYS_ftruncate:
++            memcpy(arguments + offsetof(struct ftruncate_args, length),
++                   &offset, sizeof(offset));
++            break;
++        case SYS_truncate:
++            memcpy(arguments + offsetof(struct truncate_args, length),
++                   &offset, sizeof(offset));
++            break;
++        case SYS_lseek: {
++            int whence = (int)state->r[4];
++            memcpy(arguments + offsetof(struct lseek_args, offset),
++                   &offset, sizeof(offset));
++            memcpy(arguments + offsetof(struct lseek_args, whence),
++                   &whence, sizeof(whence));
++            break;
++        }
++        }
++    }
++#endif
+ #if defined(BOARD_CONFIG_S5L8740_N31)
+     /* n31_sctrace=1: trace every BSD syscall of the first few processes (launchd diagnosis). */
+     {
+@@ -632,8 +728,14 @@ extern int n31_sctrace_slot(proc_t p);
+     int lab_psynch_argument_error = 0;
+     if (!shift_args && (code == 303 || code == 304 || code == 305) &&
+         ios7_compat_vmabi_enabled()) {
+-        lab_psynch_argument_error = ios7lab_psynch_stack_tail((uint32_t)code,
+-            state->sp, (uint32_t *)uthread->uu_arg, (unsigned)callp->sy_narg);
++#if defined(BOARD_CONFIG_S5L8740_N31)
++        if (n31_armv7k_syscall_abi())
++            lab_psynch_argument_error = n31_armv7k_psynch_cv(code, state,
++                (uint32_t *)uthread->uu_arg);
++        else
++#endif
++            lab_psynch_argument_error = ios7lab_psynch_stack_tail((uint32_t)code,
++                state->sp, (uint32_t *)uthread->uu_arg, (unsigned)callp->sy_narg);
+     }
+ #endif
+ 
+@@ -932,7 +1034,9 @@ extern int n31_sctrace_slot(proc_t p);
+         char rbuf[160];
+         size_t rlen = 0;
+         rbuf[0] = '\0';
+-        if (state->r[first + 5])
++        if (ios7_compat_ios_ver() >= 10 && !shift_args && state->r[6])
++            (void)copyinstr((user_addr_t)state->r[6], rbuf, sizeof(rbuf), &rlen);
++        if (!rbuf[0] && state->r[first + 5])
+             (void)copyinstr((user_addr_t)state->r[first + 5], rbuf, sizeof(rbuf), &rlen);
+         if (!rbuf[0] && state->r[first + 4])
+             (void)copyinstr((user_addr_t)state->r[first + 4], rbuf, sizeof(rbuf), &rlen);
+@@ -1000,7 +1104,8 @@ extern int n31_sctrace_slot(proc_t p);
+                p->p_comm, p->p_pid, code, state->r[first], state->r[first + 1], state->lr);
+         error = ENOSYS;
+         uthread->uu_rval[0] = 0;
+-    } else if (code == 336 && ios7_compat_vmabi_enabled() && ios7_compat_ios_ver() >= 10) {
++    } else if (code == 336 && ios7_compat_vmabi_enabled() &&
++               (ios7_compat_ios_ver() >= 10 || n31_armv7k_syscall_abi())) {
+         /* iOS 10 armv7k/fat libsyscall passes proc_info() with the AAPCS 64-bit
+          * alignment: r3 = pad, r4:r5 = arg64, r6 = buffer, r8 = buffersize.
+          * The generic 32-bit marshaller reads arg as r3:r4, buffer as r5 and size
+diff --git a/xnu/bsd/kern/bsd_init.c b/xnu/bsd/kern/bsd_init.c
+index 61b8976..3ad2852 100644
+--- a/xnu/bsd/kern/bsd_init.c
++++ b/xnu/bsd/kern/bsd_init.c
+@@ -149,6 +149,7 @@
+ #include <miscfs/devfs/devfsdefs.h>	/* for devfs_kernel_mount() */
+ #include <mach/host_priv.h>		/* for host_set_exception_ports() */
+ #if defined(BOARD_CONFIG_S5L8740_N31)
++#include <arm/ios7_compat.h>
+ #include <ipc/ipc_types.h>
+ #include <mach/port.h>
+ #include <mach/task_special_ports.h>
+@@ -1144,11 +1145,8 @@ bsdinit_task(void)
+ 	init_task_failure_data[0] = 0;
+ 
+ #if defined(BOARD_CONFIG_S5L8740_N31)
+-	{
+-		/* iOS 10's libxpc requires the task to have a bootstrap port
+-		 * (TASK_BOOTSTRAP_PORT, special port 4); this kernel never installed one,
+-		 * so launchd's xpc_bootstrap_pipe() failed and libxpc aborted. Give init
+-		 * a fresh receive-right port that it can serve its XPC namespace on. */
++	if (!ios7_compat_armv7k()) {
++		/* Keep the earlier userland's init bootstrap configuration. */
+ 		extern kern_return_t mach_port_allocate(ipc_space_t, mach_port_right_t,
+ 		                                        mach_port_name_t *);
+ 		extern kern_return_t ipc_object_copyin(ipc_space_t, mach_port_name_t,
+diff --git a/xnu/bsd/kern/kern_descrip.c b/xnu/bsd/kern/kern_descrip.c
+index 12bf71b..9a27fb8 100644
+--- a/xnu/bsd/kern/kern_descrip.c
++++ b/xnu/bsd/kern/kern_descrip.c
+@@ -2535,7 +2535,7 @@ fstat1(proc_t p, int fd, user_addr_t ub, user_addr_t xsecurity, user_addr_t xsec
+ 		struct user64_stat user64_sb;
+ 		struct user32_stat user32_sb;
+ 		struct user64_stat64 user64_sb64;
+-		struct user32_stat64 user32_sb64;
++		union user32_stat64_out user32_sb64;
+ 	} dest;
+ 	int error, my_size;
+ 	int funnel_state;
+@@ -2615,8 +2615,7 @@ fstat1(proc_t p, int fd, user_addr_t ub, user_addr_t xsecurity, user_addr_t xsec
+ 				my_size = sizeof(dest.user64_sb64);
+ 				sbp = (caddr_t)&dest.user64_sb64;
+ 			} else {
+-				munge_user32_stat64(&source.sb64, &dest.user32_sb64); 
+-				my_size = sizeof(dest.user32_sb64);
++				my_size = munge_user32_stat64(&source.sb64, &dest.user32_sb64);
+ 				sbp = (caddr_t)&dest.user32_sb64;
+ 			}
+ 		} else {
+diff --git a/xnu/bsd/kern/kern_event.c b/xnu/bsd/kern/kern_event.c
+index fda732b..0eb385d 100644
+--- a/xnu/bsd/kern/kern_event.c
++++ b/xnu/bsd/kern/kern_event.c
+@@ -82,6 +82,9 @@
+ #include <sys/vnode_internal.h>
+ #include <string.h>
+ #include <sys/proc_info.h>
++#if defined(BOARD_CONFIG_S5L8740_N31)
++#include <arm/ios7_compat.h>
++#endif
+ 
+ #include <kern/lock.h>
+ #include <kern/clock.h>
+@@ -1912,6 +1915,13 @@ kevent_register(struct kqueue *kq, struct kevent64_s *kev, __unused struct proc
+ 	struct fileproc *fp = NULL;
+ 	struct knote *kn = NULL;
+ 	int error = 0;
++#if defined(BOARD_CONFIG_S5L8740_N31)
++	const int request_vanish = n31_armv7k_syscall_abi() &&
++	    (kev->flags & N31_EV_VANISHED);
++	if (request_vanish && (kev->flags & (EV_ADD | EV_DISPATCH | 0x0100U)) !=
++	    (EV_ADD | EV_DISPATCH | 0x0100U))
++		return EINVAL;
++#endif
+ 
+ 	if (kev->filter < 0) {
+ 		if (kev->filter + EVFILT_SYSCOUNT < 0)
+@@ -1996,6 +2006,14 @@ kevent_register(struct kqueue *kq, struct kevent64_s *kev, __unused struct proc
+ 			kn->kn_kevent = *kev;
+ 			kn->kn_inuse = 1;  /* for f_attach() */
+ 			kn->kn_status = KN_ATTACHING;
++#if defined(BOARD_CONFIG_S5L8740_N31)
++			if (request_vanish) {
++				/* Registration requests must not mark live events as vanished. */
++				kn->kn_flags &= ~N31_EV_VANISHED;
++				if (kev->filter == EVFILT_MACHPORT)
++					kn->kn_status |= N31_KN_REQVANISH;
++			}
++#endif
+ 
+ 			/* before anyone can find it */
+ 			if (kev->flags & EV_DISABLE)
+diff --git a/xnu/bsd/kern/kern_exec.c b/xnu/bsd/kern/kern_exec.c
+index 33c5367..3fba845 100644
+--- a/xnu/bsd/kern/kern_exec.c
++++ b/xnu/bsd/kern/kern_exec.c
+@@ -885,6 +885,15 @@ grade:
+ 		goto badtoolate;
+ 	}
+ 
++#if defined(BOARD_CONFIG_S5L8740_N31)
++	{
++		extern int n31_debug_enabled(void);
++		if (ios7_compat_ios_ver() >= 10 && p->p_pid == 1 && n31_debug_enabled())
++			printf("N31 init Mach-O: header=%llx entry=%llx\n",
++			       (unsigned long long)load_result.mach_header,
++			       (unsigned long long)load_result.entry_point);
++	}
++#endif
+ #if BOARD_CONFIG_ARMPBA8
+ 	if (ios7lab_preferences_activating)
+ 		ios7lab_preferences_mach_header = (uint32_t)load_result.mach_header;
+diff --git a/xnu/bsd/sys/event.h b/xnu/bsd/sys/event.h
+index 9a5862d..b518858 100644
+--- a/xnu/bsd/sys/event.h
++++ b/xnu/bsd/sys/event.h
+@@ -384,6 +384,10 @@ struct knote {
+ #define KN_USEWAIT	0x10			/* wait for knote use */
+ #define KN_ATTACHING	0x20			/* event is pending attach */
+ #define KN_STAYQUEUED	0x40			/* force event to stay on queue */
++#if defined(BOARD_CONFIG_S5L8740_N31)
++#define N31_KN_REQVANISH 0x100           /* request Mach port disappearance events */
++#define N31_EV_VANISHED  0x0200
++#endif
+ 
+ #define kn_id		kn_kevent.ident
+ #define kn_filter	kn_kevent.filter
+diff --git a/xnu/bsd/sys/stat.h b/xnu/bsd/sys/stat.h
+index 237e45f..88b5f50 100644
+--- a/xnu/bsd/sys/stat.h
++++ b/xnu/bsd/sys/stat.h
+@@ -415,7 +415,14 @@ struct user32_stat64 {
+ } __attribute__((packed,aligned(4)));
+ 
+ extern void munge_user64_stat64(struct stat64 *sbp, struct user64_stat64 *usbp);
+-extern void munge_user32_stat64(struct stat64 *sbp, struct user32_stat64 *usbp);
++union user32_stat64_out {
++	struct user32_stat64 legacy;
++#if defined(BOARD_CONFIG_S5L8740_N31)
++	unsigned char armv7k[sizeof(struct user32_stat64) + 4];
++#endif
++};
++
++extern unsigned int munge_user32_stat64(struct stat64 *sbp, union user32_stat64_out *out);
+ 
+ #endif /* BSD_KERNEL_PRIVATE */
+ 
+diff --git a/xnu/bsd/vfs/vfs_syscalls.c b/xnu/bsd/vfs/vfs_syscalls.c
+index be650ec..c26e833 100644
+--- a/xnu/bsd/vfs/vfs_syscalls.c
++++ b/xnu/bsd/vfs/vfs_syscalls.c
+@@ -4683,7 +4683,7 @@ stat2(vfs_context_t ctx, struct nameidata *ndp, user_addr_t ub, user_addr_t xsec
+ 		struct user64_stat user64_sb;
+ 		struct user32_stat user32_sb;
+ 		struct user64_stat64 user64_sb64;
+-		struct user32_stat64 user32_sb64;
++		union user32_stat64_out user32_sb64;
+ 	} dest;
+ 	caddr_t sbp;
+ 	int error, my_size;
+@@ -4738,8 +4738,7 @@ stat2(vfs_context_t ctx, struct nameidata *ndp, user_addr_t ub, user_addr_t xsec
+ 			my_size = sizeof(dest.user64_sb64);
+ 			sbp = (caddr_t)&dest.user64_sb64;
+ 		} else {
+-			munge_user32_stat64(&source.sb64, &dest.user32_sb64); 
+-			my_size = sizeof(dest.user32_sb64);
++			my_size = munge_user32_stat64(&source.sb64, &dest.user32_sb64);
+ 			sbp = (caddr_t)&dest.user32_sb64;
+ 		}
+ 		/*
+@@ -9557,8 +9556,9 @@ void munge_user64_stat64(struct stat64 *sbp, struct user64_stat64 *usbp)
+ 	usbp->st_qspare[1] = sbp->st_qspare[1];
+ }
+ 
+-void munge_user32_stat64(struct stat64 *sbp, struct user32_stat64 *usbp)
++unsigned int munge_user32_stat64(struct stat64 *sbp, union user32_stat64_out *out)
+ {
++	struct user32_stat64 *usbp = &out->legacy;
+ 	bzero(usbp, sizeof(*usbp));
+ 
+ 	usbp->st_dev = sbp->st_dev;
+@@ -9595,6 +9595,19 @@ void munge_user32_stat64(struct stat64 *sbp, struct user32_stat64 *usbp)
+ 	usbp->st_lspare = sbp->st_lspare;
+ 	usbp->st_qspare[0] = sbp->st_qspare[0];
+ 	usbp->st_qspare[1] = sbp->st_qspare[1];
++#if defined(BOARD_CONFIG_S5L8740_N31)
++	if (n31_armv7k_syscall_abi()) {
++		/* armv7k aligns st_size at byte 64 rather than byte 60. */
++		const size_t size_offset = offsetof(struct user32_stat64, st_size);
++		_Static_assert(offsetof(struct user32_stat64, st_size) == 60,
++		               "unexpected 32-bit stat64 layout");
++		memmove(out->armv7k + size_offset + 4, out->armv7k + size_offset,
++		        sizeof(*usbp) - size_offset);
++		bzero(out->armv7k + size_offset, 4);
++		return sizeof(out->armv7k);
++	}
++#endif
++	return sizeof(*usbp);
+ }
+ 
+ #if defined(BOARD_CONFIG_S5L8740_N31)
+diff --git a/xnu/iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/IOS7LeoDisplay.cpp b/xnu/iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/IOS7LeoDisplay.cpp
+index 9c91c85..c6ed805 100644
+--- a/xnu/iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/IOS7LeoDisplay.cpp
++++ b/xnu/iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/IOS7LeoDisplay.cpp
+@@ -2366,7 +2366,7 @@ IOReturn IOS7LabFramebufferClient::registerNotificationPortGated(mach_port_t por
+ {
+     leo_graphics_port_gate_entry();
+     LeoGraphicsCall note={0,0,LEO_GRAPHICS_REASON_NONE,UINT32_MAX,false};
+-    if(type!=0){
++    if (type != 0 && !(type == 5 && ios7_compat_armv7k())) {
+         note.reason=LEO_GRAPHICS_REASON_ARGUMENT;
+         noteGraphics(LEO_GRAPHICS_EVENT_PORT,UINT32_MAX,kIOReturnUnsupported,note);
+         return kIOReturnUnsupported;
+@@ -2389,8 +2389,8 @@ IOReturn IOS7LabFramebufferClient::registerNotificationPortGated(mach_port_t por
+     if(timerResult!=kIOReturnSuccess)note.reason=LEO_GRAPHICS_REASON_TIMER;
+     noteGraphics(LEO_GRAPHICS_EVENT_PORT,UINT32_MAX,kIOReturnSuccess,note);
+     if(IPC_PORT_VALID(oldPort))releaseNotificationPort(oldPort);
+-    IOLog("IOS7LAB framebuffer notification-port type=0 port=%x refcon=%llx\n",
+-          port, refCon);
++    IOLog("IOS7LAB framebuffer notification-port type=%u port=%x refcon=%llx\n",
++          type, port, refCon);
+     return kIOReturnSuccess;
+ }
+ 
+@@ -2638,10 +2638,13 @@ IOReturn IOS7LabFramebufferClient::performExternalMethod(uint32_t selector,
+          * watchOS 1.0 (12S12130e) SwapEnd submits 0x13c (316) bytes, same layout as iOS 8;
+          * iOS 8.4.1 (iPod5,1) SwapEnd submits 0x14c (332) bytes (w[6]=tx, w[7]=layer0 surf);
+          * iOS 9.3.5 (iPod5,1) SwapEnd submits 0x220 (544) bytes (w[6]=tx, w[7]=layer0 surf);
++         * watchOS 2.1 (13S661) SwapEnd submits 0x248 with the same transaction/layer offsets.
+          * iOS 10.3.4 (iPhone5,2) SwapEnd submits 0x254 (596) bytes (w[6]=tx, w[7]=layer0 surf).
+          * All 0x80/0x8c/0xd8 have w4[0]=tx, w4[1]=layer0 surf. */
++        const bool watch2Swap = args->structureInputSize == 0x248U &&
++            ios7_compat_ios_ver() == 9 && n31_armv7k_opted_in();
+         if (!args->scalarInputCount && args->structureInput &&
+-            (args->structureInputSize == 0x80U || args->structureInputSize == 0x8cU ||
++            (watch2Swap || args->structureInputSize == 0x80U || args->structureInputSize == 0x8cU ||
+              args->structureInputSize == 0xd8U || args->structureInputSize == 0x13cU ||
+              args->structureInputSize == 0x138U ||
+              args->structureInputSize == 0x14cU || args->structureInputSize == 0x220U ||
+@@ -2653,7 +2656,7 @@ IOReturn IOS7LabFramebufferClient::performExternalMethod(uint32_t selector,
+             memset(w4, 0, sizeof(w4));
+             memcpy(w4, args->structureInput, csz);
+             bool is_ios10_swap = (args->structureInputSize == 0x254U);
+-            bool is_ios8_swap = (args->structureInputSize == 0x13cU ||
++            bool is_ios8_swap = (watch2Swap || args->structureInputSize == 0x13cU ||
+                                  args->structureInputSize == 0x138U ||
+                                  args->structureInputSize == 0x14cU ||
+                                  args->structureInputSize == 0x220U);
+@@ -3039,6 +3042,31 @@ IOReturn IOS7LabFramebufferClient::performExternalMethod(uint32_t selector,
+         return result;
+     }
+ #if defined(BOARD_CONFIG_S5L8740_N31)
++    if (selector == 72 && ios7_compat_armv7k() &&
++        args->scalarInput && args->scalarInputCount == 4 &&
++        args->scalarInput[2] == 5 && !args->scalarOutputCount &&
++        !args->structureInputSize && !args->structureOutputSize) {
++        /* Daytona enables VSync with {callback, framebuffer, type, 0}. */
++        LeoVsyncAction action = {LEO_VSYNC_CALLBACK, MACH_PORT_NULL, 0,
++            args->scalarInput[1], args->scalarInput[0], 0};
++        return vsyncWorkLoop->runAction(&IOS7LabFramebufferClient::vsyncWorkAction,
++                                        this, &action);
++    }
++    if (selector == 74 && ios7_compat_armv7k()) {
++        /* SupportedFrameInfo(index) returns the key count and a 64-byte
++         * key. QuartzCore can fall back when its requested list includes
++         * metrics the software scanout cannot supply. */
++        if (!args->scalarInput || args->scalarInputCount != 1 ||
++            args->scalarInput[0] != 0 || args->structureInputSize ||
++            !args->scalarOutput || args->scalarOutputCount != 1 ||
++            !args->structureOutput || args->structureOutputSize < 64)
++            return kIOReturnBadArgument;
++        args->scalarOutput[0] = 1;
++        memset(args->structureOutput, 0, 64);
++        memcpy(args->structureOutput, "Presentation_time", sizeof("Presentation_time"));
++        args->structureOutputSize = 64;
++        return kIOReturnSuccess;
++    }
+     /* iOS 4.2.1 (iPod2,1) IOMobileFramebuffer control selectors. */
+     if (selector == 7 && !args->scalarInputCount && !args->structureInputSize &&
+         args->scalarOutput && args->scalarOutputCount == 1 && !args->structureOutputSize) {
+diff --git a/xnu/iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/N31PMU.cpp b/xnu/iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/N31PMU.cpp
+index c6e8cd8..f4cd670 100644
+--- a/xnu/iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/N31PMU.cpp
++++ b/xnu/iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/N31PMU.cpp
+@@ -20,6 +20,7 @@ extern "C" {
+ #include <mach/mach_time.h>
+ #include <kern/clock.h>
+ #include <pexpert/pexpert.h>
++#include <arm/ios7_compat.h>
+ }
+ 
+ static bool n31_screenshot_bootarg(void)
+@@ -66,6 +67,7 @@ static uint32_t gPrevBtns = 0;
+ static uint32_t gPollCounter = 0;
+ static uint32_t gStopsLost = 0;
+ 
++static IOSimpleLock *gBtnLock = NULL;
+ static N31BtnEvent gBtnRing[16];
+ static uint32_t gBtnHead = 0, gBtnTail = 0;
+ 
+@@ -406,12 +408,18 @@ extern "C" int n31_accel_read_xyz(int32_t *out_x_16_16, int32_t *out_y_16_16, in
+ 
+ static void push_btn_event(uint16_t page, uint16_t usage, uint32_t down)
+ {
++    IOInterruptState state = 0;
++    if (gBtnLock)
++        state = IOSimpleLockLockDisableInterrupt(gBtnLock);
+     uint32_t next = (gBtnTail + 1u) & 15u;
+-    if (next == gBtnHead) return;
+-    gBtnRing[gBtnTail].usagePage = page;
+-    gBtnRing[gBtnTail].usage = usage;
+-    gBtnRing[gBtnTail].down = down;
+-    gBtnTail = next;
++    if (next != gBtnHead) {
++        gBtnRing[gBtnTail].usagePage = page;
++        gBtnRing[gBtnTail].usage = usage;
++        gBtnRing[gBtnTail].down = down;
++        gBtnTail = next;
++    }
++    if (gBtnLock)
++        IOSimpleLockUnlockEnableInterrupt(gBtnLock, state);
+ }
+ 
+ extern "C" int n31_display_is_on(void);
+@@ -606,6 +614,10 @@ extern "C" void n31_pmu_set_brightness(uint16_t level_11bit)
+ extern "C" void n31_pmu_inject_button(uint16_t usage_page, uint16_t usage, uint32_t down)
+ {
+     if (!gPmuReady || !gPmuLock) return;
++    if (gBtnLock) {
++        push_btn_event(usage_page, usage, down);
++        return;
++    }
+     IOLockLock(gPmuLock);
+     push_btn_event(usage_page, usage, down);
+     IOLockUnlock(gPmuLock);
+@@ -617,7 +629,10 @@ extern "C" int n31_pmu_poll_button(uint16_t *usage_page, uint16_t *usage, uint32
+         return 0;
+     /* Pure non-blocking ring pop: ZERO I2C1 or USB polling on the touch workloop!
+      * Hardware buttons are sampled on N31PowerSource's own 25 ms timer. */
+-    if (!IOLockTryLock(gPmuLock))
++    IOInterruptState state = 0;
++    if (gBtnLock)
++        state = IOSimpleLockLockDisableInterrupt(gBtnLock);
++    else if (!IOLockTryLock(gPmuLock))
+         return 0;
+     int got = 0;
+     if (gBtnHead != gBtnTail) {
+@@ -627,7 +642,10 @@ extern "C" int n31_pmu_poll_button(uint16_t *usage_page, uint16_t *usage, uint32
+         gBtnHead = (gBtnHead + 1u) & 15u;
+         got = 1;
+     }
+-    IOLockUnlock(gPmuLock);
++    if (gBtnLock)
++        IOSimpleLockUnlockEnableInterrupt(gBtnLock, state);
++    else
++        IOLockUnlock(gPmuLock);
+     return got;
+ }
+ 
+@@ -801,6 +819,11 @@ bool N31PowerSource::start(IOService *provider)
+     fLastChg = false;
+     fLastPct = 100u;
+     if (!gPmuLock) gPmuLock = IOLockAlloc();
++    /* NanoEmu receives watchOS button commands in the timer interrupt. */
++    if (n31_armv7k_syscall_abi() && !gBtnLock)
++        gBtnLock = IOSimpleLockAlloc();
++    if (!gPmuLock || (n31_armv7k_syscall_abi() && !gBtnLock))
++        return false;
+ 
+     dI2c1 = IOMemoryDescriptor::withPhysicalAddress(N31_I2C1_PHYS, 4096, kIODirectionInOut);
+     dClk  = IOMemoryDescriptor::withPhysicalAddress(N31_CLKCON_PHYS, 4096, kIODirectionInOut);
+diff --git a/xnu/osfmk/arm/ios7_compat.h b/xnu/osfmk/arm/ios7_compat.h
+index 82cdde9..a2edb13 100644
+--- a/xnu/osfmk/arm/ios7_compat.h
++++ b/xnu/osfmk/arm/ios7_compat.h
+@@ -49,6 +49,32 @@ static inline int ios7_compat_ios_ver(void)
+ #endif
+ }
+ 
++static inline int n31_armv7k_opted_in(void)
++{
++#if BOARD_CONFIG_S5L8740_N31
++    static int enabled = -1;
++    if (enabled < 0) {
++        int value = 0;
++        enabled = PE_parse_boot_argn("n31_armv7k", &value, sizeof(value)) && value == 1;
++    }
++    return enabled;
++#else
++    return 0;
++#endif
++}
++
++/* The two watch builds share the 32-bit syscall argument layout. */
++static inline int n31_armv7k_syscall_abi(void)
++{
++    return ios7_compat_ios_ver() >= 9 && n31_armv7k_opted_in();
++}
++
++/* Select the Daytona ABI separately from the iOS 10 armv7 profile. */
++static inline int ios7_compat_armv7k(void)
++{
++    return ios7_compat_ios_ver() >= 10 && n31_armv7k_opted_in();
++}
++
+ /* iOS 5.x (Darwin 11) differs from iOS 6/7 (Darwin 13/14) in IOKit MIG IDs
+  * (2872/2873), 32-bit mach_port_get_context (3228/3229), and trap -15. */
+ static inline int ios7_compat_is_ios5(void)
+diff --git a/xnu/osfmk/arm/trap.c b/xnu/osfmk/arm/trap.c
+index 71a926e..2104ea3 100644
+--- a/xnu/osfmk/arm/trap.c
++++ b/xnu/osfmk/arm/trap.c
+@@ -52,6 +52,9 @@
+ #include <libkern/OSByteOrder.h>
+ #include <libsa/string.h>
+ #include <arm/armops.h>
++#if defined(BOARD_CONFIG_S5L8740_N31)
++#include <arm/ios7_compat.h>
++#endif
+ #if defined(BOARD_CONFIG_QSD8250_LEO)
+ #include "ios7lab_fault_witness.h"
+ #endif
+@@ -883,6 +886,40 @@ void sleh_abort(void *context, int reason)
+                     if(leo037_data_snapshot.valid)
+                         ios7leo037_data_after_vm(&leo037_data_snapshot,arm_ctx,thread);
+ #endif
++#if defined(BOARD_CONFIG_S5L8740_N31)
++                    {
++                        extern int n31_debug_enabled(void);
++                        static unsigned int n31_stack_faults;
++                        if (ios7_compat_armv7k() && n31_debug_enabled() &&
++                            n31_stack_faults < 20 &&
++                            (dfar >= arm_ctx->sp ? dfar - arm_ctx->sp :
++                             arm_ctx->sp - dfar) < PAGE_SIZE) {
++                            vm_map_entry_t entry;
++                            ++n31_stack_faults;
++                            vm_map_lock_read(map);
++                            boolean_t mapped = vm_map_lookup_entry(map, dfar, &entry);
++                            printf("N31 stack fault pid=%d kr=%d mapped=%d",
++                                   proc_pid(thread->task->bsd_info), code, mapped);
++                            if (mapped)
++                                printf(" view=%x..%x prot=%x", (unsigned)entry->vme_start,
++                                       (unsigned)entry->vme_end, (unsigned)entry->protection);
++                            vm_map_unlock_read(map);
++                            uint32_t frame = arm_ctx->r[7];
++                            for (unsigned int depth = 0; depth < 12; ++depth) {
++                                uint32_t link[2];
++                                if ((frame & 3U) || frame < arm_ctx->sp ||
++                                    frame - arm_ctx->sp > 65536U ||
++                                    copyin((user_addr_t)frame, link, sizeof(link)))
++                                    break;
++                                printf(" %x", link[1]);
++                                if (link[0] <= frame)
++                                    break;
++                                frame = link[0];
++                            }
++                            printf("\n");
++                        }
++                    }
++#endif
+ #if BOARD_CONFIG_ARMPBA8
+                     /* Bounded ordinary crash backtrace for the lab's UI process.
+                      * Copy only frame links from the faulting thread's own stack;
+@@ -1523,7 +1560,8 @@ void sleh_undef(arm_saved_state_t * state)
+             }
+             uint32_t fp = arm_ctx->r[7];
+             printf("N31 bt:");
+-            for (int fi = 0; fi < 6 && fp >= 0x1000 && fp < 0x80000000 && (fp & 3) == 0; fi++) {
++            const int frame_limit = ios7_compat_armv7k() && n31_debug_enabled() ? 36 : 6;
++            for (int fi = 0; fi < frame_limit && fp >= 0x1000 && fp < 0x80000000 && (fp & 3) == 0; fi++) {
+                 uint32_t frame[2] = {0, 0};
+                 if (copyin((user_addr_t)fp, frame, sizeof(frame)) != 0)
+                     break;
+diff --git a/xnu/osfmk/ipc/ipc_pset.c b/xnu/osfmk/ipc/ipc_pset.c
+index c98e63b..00e7776 100644
+--- a/xnu/osfmk/ipc/ipc_pset.c
++++ b/xnu/osfmk/ipc/ipc_pset.c
+@@ -673,6 +673,12 @@ filt_machporttouch(struct knote *kn, struct kevent64_s *kev, long type)
+         case EVENT_PROCESS:
+                 *kev = kn->kn_kevent;
+ #if BOARD_CONFIG_S5L8740_N31
++                if ((kn->kn_status & N31_KN_REQVANISH) && (kev->flags & EV_EOF)) {
++                        kev->flags = N31_EV_VANISHED;
++                        kev->fflags = 0;
++                        kev->data = 0;
++                        memset(kev->ext, 0, sizeof(kev->ext));
++                }
+                 if (kn->kn_sdata) {
+                         kn->kn_ext[1] = (uint64_t)kn->kn_sdata;
+                 } else if (kn->kn_sfflags & MACH_RCV_MSG) {
+diff --git a/xnu/osfmk/ipc/mach_kernelrpc.c b/xnu/osfmk/ipc/mach_kernelrpc.c
+index a067ff2..74aa54f 100644
+--- a/xnu/osfmk/ipc/mach_kernelrpc.c
++++ b/xnu/osfmk/ipc/mach_kernelrpc.c
+@@ -251,15 +251,17 @@ int n31_vm_allocate_trap(void *saved_registers)
+          *   r4 = state_ptr (int *)
+          */
+         int state = 0;
+-        vm_purgable_t control = (vm_purgable_t)regs[3];
++        int first = ios7_compat_armv7k() ? 2 : 1;
++        vm_purgable_t control = (vm_purgable_t)regs[first + 2];
++        user_addr_t state_ptr = (user_addr_t)regs[first + 3];
+         if (task != current_task())
+             goto done;
+-        if (regs[2] != 0) {
++        if (regs[first + 1] != 0) {
+             rv = KERN_INVALID_ADDRESS;
+             goto done;
+         }
+         if (control != VM_PURGABLE_PURGE_ALL) {
+-            if (!regs[4] || copyin((user_addr_t)regs[4], (char *)&state, sizeof(state))) {
++            if (!state_ptr || copyin(state_ptr, (char *)&state, sizeof(state))) {
+                 rv = KERN_INVALID_ADDRESS;
+                 goto done;
+             }
+@@ -267,11 +269,11 @@ int n31_vm_allocate_trap(void *saved_registers)
+             state &= VM_PURGABLE_ALL_MASKS;
+         }
+         rv = vm_map_purgable_control(task->map,
+-                                     vm_map_trunc_page((vm_map_offset_t)regs[1]),
++                                     vm_map_trunc_page((vm_map_offset_t)regs[first]),
+                                      control,
+                                      &state);
+-        if (rv == KERN_SUCCESS && control != VM_PURGABLE_PURGE_ALL && regs[4]) {
+-            if (copyout(&state, (user_addr_t)regs[4], sizeof(state)))
++        if (rv == KERN_SUCCESS && control != VM_PURGABLE_PURGE_ALL && state_ptr) {
++            if (copyout(&state, state_ptr, sizeof(state)))
+                 rv = KERN_INVALID_ADDRESS;
+         }
+         goto done;
+@@ -556,6 +558,15 @@ int
+ _kernelrpc_mach_vm_deallocate_trap(struct _kernelrpc_mach_vm_deallocate_args *args)
+ {
+ #if BOARD_CONFIG_QSD8250_LEO || BOARD_CONFIG_S5L8740_N31
++#if BOARD_CONFIG_S5L8740_N31
++    if (n31_armv7k_syscall_abi()) {
++        const uint32_t *regs = (const uint32_t *)args;
++        struct ios7lab_vm_range_wire wire = {
++            regs[0], regs[2], regs[3], regs[4], regs[5]
++        };
++        return ios7leo_vm_deallocate64(&wire);
++    }
++#endif
+     return ios7leo_vm_deallocate64((struct ios7lab_vm_range_wire *)args);
+ #endif
+ 	task_t task = port_name_to_task(args->target);
+@@ -576,6 +587,15 @@ int
+ _kernelrpc_mach_vm_protect_trap(struct _kernelrpc_mach_vm_protect_args *args)
+ {
+ #if BOARD_CONFIG_QSD8250_LEO || BOARD_CONFIG_S5L8740_N31
++#if BOARD_CONFIG_S5L8740_N31
++    if (n31_armv7k_syscall_abi()) {
++        const uint32_t *regs = (const uint32_t *)args;
++        struct ios7lab_vm_protect_wire wire = {
++            regs[0], regs[2], regs[3], regs[4], regs[5], regs[6], regs[8]
++        };
++        return ios7leo_vm_protect64(&wire);
++    }
++#endif
+     return ios7leo_vm_protect64((struct ios7lab_vm_protect_wire *)args);
+ #endif
+ 	task_t task = port_name_to_task(args->target);
+diff --git a/xnu/osfmk/ipc/mach_msg.c b/xnu/osfmk/ipc/mach_msg.c
+index 0b1a5c0..3808d28 100644
+--- a/xnu/osfmk/ipc/mach_msg.c
++++ b/xnu/osfmk/ipc/mach_msg.c
+@@ -117,6 +117,45 @@ extern int proc_pidversion(struct proc *);
+ extern char *proc_name_address(void *);
+ #include "IOS7LeoPreferencesRPC060.h"
+ #endif
++#if BOARD_CONFIG_S5L8740_N31
++#include <arm/ios7_compat.h>
++#include <libsa/string.h>
++extern int proc_selfpid(void);
++
++static const char *
++n31_traced_mach_service(mach_msg_header_t *header)
++{
++    static int enabled = -1;
++    static unsigned int lines;
++    static const char *const services[] = {
++        "com.apple.CARenderServer",
++        "com.apple.CoreAnimation.render-server",
++        "com.apple.lsd.mapdb",
++        "com.apple.datamigrator",
++    };
++    if (enabled < 0) {
++        int value = 0;
++        enabled = n31_armv7k_syscall_abi() &&
++            PE_parse_boot_argn("n31_trace_services", &value, sizeof(value)) && value == 1;
++    }
++    if (!enabled || lines >= 128 || header->msgh_size < sizeof(*header))
++        return NULL;
++    const char *body = (const char *)(header + 1);
++    size_t length = header->msgh_size - sizeof(*header);
++    if (length > 1024)
++        length = 1024;
++    for (unsigned int i = 0; i < sizeof(services) / sizeof(services[0]); i++) {
++        size_t size = strlen(services[i]) + 1;
++        for (size_t offset = 0; offset + size <= length; offset++) {
++            if (memcmp(body + offset, services[i], size) == 0) {
++                lines++;
++                return services[i];
++            }
++        }
++    }
++    return NULL;
++}
++#endif
+ #if BOARD_CONFIG_ARMPBA8
+ #include <pexpert/pexpert.h>
+ #include <libsa/string.h>
+@@ -649,6 +688,10 @@ mach_msg_overwrite_trap(
+             printf("IOS7LAB checkin SEND pid=%d id=%d size=%u destination-name=%x bits=%x option=%x\n",
+                    proc_selfpid(), lab_send_id, kmsg->ikm_header->msgh_size,
+                    (unsigned)kmsg->ikm_header->msgh_remote_port, kmsg->ikm_header->msgh_bits, option);
++#endif
++#if BOARD_CONFIG_S5L8740_N31
++        const char *n31_service = n31_traced_mach_service(kmsg->ikm_header);
++        const int n31_message = kmsg->ikm_header->msgh_id;
+ #endif
+ 		mr = ipc_kmsg_copyin(kmsg, space, map, option & MACH_SEND_NOTIFY);
+ #if BOARD_CONFIG_QSD8250_LEO
+@@ -661,6 +704,11 @@ mach_msg_overwrite_trap(
+             if (lab_boundary_send)
+                 ios7lab_boundary_log(lab_boundary_send, "COPYIN-ERROR", lab_boundary_send_id,
+                     lab_boundary_send_size, 0, lab_boundary_send_bits, option, mr);
++#endif
++#if BOARD_CONFIG_S5L8740_N31
++            if (n31_service)
++                printf("N31 service send pid=%d id=%d name=%s copyin=%x\n",
++                       proc_selfpid(), n31_message, n31_service, mr);
+ #endif
+ 			ipc_kmsg_free(kmsg);
+ 			return mr;
+@@ -684,6 +732,12 @@ mach_msg_overwrite_trap(
+         }
+ #endif
+ 		mr = ipc_kmsg_send(kmsg, option & MACH_SEND_TIMEOUT, msg_timeout);
++#if BOARD_CONFIG_S5L8740_N31
++        if (n31_service)
++            printf("N31 service send pid=%d id=%d name=%s result=%x\n",
++                   proc_selfpid(), n31_message, n31_service, mr);
++#endif
++
+ #if BOARD_CONFIG_QSD8250_LEO
+         leo_rpc060_note(leo_rpc060_seq,mr==MACH_MSG_SUCCESS?LEO_RPC060_SEND:LEO_RPC060_DONE,(uint32_t)mr,0);
+ #endif
+diff --git a/xnu/osfmk/kern/ipc_tt.c b/xnu/osfmk/kern/ipc_tt.c
+index 8d8d9f5..15d86a1 100644
+--- a/xnu/osfmk/kern/ipc_tt.c
++++ b/xnu/osfmk/kern/ipc_tt.c
+@@ -99,6 +99,11 @@
+ 
+ #include <security/mac_mach_internal.h>
+ 
++#if defined(BOARD_CONFIG_S5L8740_N31)
++#include <arm/ios7_compat.h>
++extern task_t bsd_init_task;
++#endif
++
+ /* forward declarations */
+ task_t convert_port_to_locked_task(ipc_port_t port);
+ 
+@@ -853,6 +858,15 @@ task_get_special_port(
+ 		break;
+ 
+ 	    case TASK_BOOTSTRAP_PORT:
++#if defined(BOARD_CONFIG_S5L8740_N31)
++		/* PID 1 can use its own task port during early startup. Keep
++		 * the self send right out of the inheritable bootstrap slot. */
++		if (task == current_task() && task == bsd_init_task &&
++		    task->itk_bootstrap == IP_NULL && ios7_compat_armv7k()) {
++			port = ipc_port_copy_send(task->itk_sself);
++			break;
++		}
++#endif
+ 		port = ipc_port_copy_send(task->itk_bootstrap);
+ 		break;
+ 

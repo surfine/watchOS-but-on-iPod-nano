@@ -1,0 +1,627 @@
+diff --git a/xnu/iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/IOS7LeoDisplay.cpp b/xnu/iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/IOS7LeoDisplay.cpp
+index 7d282b8..683631d 100644
+--- a/xnu/iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/IOS7LeoDisplay.cpp
++++ b/xnu/iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/IOS7LeoDisplay.cpp
+@@ -591,6 +591,54 @@ static IOReturn ios7lab_present_owned_scanout(uint32_t id)
+     return result;
+ }
+ #if defined(BOARD_CONFIG_S5L8740_N31)
++static unsigned int n31Watch2SwapCount = 0;
++
++/* N31DIAG: describe every surface the driver currently owns, so a payload word can be
++ * matched against a real id/geometry instead of guessed. */
++static void n31_diag_surface_set(const char *tag)
++{
++    if (!n31_debug_enabled() || !primaryLock) return;
++    IOLockLock(primaryLock);
++    IOLog("N31DIAG surfset[%s] primary=%u %ux%u row=%u bytes=%u kpix=%u active=%u next=%u heap=%u\n",
++          tag, primarySurfaceID, leoWidth, leoHeight, leoRow, primaryBytes,
++          primaryKernelPixels ? 1U : 0U, activeScanoutSurfaceID, nextOffscreenSurfaceID,
++          offscreenHeapBytes);
++    for (unsigned i = 0; i < IOS7LAB_MAX_OFFSCREEN; ++i) {
++        IOS7LabOffscreenSurface *v = &offscreenSurfaces[i];
++        if (!v->id) continue;
++        IOLog("N31DIAG surf[%s] slot=%u id=%u refs=%u %ux%u row=%u alloc=%u fmt=0x%08x bpe=%u phys=0x%08x kpix=%u geomOK=%u\n",
++              tag, i, v->id, v->references, v->width, v->height, v->rowBytes, v->allocationSize,
++              v->pixelFormat, v->bytesPerElement, v->scanoutPhysical, v->kernelPixels ? 1U : 0U,
++              (v->kernelPixels && v->width == leoWidth && v->height == leoHeight) ? 1U : 0U);
++    }
++    IOLockUnlock(primaryLock);
++}
++
++/* N31DIAG: would ios7lab_present_owned_scanout() accept this id right now? */
++static bool n31_diag_id_presentable(uint32_t id, uint32_t *outW, uint32_t *outH)
++{
++    bool ok = false; uint32_t ww = 0, hh = 0;
++    if (id && primaryLock) {
++        IOLockLock(primaryLock);
++        if (id == primarySurfaceID) {
++            ok = primaryKernelPixels != 0; ww = leoWidth; hh = leoHeight;
++        } else {
++            for (unsigned i = 0; i < IOS7LAB_MAX_OFFSCREEN; ++i) {
++                IOS7LabOffscreenSurface *v = &offscreenSurfaces[i];
++                if (v->id != id) continue;
++                ww = v->width; hh = v->height;
++                ok = v->kernelPixels && (v->references || id == activeScanoutSurfaceID) &&
++                     v->width == leoWidth && v->height == leoHeight;
++                break;
++            }
++        }
++        IOLockUnlock(primaryLock);
++    }
++    if (outW) *outW = ww;
++    if (outH) *outH = hh;
++    return ok;
++}
++
+ extern "C" uint32_t n31_ios1_active_scanout_id(void)
+ {
+     return activeScanoutSurfaceID ? activeScanoutSurfaceID : primarySurfaceID;
+@@ -614,6 +662,15 @@ static IOReturn ios7lab_wait_owned_scanout(uint32_t id,unsigned maximumPolls=100
+     IOLockUnlock(primaryLock);return result;
+ }
+ 
++extern "C" int proc_selfpid(void);
++
++static int ios7lab_owner_pid(task_t owner)
++{
++    /* External methods run in the calling client's thread context. */
++    (void)owner;
++    return proc_selfpid();
++}
++
+ class IOS7LabSurfaceClient : public IOUserClient {
+     OSDeclareDefaultStructors(IOS7LabSurfaceClient);
+     task_t ownerTask;
+@@ -1018,8 +1075,11 @@ IOReturn IOS7LabSurfaceClient::describeOffscreen(uint32_t id,
+         break;
+     }
+     IOLockUnlock(primaryLock);
+-    if (!pixels || !control || !kernelControl || !kernelControl->getAddress())
++    if (!pixels || !control || !kernelControl || !kernelControl->getAddress()) {
++        IOLog("N31SURF lookup-offscreen pid=%d id=%u ref=%u -> NOT_FOUND\n",
++              ios7lab_owner_pid(ownerTask), id, (unsigned)acquireReference);
+         return kIOReturnNotFound;
++    }
+ 
+     ClientOffscreenMap *mapping = &offscreenMaps[mapIndex];
+     if (!mapping->id) mapping->id = id;
+@@ -1033,6 +1093,8 @@ IOReturn IOS7LabSurfaceClient::describeOffscreen(uint32_t id,
+         (uint64_t)mapping->pixels->getAddress() + geometry.allocationSize > 0x40000000ULL ||
+         (uint64_t)mapping->control->getAddress() + 4096 > 0x40000000ULL) {
+         releaseOffscreen((unsigned)mapIndex);
++        IOLog("N31SURF lookup-offscreen pid=%d id=%u ref=%u -> NO_MEM\n",
++              ios7lab_owner_pid(ownerTask), id, (unsigned)acquireReference);
+         return kIOReturnNoMemory;
+     }
+ 
+@@ -1042,12 +1104,15 @@ IOReturn IOS7LabSurfaceClient::describeOffscreen(uint32_t id,
+     uint32_t seed = ((uint32_t *)kernelControl->getAddress())[2];
+     if (!ios7lab_fill_surface_info(args, pixelsVA, controlVA, id,
+             geometry.allocationSize, geometry.width, geometry.height,
+-            geometry.bytesPerRow, geometry.pixelFormat, seed, geometry.bytesPerElement))
++            geometry.bytesPerRow, geometry.pixelFormat, seed, geometry.bytesPerElement)) {
++        IOLog("N31SURF lookup-offscreen pid=%d id=%u ref=%u -> BAD_ARG\n",
++              ios7lab_owner_pid(ownerTask), id, (unsigned)acquireReference);
+         return kIOReturnBadArgument;
+-    static unsigned int mapLogs;
+-    if (mapLogs++ < 32)
+-        IOLog("IOS7LAB offscreen surface id=%u mapped-pixels=%08x mapped-control=%08x bytes=%u out=%u\n",
+-              id, pixelsVA, controlVA, geometry.allocationSize, (unsigned)args->structureOutputSize);
++    }
++    IOLog("N31SURF lookup-offscreen pid=%d id=%u %ux%u row=%u bytes=%u fmt=0x%08x ref=%u va=%08x -> 0\n",
++          ios7lab_owner_pid(ownerTask), id, geometry.width, geometry.height,
++          geometry.bytesPerRow, geometry.allocationSize, geometry.pixelFormat,
++          (unsigned)acquireReference, pixelsVA);
+ #else
+     uint32_t info[0x548 / 4];
+     bzero(info, sizeof(info));
+@@ -1066,8 +1131,8 @@ IOReturn IOS7LabSurfaceClient::describeOffscreen(uint32_t id,
+     args->structureOutputSize = sizeof(info);
+     static unsigned int mapLogs;
+     if (mapLogs++ < 32)
+-        IOLog("IOS7LAB offscreen surface id=%u mapped-pixels=%08x mapped-control=%08x bytes=%u\n",
+-              id, info[0], info[2], info[5]);
++        IOLog("IOS7LAB offscreen pid=%d surface id=%u mapped-pixels=%08x mapped-control=%08x bytes=%u\n",
++              ios7lab_owner_pid(ownerTask), id, info[0], info[2], info[5]);
+ #endif
+     return kIOReturnSuccess;
+ }
+@@ -1423,6 +1488,10 @@ IOReturn IOS7LabSurfaceClient::createSurface(const IOS7LabSimpleSurfaceRequest *
+         pixels->release();
+     }
+     if (!id) {
++        IOLog("N31SURF create pid=%d user=%u %ux%u row=%u alloc=%u fmt=0x%08x bpe=%u -> NO_RESOURCES\n",
++              ios7lab_owner_pid(ownerTask), (unsigned)userBuffer,
++              geometry->width, geometry->height, geometry->bytesPerRow,
++              geometry->allocationSize, geometry->pixelFormat, geometry->bytesPerElement);
+         return kIOReturnNoResources;
+     }
+ #if defined(BOARD_CONFIG_S5L8740_N31)
+@@ -1442,10 +1511,19 @@ IOReturn IOS7LabSurfaceClient::createSurface(const IOS7LabSimpleSurfaceRequest *
+         }
+         *(uint32_t *)args->structureOutput = id;
+         args->structureOutputSize = 4U;
++        IOLog("N31SURF create pid=%d id=%u user=%u %ux%u row=%u alloc=%u fmt=0x%08x bpe=%u -> 0 (4B)\n",
++              ios7lab_owner_pid(ownerTask), id, (unsigned)userBuffer,
++              geometry->width, geometry->height, geometry->bytesPerRow,
++              geometry->allocationSize, geometry->pixelFormat, geometry->bytesPerElement);
+         return kIOReturnSuccess;
+     }
+ #endif
+     IOReturn result = describeOffscreen(id, args, false);
++    IOLog("N31SURF create pid=%d id=%u user=%u %ux%u row=%u alloc=%u fmt=0x%08x bpe=%u -> 0x%x\n",
++          ios7lab_owner_pid(ownerTask), id, (unsigned)userBuffer,
++          geometry->width, geometry->height, geometry->bytesPerRow,
++          geometry->allocationSize, geometry->pixelFormat, geometry->bytesPerElement,
++          (unsigned)result);
+     if (result != kIOReturnSuccess) {
+         bool dropped = false;
+         for (unsigned i = 0; i < IOS7LAB_MAX_OFFSCREEN; ++i)
+@@ -1552,9 +1630,11 @@ IOReturn IOS7LabSurfaceClient::externalMethod(uint32_t selector, IOExternalMetho
+ {
+     static unsigned int logs;
+     if (!args) return kIOReturnBadArgument;
+-    if (n31_debug_enabled() && logs++ < 96)
+-        IOLog("IOS7LAB surface method=%u scalar-in=%u struct-in=%u scalar-out=%u struct-out=%u\n",
+-              selector, args->scalarInputCount, args->structureInputSize, args->scalarOutputCount, args->structureOutputSize);
++    if (n31_debug_enabled() && (logs++ < 96 || selector == 0 || selector == 4 || selector == 6 || selector == 8)) {
++        IOLog("IOS7LAB surface pid=%d method=%u scalar-in=%u struct-in=%u scalar-out=%u struct-out=%u\n",
++              proc_selfpid(), selector, args->scalarInputCount, args->structureInputSize,
++              args->scalarOutputCount, args->structureOutputSize);
++    }
+     if (args->structureInputDescriptor || args->structureOutputDescriptor) return kIOReturnUnsupported;
+     IOReturn result = kIOReturnUnsupported;
+     IOLockLock(mappingLock);
+@@ -1616,6 +1696,8 @@ IOReturn IOS7LabSurfaceClient::externalMethod(uint32_t selector, IOExternalMetho
+                 offscreenMaps[freeSlot].id = id;
+             }
+             result = found ? kIOReturnSuccess : kIOReturnNotFound;
++            IOLog("N31SURF lookup-v2 pid=%d id=%u -> 0x%x\n",
++                  ios7lab_owner_pid(ownerTask), id, (unsigned)result);
+         }
+     } else if (selector == 2 && !args->scalarInputCount && args->structureInput &&
+                args->structureInputSize == 8U && !args->scalarOutputCount &&
+@@ -1859,6 +1941,8 @@ bool IOS7LabSurfaceSendRight::initWithTask(task_t task, void *security, UInt32 t
+         }
+         IOLockUnlock(primaryLock);
+     }
++    IOLog("N31SURF sendright pid=%d id=%u found=%u\n",
++          proc_selfpid(), (unsigned)type, (unsigned)found);
+     if (!found) return false;
+     boundSurfaceID = type;
+     holdsSurfaceRef = offscreenRef;
+@@ -2366,7 +2450,7 @@ IOReturn IOS7LabFramebufferClient::registerNotificationPortGated(mach_port_t por
+ {
+     leo_graphics_port_gate_entry();
+     LeoGraphicsCall note={0,0,LEO_GRAPHICS_REASON_NONE,UINT32_MAX,false};
+-    if(type!=0){
++    if (type != 0 && !(type == 5 && ios7_compat_armv7k())) {
+         note.reason=LEO_GRAPHICS_REASON_ARGUMENT;
+         noteGraphics(LEO_GRAPHICS_EVENT_PORT,UINT32_MAX,kIOReturnUnsupported,note);
+         return kIOReturnUnsupported;
+@@ -2389,8 +2473,8 @@ IOReturn IOS7LabFramebufferClient::registerNotificationPortGated(mach_port_t por
+     if(timerResult!=kIOReturnSuccess)note.reason=LEO_GRAPHICS_REASON_TIMER;
+     noteGraphics(LEO_GRAPHICS_EVENT_PORT,UINT32_MAX,kIOReturnSuccess,note);
+     if(IPC_PORT_VALID(oldPort))releaseNotificationPort(oldPort);
+-    IOLog("IOS7LAB framebuffer notification-port type=0 port=%x refcon=%llx\n",
+-          port, refCon);
++    IOLog("IOS7LAB framebuffer notification-port type=%u port=%x refcon=%llx\n",
++          type, port, refCon);
+     return kIOReturnSuccess;
+ }
+ 
+@@ -2487,9 +2571,14 @@ static void n31_present_thread(void *param __unused, wait_result_t wr __unused)
+             IOLockUnlock(gPresentLock);
+         }
+         IOReturn displayed = ios7lab_present_owned_scanout(surf);
++        static unsigned int presLogs = 0;
++        if (n31_debug_enabled() && (presLogs < 32 || (presLogs % 100) == 0))
++            IOLog("N31DIAG present #%u tx=%u surf=%u -> %x active=%u\n",
++                  presLogs, tx, surf, (unsigned)displayed, activeScanoutSurfaceID);
++        presLogs++;
+         if (displayed != kIOReturnSuccess && surf != primarySurfaceID) {
+             static unsigned int missLogs = 0;
+-            if (missLogs++ < 8)
++            if (missLogs++ < 64)
+                 IOLog("N31 async-present surf=%u not found/sized (err=%x), fallback primary\n", surf, displayed);
+             surf = primarySurfaceID;
+             displayed = ios7lab_present_owned_scanout(surf);
+@@ -2608,6 +2697,23 @@ IOReturn IOS7LabFramebufferClient::externalMethod(uint32_t selector,
+     IOReturn result=performExternalMethod(selector,args,&note);
+     if(prerequisite)leo_graphics_prereq_result(graphicsClient,graphicsOwnerPID,selector,result);
+     if(watched)noteGraphics(LEO_GRAPHICS_EVENT_METHOD,selector,result,note);
++    if(n31_debug_enabled())
++        IOLog("N31-FB p%u sel=%u sin=%u stin=%u sout=%u stout=%u -> %x\n",
++              (unsigned)graphicsOwnerPID,(unsigned)selector,
++              args?(unsigned)args->scalarInputCount:0u,args?(unsigned)args->structureInputSize:0u,
++              args?(unsigned)args->scalarOutputCount:0u,args?(unsigned)args->structureOutputSize:0u,
++              (unsigned)result);
++    if(n31_debug_enabled() && args && args->scalarInput && args->scalarInputCount > 0 &&
++       (selector == 4 || selector == 6 || selector == 9)) {
++        static unsigned int scalarLogs;
++        if (scalarLogs++ < 512)
++            IOLog("N31 FBSCALAR sel=%u n=%u v0=%llu v1=%llu v2=%llu v3=%llu\n",
++                  (unsigned)selector, (unsigned)args->scalarInputCount,
++                  (unsigned long long)args->scalarInput[0],
++                  args->scalarInputCount > 1 ? (unsigned long long)args->scalarInput[1] : 0ULL,
++                  args->scalarInputCount > 2 ? (unsigned long long)args->scalarInput[2] : 0ULL,
++                  args->scalarInputCount > 3 ? (unsigned long long)args->scalarInput[3] : 0ULL);
++    }
+     return result;
+ }
+ 
+@@ -2617,7 +2723,7 @@ IOReturn IOS7LabFramebufferClient::performExternalMethod(uint32_t selector,
+     static unsigned int logs;
+     if (!args)
+         return kIOReturnBadArgument;
+-    if (n31_debug_enabled() && logs++ < 128)
++    if (n31_debug_enabled() && logs++ < 1024)
+         IOLog("IOS7LAB framebuffer method=%u scalar-in=%u struct-in=%u scalar-out=%u struct-out=%u\n",
+               selector, args->scalarInputCount, args->structureInputSize,
+               args->scalarOutputCount, args->structureOutputSize);
+@@ -2629,23 +2735,88 @@ IOReturn IOS7LabFramebufferClient::performExternalMethod(uint32_t selector,
+         /* iPhone OS 1.1.5 submits 0x80 (128) bytes;
+          * iOS 2/3/4.2.1 (iPod2,1) SwapEnd submits 0x8c (140) bytes (2 layers);
+          * iOS 4.3.5 (iPod3,1) SwapEnd submits 0xd8 (216) bytes (3 layers);
++         * watchOS 1.0 (12S12130e) SwapEnd submits 0x13c (316) bytes, same layout as iOS 8;
+          * iOS 8.4.1 (iPod5,1) SwapEnd submits 0x14c (332) bytes (w[6]=tx, w[7]=layer0 surf);
+          * iOS 9.3.5 (iPod5,1) SwapEnd submits 0x220 (544) bytes (w[6]=tx, w[7]=layer0 surf);
++         * watchOS 2.1 (13S661) SwapEnd submits 0x248 with the same transaction/layer offsets.
+          * iOS 10.3.4 (iPhone5,2) SwapEnd submits 0x254 (596) bytes (w[6]=tx, w[7]=layer0 surf).
+          * All 0x80/0x8c/0xd8 have w4[0]=tx, w4[1]=layer0 surf. */
++        const bool watch2Swap = args->structureInputSize == 0x248U &&
++            ios7_compat_ios_ver() == 9 && n31_armv7k_opted_in();
+         if (!args->scalarInputCount && args->structureInput &&
+-            (args->structureInputSize == 0x80U || args->structureInputSize == 0x8cU ||
+-             args->structureInputSize == 0xd8U || args->structureInputSize == 0x138U ||
++            (watch2Swap || args->structureInputSize == 0x80U || args->structureInputSize == 0x8cU ||
++             args->structureInputSize == 0xd8U || args->structureInputSize == 0x13cU ||
++             args->structureInputSize == 0x138U ||
+              args->structureInputSize == 0x14cU || args->structureInputSize == 0x220U ||
+              args->structureInputSize == 0x254U) &&
+             !args->scalarOutputCount && !args->structureOutputSize) {
+             uint32_t w4[152];
+             static unsigned int cap4 = 0;
++            const unsigned swapIdx = watch2Swap ? ++n31Watch2SwapCount : 0U;
+             size_t csz = args->structureInputSize < sizeof(w4) ? args->structureInputSize : sizeof(w4);
+             memset(w4, 0, sizeof(w4));
+             memcpy(w4, args->structureInput, csz);
++#if defined(BOARD_CONFIG_S5L8740_N31)
++            {
++                const uint32_t sz = args->structureInputSize;
++                const bool ios8family = watch2Swap || sz == 0x13cU || sz == 0x138U ||
++                                        sz == 0x14cU || sz == 0x220U;
++                if (ios8family && n31_debug_enabled()) {
++                    static unsigned int famCount[8];
++                    static unsigned int famDumps;
++                    unsigned fi = (sz == 0x248U) ? 0U : (sz == 0x220U) ? 1U :
++                                  (sz == 0x13cU) ? 2U : (sz == 0x14cU) ? 3U : 4U;
++                    unsigned idx = ++famCount[fi];
++                    bool hasLayer = w4[7] || w4[8] || w4[9] || w4[10];
++                    /* N31DIAG: sample across the whole run for every ios8-family payload size,
++                     * so watchOS 3.0 (0x220) can be diffed word-by-word against 2.1 (0x248).
++                     * The first swaps are boot-time blank frames and say nothing about steady state. */
++                    bool want = (idx <= 4) || (idx % 50 == 0) || (hasLayer && famDumps < 24);
++                    if (want && famDumps < 64) {
++                        unsigned nw = (unsigned)(sz / 4U);
++                        famDumps++;
++                        if (sz == 0x248U)
++                            IOLog("N31 SWAP248 dump=%u swap=%u hasLayer=%u:", famDumps, idx, hasLayer ? 1U : 0U);
++                        else
++                            IOLog("N31 SWAPRAW size=0x%x dump=%u swap=%u hasLayer=%u:",
++                                  (unsigned)sz, famDumps, idx, hasLayer ? 1U : 0U);
++                        for (unsigned wi = 0; wi < nw; wi++)
++                            IOLog(" %x", w4[wi]);
++                        IOLog("\n");
++                    }
++                    if (idx == 1 || idx == 100 || idx == 300 || idx == 500)
++                        n31_diag_surface_set("swap");
++                    if (primaryLock && (idx <= 5 || (idx % 10) == 0)) {
++                        IOLockLock(primaryLock);
++                        for (unsigned si = 0; si < IOS7LAB_MAX_OFFSCREEN; ++si) {
++                            IOS7LabOffscreenSurface *sv = &offscreenSurfaces[si];
++                            if (!sv->id || !sv->kernelPixels || !sv->kernelPixels->getAddress()) continue;
++                            uint32_t nb = 0;
++                            const uint8_t *base = (const uint8_t *)sv->kernelPixels->getAddress();
++                            uint32_t row = sv->rowBytes;
++                            uint32_t rows = (row && sv->allocationSize >= row) ? (sv->allocationSize / row) : 0;
++                            if (rows > 432U) rows = 432U;
++                            uint32_t cols = row / 4U;
++                            if (cols > 240U) cols = 240U;
++                            if (rows >= 8U && cols >= 8U) {
++                                uint32_t sy = rows / 8U, sx = cols / 8U;
++                                for (uint32_t y = sy / 2U; y < rows; y += sy) {
++                                    const uint32_t *rp = (const uint32_t *)(base + y * row);
++                                    for (uint32_t x = sx / 2U; x < cols; x += sx)
++                                        if ((rp[x] & 0x00ffffffU) != 0U) ++nb;
++                                }
++                            }
++                            IOLog("N31DIAG surfpx swap=%u id=%u refs=%u nonblack=%u\n",
++                                  idx, sv->id, sv->references, nb);
++                        }
++                        IOLockUnlock(primaryLock);
++                    }
++                }
++            }
++#endif
+             bool is_ios10_swap = (args->structureInputSize == 0x254U);
+-            bool is_ios8_swap = (args->structureInputSize == 0x138U ||
++            bool is_ios8_swap = (watch2Swap || args->structureInputSize == 0x13cU ||
++                                 args->structureInputSize == 0x138U ||
+                                  args->structureInputSize == 0x14cU ||
+                                  args->structureInputSize == 0x220U);
+             uint32_t req_tx = is_ios10_swap ? w4[14] : (is_ios8_swap ? w4[6] : w4[0]);
+@@ -2658,7 +2829,7 @@ IOReturn IOS7LabFramebufferClient::performExternalMethod(uint32_t selector,
+                 else if (w4[8]) surf = w4[8];
+                 else if (w4[9]) surf = w4[9];
+             }
+-            if (n31_debug_enabled() && cap4++ < 8) {
++            if (n31_debug_enabled() && cap4++ < 1024) {
+                 IOLog("N31 SwapEnd(0x%x) #%u tx=%u surf=%u l0=%u l1=%u l2=%u l3=%u\n",
+                       (unsigned)args->structureInputSize, cap4, req_tx, surf,
+                       is_ios10_swap ? w4[15] : (is_ios8_swap ? w4[7] : w4[1]),
+@@ -2666,6 +2837,64 @@ IOReturn IOS7LabFramebufferClient::performExternalMethod(uint32_t selector,
+                       is_ios10_swap ? w4[17] : (is_ios8_swap ? w4[9] : w4[37]),
+                       is_ios10_swap ? w4[18] : (is_ios8_swap ? w4[10] : 0U));
+             }
++#if defined(BOARD_CONFIG_S5L8740_N31)
++            if (watch2Swap && surf == 0) {
++                /* N31DIAG H2 probe: across 120 historical dumps w[7..10] were always 0, while
++                 * w[1]==w[3] was a per-boot constant small id. Test it against real ownership. */
++                uint32_t cw = 0, ch = 0;
++                bool w1ok = w4[1] && n31_diag_id_presentable(w4[1], &cw, &ch);
++                uint32_t w1w = cw, w1h = ch; cw = 0; ch = 0;
++                bool w3ok = w4[3] && n31_diag_id_presentable(w4[3], &cw, &ch);
++                static unsigned int candLogs;
++                if (n31_debug_enabled() && candLogs++ < 64)
++                    IOLog("N31DIAG cand swap=%u w1=%u ok=%u %ux%u | w3=%u ok=%u %ux%u | w6=%u w67=%x w68=%x w69=%x\n",
++                          swapIdx, w4[1], w1ok ? 1U : 0U, w1w, w1h,
++                          w4[3], w3ok ? 1U : 0U, cw, ch,
++                          w4[6], w4[67], w4[68], w4[69]);
++                uint32_t pick = 0;
++                uint32_t pickNb = 0;
++                if (primaryLock) {
++                    IOLockLock(primaryLock);
++                    for (unsigned si = 0; si < IOS7LAB_MAX_OFFSCREEN; ++si) {
++                        IOS7LabOffscreenSurface *sv = &offscreenSurfaces[si];
++                        if (!sv->id || !sv->kernelPixels || !sv->kernelPixels->getAddress()) continue;
++                        if (sv->width != leoWidth || sv->height != leoHeight) continue;
++                        uint32_t nb = 0;
++                        const uint8_t *base = (const uint8_t *)sv->kernelPixels->getAddress();
++                        uint32_t row = sv->rowBytes;
++                        uint32_t rows = (row && sv->allocationSize >= row) ? (sv->allocationSize / row) : 0;
++                        if (rows > 432U) rows = 432U;
++                        uint32_t cols = row / 4U;
++                        if (cols > 240U) cols = 240U;
++                        if (rows >= 8U && cols >= 8U) {
++                            uint32_t sy = rows / 8U, sx = cols / 8U;
++                            for (uint32_t y = sy / 2U; y < rows; y += sy) {
++                                const uint32_t *rp = (const uint32_t *)(base + y * row);
++                                for (uint32_t x = sx / 2U; x < cols; x += sx)
++                                    if ((rp[x] & 0x00ffffffU) != 0U) ++nb;
++                            }
++                        }
++                        if (nb > 0 && sv->id >= pick) {
++                            pick = sv->id;
++                            pickNb = nb;
++                        }
++                    }
++                    IOLockUnlock(primaryLock);
++                }
++                if (pick) {
++                    IOLog("N31DIAG NONBLACK-PICK swap=%u surf=%u nonblack=%u\n", swapIdx, pick, pickNb);
++                    surf = pick;
++                } else {
++                    pick = w1ok ? w4[1] : (w3ok ? w4[3] : 0U);
++                    if (pick) {
++                        static unsigned int fbLogs;
++                        if (n31_debug_enabled() && fbLogs++ < 16)
++                            IOLog("N31DIAG FALLBACK swap=%u surf 0 -> %u\n", swapIdx, pick);
++                        surf = pick;
++                    }
++                }
++            }
++#endif
+             uint32_t tx = 0;
+             IOLockLock(transactionLock);
+             tx = activeTransaction;
+@@ -3030,6 +3259,31 @@ IOReturn IOS7LabFramebufferClient::performExternalMethod(uint32_t selector,
+         return result;
+     }
+ #if defined(BOARD_CONFIG_S5L8740_N31)
++    if (selector == 72 && ios7_compat_armv7k() &&
++        args->scalarInput && args->scalarInputCount == 4 &&
++        args->scalarInput[2] == 5 && !args->scalarOutputCount &&
++        !args->structureInputSize && !args->structureOutputSize) {
++        /* Daytona enables VSync with {callback, framebuffer, type, 0}. */
++        LeoVsyncAction action = {LEO_VSYNC_CALLBACK, MACH_PORT_NULL, 0,
++            args->scalarInput[1], args->scalarInput[0], 0};
++        return vsyncWorkLoop->runAction(&IOS7LabFramebufferClient::vsyncWorkAction,
++                                        this, &action);
++    }
++    if (selector == 74 && ios7_compat_armv7k()) {
++        /* SupportedFrameInfo(index) returns the key count and a 64-byte
++         * key. QuartzCore can fall back when its requested list includes
++         * metrics the software scanout cannot supply. */
++        if (!args->scalarInput || args->scalarInputCount != 1 ||
++            args->scalarInput[0] != 0 || args->structureInputSize ||
++            !args->scalarOutput || args->scalarOutputCount != 1 ||
++            !args->structureOutput || args->structureOutputSize < 64)
++            return kIOReturnBadArgument;
++        args->scalarOutput[0] = 1;
++        memset(args->structureOutput, 0, 64);
++        memcpy(args->structureOutput, "Presentation_time", sizeof("Presentation_time"));
++        args->structureOutputSize = 64;
++        return kIOReturnSuccess;
++    }
+     /* iOS 4.2.1 (iPod2,1) IOMobileFramebuffer control selectors. */
+     if (selector == 7 && !args->scalarInputCount && !args->structureInputSize &&
+         args->scalarOutput && args->scalarOutputCount == 1 && !args->structureOutputSize) {
+@@ -3084,6 +3338,14 @@ IOReturn IOS7LabFramebufferClient::performExternalMethod(uint32_t selector,
+     }
+     if (selector == 50 && args->scalarInputCount == 1 && !args->structureInputSize &&
+         !args->scalarOutputCount && !args->structureOutputSize) {
++        IOLog("N31 sel50 scalar=%llu\n", (unsigned long long)args->scalarInput[0]);
++        return kIOReturnSuccess;
++    }
++    /* watchOS 1.0 (12S12130e) render server (hidd.nonui) issues sel 51 with one
++     * scalar during startup; accept it so the display bring-up continues. */
++    if (selector == 51 && args->scalarInputCount == 1 && !args->structureInputSize &&
++        !args->scalarOutputCount && !args->structureOutputSize) {
++        IOLog("N31 sel51 scalar=%llu\n", (unsigned long long)args->scalarInput[0]);
+         return kIOReturnSuccess;
+     }
+ #endif
+@@ -3158,7 +3420,7 @@ IOReturn IOMobileFramebuffer::newUserClient(task_t task, void *security, UInt32
+ {
+     static unsigned int logs;
+     if (logs++ < 24)
+-        IOLog("IOS7LAB framebuffer open type=%u\n", (unsigned int)type);
++        IOLog("IOS7LAB framebuffer open type=%u pid=%d\n", (unsigned int)type, proc_selfpid());
+ #if defined(BOARD_CONFIG_S5L8740_N31)
+     /* iPhone OS 2.x / iOS 3.x GSHeartbeat opens type=1 for VSync notifications;
+      * iOS 4.x WindowServer opens type=0. */
+diff --git a/xnu/pexpert/arm/pe_s5l8740_n31.c b/xnu/pexpert/arm/pe_s5l8740_n31.c
+index 48c2d2b..11992bb 100644
+--- a/xnu/pexpert/arm/pe_s5l8740_n31.c
++++ b/xnu/pexpert/arm/pe_s5l8740_n31.c
+@@ -426,6 +426,8 @@ void n31_lcd_present_fmt(uint32_t phys_fb, uint32_t lcd_fmt)
+     if (!gN31LcdBase || !gN31DsiBridgeBase || !gN31DsiHostBase)
+         return;
+ 
++    kprintf(KPRINTF_PREFIX "N31 LCD-PRESENT phys=0x%08x fmt=0x%08x\n", phys_fb, lcd_fmt);
++
+     /* Finish any in-flight MIPI-DSI command-mode transfer using the 1 MHz timer
+      * (never affected by gN31TimebaseOffset changes during early boot).
+      * Clear gN31DsiActive before writing bridge/host registers so the 1 kHz
+@@ -820,31 +822,37 @@ extern void n31_mbx_dcache_clean_inv_all(void);
+ extern volatile uint32_t gN31MbxRenderedScanout;
+ extern volatile uint32_t gN31ActiveFbFmt;
+ 
+-static int n31_frame_is_blank_black(const uint8_t *pixels, uint32_t bytes, uint32_t row, int is_565)
++static uint32_t n31_frame_nonblack_count(const uint8_t *pixels, uint32_t bytes, uint32_t row, int is_565)
+ {
+     if (!pixels || !row || bytes < row)
+-        return 1;
++        return 0u;
+     uint32_t rows = bytes / row;
+     if (rows > 432u) rows = 432u;
+     uint32_t cols = is_565 ? (row / 2u) : (row / 4u);
+     if (cols > 240u) cols = 240u;
+     if (rows < 8u || cols < 8u)
+-        return 1;
++        return 0u;
+     uint32_t step_y = rows / 8u;
+     uint32_t step_x = cols / 8u;
++    uint32_t nonblack = 0u;
+     for (uint32_t y = step_y / 2u; y < rows; y += step_y) {
+         const uint8_t *rp = pixels + y * row;
+         for (uint32_t x = step_x / 2u; x < cols; x += step_x) {
+             if (is_565) {
+                 uint16_t px = ((const uint16_t *)rp)[x];
+-                if (px != 0u) return 0;
++                if (px != 0u) nonblack++;
+             } else {
+                 uint32_t px = ((const uint32_t *)rp)[x];
+-                if ((px & 0x00ffffffu) != 0u) return 0;
++                if ((px & 0x00ffffffu) != 0u) nonblack++;
+             }
+         }
+     }
+-    return 1;
++    return nonblack;
++}
++
++static int n31_frame_is_blank_black(const uint8_t *pixels, uint32_t bytes, uint32_t row, int is_565)
++{
++    return n31_frame_nonblack_count(pixels, bytes, row, is_565) == 0u;
+ }
+ 
+ int ios7leo_display_present(const uint8_t *pixels, uint32_t bytes, uint32_t row,
+@@ -863,6 +871,8 @@ int ios7leo_display_present(const uint8_t *pixels, uint32_t bytes, uint32_t row,
+             gN31MbxRenderedScanout = 0;
+         }
+         if (n31_frame_is_blank_black(pixels, bytes, row, is_565)) {
++            kprintf(KPRINTF_PREFIX "N31 SKIP-BLANK phys=0x00000000 bytes=%u row=%u fmt=0x%08x\n",
++                    bytes, row, format);
+             gN31PresentSeq++;
+             if (completed_sequence)
+                 *completed_sequence = gN31PresentSeq;
+@@ -961,6 +971,9 @@ int ios7leo_display_present(const uint8_t *pixels, uint32_t bytes, uint32_t row,
+     gN31GraphicsActive = 1;
+     gN31DeadmanArmed = 0u; /* Real iOS UI has taken over the LCD; disarm bringup deadman */
+     if (n31_display_is_on()) {
++        uint32_t nb = n31_frame_nonblack_count(pixels, bytes, row, is_565);
++        kprintf(KPRINTF_PREFIX "N31 PRESENT-SAMPLE path=copy phys=0x%08x nonblack=%u bytes=%u row=%u fmt=0x%08x\n",
++                scan_phys, nb, bytes, row, format);
+         n31_activity_kick();
+         n31_lcd_present_fmt(scan_phys, is_565 ? 0x002104ffu : 0x002107ffu);
+     }
+@@ -1026,6 +1039,8 @@ int ios7leo_display_present_phys(uint32_t phys_addr, const uint8_t *kern_va, uin
+             if (gN31MbxRenderedScanout)
+                 n31_mbx_dcache_clean_inv_all();
+             if (n31_frame_is_blank_black(kern_va, bytes, row, zc_565)) {
++                kprintf(KPRINTF_PREFIX "N31 SKIP-BLANK phys=0x%08x bytes=%u row=%u fmt=0x%08x\n",
++                        phys_addr, bytes, row, format);
+                 gN31MbxRenderedScanout = 0;
+                 gN31PresentSeq++;
+                 if (completed_sequence)
+@@ -1040,6 +1055,11 @@ int ios7leo_display_present_phys(uint32_t phys_addr, const uint8_t *kern_va, uin
+         gN31ActiveFbFmt = zc_565 ? 0x4c353635u : 0x42475241u;
+         gN31GraphicsActive = 1;
+         gN31DeadmanArmed = 0u;
++        {
++            uint32_t nb = kern_va ? n31_frame_nonblack_count(kern_va, bytes, row, zc_565) : 0u;
++            kprintf(KPRINTF_PREFIX "N31 PRESENT-SAMPLE path=zc phys=0x%08x nonblack=%u va=%d bytes=%u row=%u fmt=0x%08x\n",
++                    phys_addr, nb, kern_va ? 1 : 0, bytes, row, format);
++        }
+         n31_lcd_present_fmt(phys_addr, zc_565 ? 0x002104ffu : 0x002107ffu);
+         uint64_t t_end = n31_read_usec_raw();
+         gN31PresentSeq++;
+@@ -1162,21 +1182,17 @@ void n31_display_set_power(int on)
+         return;
+     gN31DisplayPowerOn = want;
+     if (!want) {
+-        /* Turn LCD backlight OFF via PMU reg 0x26 bit 0,
+-         * power down LIS3DH/BMA250 accelerometer, step CPU to 342 MHz, and blank
+-         * framebuffer to black so wake never flashes stale pixels. */
++        /* Turn LCD backlight OFF via PMU reg 0x26 bit 0, power down
++         * LIS3DH/BMA250 accelerometer and step CPU to 342 MHz.
++         * N31 emulator note: the framebuffer is intentionally NOT blanked.
++         * QMP screendumps read the scanout buffer regardless of backlight,
++         * so keeping the last client frame is what lets us observe what
++         * Sightglass/SwitchBoard actually drew while the panel is idle-off. */
+         gN31ActiveFbVirt = 0;
+         gN31ActiveFbPhys = 0;
+         gN31ActiveFbFmt = 0x42475241u;
+         n31_pmu_set_backlight(0);
+         n31_pmu_set_accel_power(0);
+-        if (gN31FbVirt) {
+-            volatile uint32_t *fb = (volatile uint32_t *)gN31FbVirt;
+-            for (uint32_t i = 0; i < 240u * 432u; i++)
+-                fb[i] = 0xff000000u;
+-            __asm__ volatile("dsb sy" ::: "memory");
+-            n31_lcd_present((uint32_t)PE_state.video.v_baseAddr);
+-        }
+         n31_cpu_set_boost(0);
+     } else {
+         n31_cpu_set_boost(1);
+@@ -1584,8 +1600,15 @@ void S5L8740_handle_interrupt(void *context)
+             for (unsigned i = 0; i < 16u; i++) gN31ProfProcs[i].ticks = 0;
+         }
+ 
+-        /* In NanoEmu, drain any queued host->guest test control bytes from UART3 RX */
+-        if (gN31UartBase && !n31_is_real_hw() && (gN31TickCount % 5u) == 0u) {
++        /* In NanoEmu, drain any queued host->guest test control bytes from UART3 RX.
++         * n31_ctl=1 forces this on emulators whose LCD model makes n31_is_real_hw()
++         * report real silicon (NanoEmu does), so TCH/BTN injection still works. */
++        static int n31_ctl_force = -1;
++        if (n31_ctl_force < 0) {
++            int v = 0;
++            n31_ctl_force = PE_parse_boot_argn("n31_ctl", &v, sizeof(v)) ? v : 0;
++        }
++        if (gN31UartBase && (n31_ctl_force || !n31_is_real_hw()) && (gN31TickCount % 5u) == 0u) {
+             for (unsigned n = 0; n < 128u && (REG32(gN31UartBase + UART_UTRSTAT) & 1u); n++) {
+                 n31_ctl_push_byte((uint8_t)(REG32(gN31UartBase + UART_URXH) & 0xffu));
+             }
