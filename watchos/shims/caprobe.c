@@ -1,3 +1,11 @@
+/* Compile-time hook mask, so a crashing hook can be bisected without changing code paths:
+ *   0x01 HID hook   0x02 sendEvent hook   0x04 view controller hooks
+ *   0x08 render worker (watchOS 3)         0x10 launch-allow hooks
+ *   0x20 tappedIcon hook                    0x40 window/method diagnostics */
+#ifndef CAP_HOOKS
+#define CAP_HOOKS 0x7f
+#endif
+
 typedef unsigned long size_t;
 typedef unsigned int uint32_t;
 typedef int int32_t;
@@ -20,16 +28,47 @@ static void (*p_CFRelease)(void *);
 static int (*p_pthread_create)(void *, const void *, void *(*)(void *), void *);
 static void (*p_dispatch_async_f)(void *, void *, void (*)(void *));
 static void *p_main_q;
+static void *(*p_dispatch_get_main_queue)(void);
 static int (*p_posix_spawn)(int *, const char *, const void *, const void *, char *const[], char *const[]);
 
 static void *(*p_objc_getClass)(const char *);
+static void *(*p_objc_allocateClassPair)(void *, const char *, void *);
+static void *(*p_class_addMethod)(void *, void *, void *, const char *);
+static void *(*p_objc_registerClassPair)(void *);
+static void *(*p_class_createInstance)(void *, size_t);
+static void *(*p_object_getClass)(void *);
 static void *(*p_sel_registerName)(const char *);
 static void *(*p_class_getInstanceMethod)(void *, void *);
 static void *(*p_method_getImplementation)(void *);
 static void *(*p_method_setImplementation)(void *, void *);
 static void *(*p_objc_msgSend)(void *, void *, ...);
 static const char *(*p_object_getClassName)(void *);
+static int (*p_objc_getClassList)(void **, int);
+static const char *(*p_class_getName)(void *);
+static void *(*p_class_copyMethodList)(void *, unsigned int *);
+static void *(*p_method_getName)(void *);
+static const char *(*p_sel_getName)(void *);
 
+static void *find_carousel_window(void **out_mvc);
+static void dump_defaults(void);
+static void try_hid_hooks(void);
+static void try_vc_hooks(void);
+static void n31_main_work(void *, void *);
+static void n31_schedule_work(void);
+static void n31_helper_setup(void);
+static void *g_owm = 0;
+static void (*orig_owm_init)(void *, void *);
+static void (*orig_owm_initOnWrist)(void *, void *);
+static void dump_methods(void *, const char *);
+static unsigned int hook_handleHID(void *, void *, void *);
+static const char *obj_name(void *o);
+static int obj_responds(void *obj, const char *selname);
+static const char *cls_name(void *cls);
+static void dump_csl_classes(void);
+static int detect_os_major(void);
+static const char *find_str(const char *, const char *);
+
+static void *(*p_CFPreferencesCopyAppValue)(const char *, const char *);
 static void *(*p_IOSurfaceCreate)(void *);
 static void *(*p_IOSurfaceLookup)(uint32_t);
 static int (*p_IOSurfaceLock)(void *, uint32_t, uint32_t *);
@@ -221,10 +260,12 @@ static int g_tick = 0;
 static int g_launched_app = 0;
 static uint32_t g_last_nonblack = 0;
 static int g_is_carousel = 0;
+static int g_os_major = 0;
 static int g_using_shared_surf = 0;
 
 static unsigned int (*orig_handleHID)(void *, void *, void *);
 static void (*orig_viewDidAppear)(void *, void *, int);
+static void (*orig_viewDidLoad)(void *, void *);
 static void (*orig_tappedIcon)(void *, void *, void *);
 static void (*orig_sendEvent)(void *, void *, void *);
 
@@ -311,7 +352,9 @@ static void sync_shared_surface(void)
 
 static void render_window_to_surface(void *win)
 {
+    if (CAP_HOOKS & 0x40) log1("[CAP] rws enter");
     ensure_surface();
+    if (CAP_HOOKS & 0x40) log1("[CAP] rws surface ready");
     if (!g_ctx || !g_base || !win) return;
     if (p_IOSurfaceLock) p_IOSurfaceLock(g_surf, 0, 0);
     volatile uint32_t *vp = g_base;
@@ -491,20 +534,42 @@ static volatile int g_app_rendering = 0;
 static void setup_app_grid_and_render(void *ctx_unused)
 {
     (void)ctx_unused;
-    if (!g_mvc || !p_objc_msgSend) { g_rendering = 0; return; }
+    if (!g_mvc || !p_objc_msgSend) {
+        /* watchOS 3.0 never reaches -[CSLUIMainViewController viewDidAppear:]: take the window
+         * UIKit already has so the compositor has a non-black surface to scan out. */
+        if (g_os_major >= 3) {
+            void *mvc = 0;
+            if (CAP_HOOKS & 0x40) log1("[CAP] fb enter");
+            void *win = find_carousel_window(&mvc);
+            if (CAP_HOOKS & 0x40) log1("[CAP] fb window found");
+            if (mvc && !g_mvc) {
+                g_mvc = mvc;
+                log_s("[CAP] mvc from window ", obj_name(mvc));
+            }
+            if (win) {
+                if (CAP_HOOKS & 0x40) log1("[CAP] fb rendering");
+                render_window_to_surface(win);
+                if (CAP_HOOKS & 0x40) log1("[CAP] fb done");
+            }
+        }
+        g_rendering = 0;
+        return;
+    }
     g_tick++;
     void *wsCls = p_objc_getClass("IOSSHLMainWorkspace");
     void *ws = wsCls ? p_objc_msgSend(wsCls, p_sel_registerName("sharedInstance")) : 0;
-    unsigned int hasFg = ws ? (unsigned int)p_objc_msgSend(ws, p_sel_registerName("hasForegroundApplication")) : 0;
+    unsigned int hasFg = (ws && obj_responds(ws, "hasForegroundApplication"))
+        ? (unsigned int)p_objc_msgSend(ws, p_sel_registerName("hasForegroundApplication")) : 0;
     if (hasFg) {
         g_rendering = 0;
         return;
     }
 
-    void *lvc = p_objc_msgSend(g_mvc, p_sel_registerName("launcherViewController"));
+    void *lvc = obj_responds(g_mvc, "launcherViewController")
+        ? p_objc_msgSend(g_mvc, p_sel_registerName("launcherViewController")) : 0;
     void *lpar = lvc ? p_objc_msgSend(lvc, p_sel_registerName("parentViewController")) : 0;
     void *lview = lvc ? p_objc_msgSend(lvc, p_sel_registerName("view")) : 0;
-    void *mview = p_objc_msgSend(g_mvc, p_sel_registerName("view"));
+    void *mview = obj_responds(g_mvc, "view") ? p_objc_msgSend(g_mvc, p_sel_registerName("view")) : 0;
     void *mwin = mview ? p_objc_msgSend(mview, p_sel_registerName("window")) : 0;
 
     if (g_setup_done && g_in_clock_mode) {
@@ -607,7 +672,8 @@ static void on_crown_press(void *ctx)
     (void)ctx;
     void *wsCls = p_objc_getClass("IOSSHLMainWorkspace");
     void *ws = wsCls ? p_objc_msgSend(wsCls, p_sel_registerName("sharedInstance")) : 0;
-    unsigned int hasFg = ws ? (unsigned int)p_objc_msgSend(ws, p_sel_registerName("hasForegroundApplication")) : 0;
+    unsigned int hasFg = (ws && obj_responds(ws, "hasForegroundApplication"))
+        ? (unsigned int)p_objc_msgSend(ws, p_sel_registerName("hasForegroundApplication")) : 0;
     log2("[CAP] CROWN PRESS! hasFg=", hasFg);
     if (hasFg && ws) {
         log1("[CAP] CROWN exiting fg app");
@@ -640,7 +706,8 @@ static void on_crown_up(void *ctx)
     (void)ctx;
     void *wsCls = p_objc_getClass("IOSSHLMainWorkspace");
     void *ws = wsCls ? p_objc_msgSend(wsCls, p_sel_registerName("sharedInstance")) : 0;
-    unsigned int hasFg = ws ? (unsigned int)p_objc_msgSend(ws, p_sel_registerName("hasForegroundApplication")) : 0;
+    unsigned int hasFg = (ws && obj_responds(ws, "hasForegroundApplication"))
+        ? (unsigned int)p_objc_msgSend(ws, p_sel_registerName("hasForegroundApplication")) : 0;
     if (hasFg) {
         g_fg_seq++;
         write_fg_touch(g_fg_seq, 0, -80, 3);
@@ -659,7 +726,8 @@ static void on_crown_down(void *ctx)
     (void)ctx;
     void *wsCls = p_objc_getClass("IOSSHLMainWorkspace");
     void *ws = wsCls ? p_objc_msgSend(wsCls, p_sel_registerName("sharedInstance")) : 0;
-    unsigned int hasFg = ws ? (unsigned int)p_objc_msgSend(ws, p_sel_registerName("hasForegroundApplication")) : 0;
+    unsigned int hasFg = (ws && obj_responds(ws, "hasForegroundApplication"))
+        ? (unsigned int)p_objc_msgSend(ws, p_sel_registerName("hasForegroundApplication")) : 0;
     if (hasFg) {
         g_fg_seq++;
         write_fg_touch(g_fg_seq, 0, 80, 4);
@@ -678,7 +746,8 @@ static void on_side_btn(void *ctx)
     (void)ctx;
     void *wsCls = p_objc_getClass("IOSSHLMainWorkspace");
     void *ws = wsCls ? p_objc_msgSend(wsCls, p_sel_registerName("sharedInstance")) : 0;
-    unsigned int hasFg = ws ? (unsigned int)p_objc_msgSend(ws, p_sel_registerName("hasForegroundApplication")) : 0;
+    unsigned int hasFg = (ws && obj_responds(ws, "hasForegroundApplication"))
+        ? (unsigned int)p_objc_msgSend(ws, p_sel_registerName("hasForegroundApplication")) : 0;
     if (hasFg) {
         g_fg_seq++;
         write_fg_touch(g_fg_seq, 0, 0, 5);
@@ -692,15 +761,47 @@ static void on_side_btn(void *ctx)
     }
 }
 
+/* Dump the Carousel class table once a second for the first two minutes: watchOS 3.0 may
+ * name its view controllers differently from 2.1, and we need the real names to hook them. */
+static void *discover_fn(void *arg)
+{
+    (void)arg;
+    for (int i = 0; i < 120; i++) {
+        if (p_sleep) p_sleep(1);
+        if ((i % 10) == 0) dump_csl_classes();
+        try_hid_hooks();
+        /* try_vc_hooks() races the main thread's swizzle on the same Method and crashes the
+         * app, so it stays disabled until we can serialise it. */
+    }
+    return 0;
+}
+
 static void *worker_fn(void *arg)
 {
     (void)arg;
     if (p_sleep) p_sleep(5);
+    unsigned int beat = 0;
     while (1) {
-        if (!g_rendering && p_dispatch_async_f && p_main_q) {
+        if (g_os_major >= 3) {
+            /* watchOS 3's libdispatch exports _dispatch_main_q as a function, not the queue object,
+             * so dispatch_async_f() on it crashed Carousel with SIGBUS. Render from this thread. */
+            if (!g_rendering) {
+                g_rendering = 1;
+                setup_app_grid_and_render(0);
+            }
+            if (CAP_HOOKS & 0x08) {
+                static int sched = 0;
+                if (sched < 40) { sched++; n31_schedule_work(); }
+            }
+        } else if (!g_rendering && p_dispatch_async_f && p_main_q) {
             g_rendering = 1;
             p_dispatch_async_f(p_main_q, 0, setup_app_grid_and_render);
+        } else if (!p_main_q) {
+            /* No main queue: never touch UIKit off the main thread, just keep the worker alive. */
+            static int warned = 0;
+            if (!warned) { warned = 1; log1("[CAP] no main queue, idle"); }
         }
+        if ((++beat % 50) == 0) log2("[CAP] worker beat ", beat);
         if (p_sleep) p_sleep(2);
     }
     return 0;
@@ -1025,7 +1126,8 @@ static void hook_carousel_sendEvent(void *self, void *cmd, void *ev)
             float fty = (float)ty;
             void *wsCls = p_objc_getClass("IOSSHLMainWorkspace");
             void *ws = wsCls ? p_objc_msgSend(wsCls, p_sel_registerName("sharedInstance")) : 0;
-            unsigned int hasFg = ws ? (unsigned int)p_objc_msgSend(ws, p_sel_registerName("hasForegroundApplication")) : 0;
+            unsigned int hasFg = (ws && obj_responds(ws, "hasForegroundApplication"))
+        ? (unsigned int)p_objc_msgSend(ws, p_sel_registerName("hasForegroundApplication")) : 0;
             void *lvc = p_objc_msgSend(g_mvc, p_sel_registerName("launcherViewController"));
             unsigned int vm = lvc ? (unsigned int)p_objc_msgSend(lvc, p_sel_registerName("viewMode")) : 0;
             if (hasFg) {
@@ -1122,6 +1224,203 @@ static void hook_viewDidAppear(void *self, void *cmd, int anim)
     }
 }
 
+#define N31_VC_HOOKS 64
+static void *g_vc_cls[N31_VC_HOOKS];
+static void *g_vc_orig[N31_VC_HOOKS];
+static int g_vc_n = 0;
+
+static void hook_viewDidLoad(void *self, void *cmd)
+{
+    void *cls = p_object_getClass ? p_object_getClass(self) : 0;
+    void (*orig)(void *, void *) = 0;
+    for (int i = 0; i < g_vc_n; i++) {
+        if (g_vc_cls[i] == cls) {
+            orig = (void (*)(void *, void *))g_vc_orig[i];
+            break;
+        }
+    }
+    if (!g_mvc) {
+        g_mvc = self;
+        log_s("[CAP] mvc viewDidLoad ", obj_name(self));
+    } else if (CAP_HOOKS & 0x40) {
+        log_s("[CAP] vc viewDidLoad ", obj_name(self));
+    }
+    if (orig) orig(self, cmd);
+    else if (orig_viewDidLoad) orig_viewDidLoad(self, cmd);
+}
+
+/* watchOS 3.0's Carousel root view controller is probably a SUBCLASS of CSLUIMainViewController,
+ * so a hook on the parent class never fires. Hook -viewDidLoad on every Carousel-ish class that
+ * implements it itself, and remember whichever instance shows up first. */
+static int g_vc_hooked = 0;
+static void try_vc_hooks(void)
+{
+    if (g_vc_hooked || !p_objc_getClassList || !p_class_getName || !p_class_copyMethodList) return;
+    void *buf[2048];
+    int n = p_objc_getClassList(buf, 2048);
+    if (n > 2048) n = 2048;
+    if (n < 0) n = 0;
+    for (int i = 0; i < n; i++) {
+        const char *cn = p_class_getName(buf[i]);
+        if (!cn) continue;
+        if (!(cn[0] == 'C' && cn[1] == 'S' && cn[2] == 'L')) continue;
+        unsigned int mn = 0;
+        void *ms = p_class_copyMethodList(buf[i], &mn);
+        if (!ms) continue;
+        for (unsigned int k = 0; k < mn; k++) {
+            void *m = ((void **)ms)[k];
+            void *sel = m ? p_method_getName(m) : 0;
+            const char *nm = (sel && p_sel_getName) ? p_sel_getName(sel) : 0;
+            if (!nm || !streq(nm, "viewDidLoad")) continue;
+            void *orig = p_method_getImplementation(m);
+            if (orig == (void *)hook_viewDidLoad) break;
+            if (g_vc_n < N31_VC_HOOKS) {
+                p_method_setImplementation(m, (void *)hook_viewDidLoad);
+                g_vc_cls[g_vc_n] = buf[i];
+                g_vc_orig[g_vc_n] = orig;
+                g_vc_n++;
+                g_vc_hooked = 1;
+                log_s("[CAP] vc hooked ", cn);
+            }
+            break;
+        }
+    }
+}
+
+/* --- watchOS 3.0: force the on-wrist state so the Carousel will finally show its clock UI.
+ *
+ * watchOS 3 gates the clock behind wrist detection (CSLUIOnWristManager), which needs an
+ * accelerometer HID event our emulator never produces.  The manager exposes
+ * -forceOnWristDetect / -forceOnWristUpdate, so we call them on the main thread.
+ * libdispatch's main queue is not usable here, so we use performSelectorOnMainThread:. */
+static void *g_helper_inst = 0;
+
+/* Capture the CSLUIOnWristManager instance as it is created: its -init / -initOnWrist are the
+ * only reliable handle we have (there is no +sharedInstance in the class-method table). */
+static void hook_owm_init(void *self, void *cmd)
+{
+    if (!g_owm) { g_owm = self; log1("[CAP] captured CSLUIOnWristManager"); }
+    if (orig_owm_init) orig_owm_init(self, cmd);
+}
+
+static void hook_owm_initOnWrist(void *self, void *cmd)
+{
+    if (!g_owm) { g_owm = self; log1("[CAP] captured CSLUIOnWristManager (initOnWrist)"); }
+    if (orig_owm_initOnWrist) orig_owm_initOnWrist(self, cmd);
+}
+
+static void *find_class_method(void *cls, const char *name)
+{
+    if (!cls || !p_object_getClass || !p_class_copyMethodList || !p_method_getName || !p_sel_getName) return 0;
+    void *meta = p_object_getClass(cls);
+    unsigned int mn = 0;
+    void *ms = p_class_copyMethodList(meta, &mn);
+    if (!ms) return 0;
+    for (unsigned int i = 0; i < mn; i++) {
+        void *m = ((void **)ms)[i];
+        void *sel = m ? p_method_getName(m) : 0;
+        const char *nm = (sel && p_sel_getName) ? p_sel_getName(sel) : 0;
+        if (nm && streq(nm, name)) return m;
+    }
+    return 0;
+}
+
+static void *call0(void *obj, const char *selname)
+{
+    if (!obj || !obj_responds(obj, selname)) return 0;
+    return p_objc_msgSend(obj, p_sel_registerName(selname));
+}
+
+static void n31_main_work(void *self, void *cmd)
+{
+    (void)self;
+    (void)cmd;
+    log1("[CAP] main work start");
+    void *inst = g_owm;
+    log2("[CAP] owm instance ", (unsigned)(inst != 0));
+    if (!inst) {
+        /* Not created yet: try the class-method table once, but only a real +sharedInstance. */
+        void *owmCls = p_objc_getClass("CSLUIOnWristManager");
+        void *cm = owmCls ? find_class_method(owmCls, "sharedInstance") : 0;
+        if (cm) {
+            void *imp = p_method_getImplementation(cm);
+            inst = ((void *(*)(void *, void *))imp)(owmCls, p_sel_registerName("sharedInstance"));
+            log2("[CAP] owm sharedInstance ", (unsigned)(inst != 0));
+        }
+    }
+    if (!inst) return;
+    log2("[CAP] owm onWristState ", (unsigned)(call0(inst, "onWristState") != 0));
+    log2("[CAP] owm fakeAlwaysOnWrist ", (unsigned)(call0(inst, "_fakeAlwaysOnWrist") != 0));
+    log2("[CAP] owm wristDisabledPref ", (unsigned)(call0(inst, "_wristDetectionDisabledPreference") != 0));
+    if (obj_responds(inst, "forceOnWristDetect")) {
+        p_objc_msgSend(inst, p_sel_registerName("forceOnWristDetect"));
+        log1("[CAP] called forceOnWristDetect");
+    }
+    if (obj_responds(inst, "forceOnWristUpdate")) {
+        p_objc_msgSend(inst, p_sel_registerName("forceOnWristUpdate"));
+        log1("[CAP] called forceOnWristUpdate");
+    }
+    log2("[CAP] owm state after ", (unsigned)(call0(inst, "onWristState") != 0));
+}
+
+static void n31_helper_setup(void)
+{
+    if (g_helper_inst) return;
+    if (!p_objc_allocateClassPair || !p_class_addMethod || !p_objc_registerClassPair || !p_class_createInstance) {
+        log1("[CAP] runtime helpers unavailable");
+        return;
+    }
+    void *cls = p_objc_allocateClassPair(0, "N31Helper", 0);
+    if (!cls) { log1("[CAP] allocateClassPair failed"); return; }
+    p_class_addMethod(cls, p_sel_registerName("n31Work"), (void *)n31_main_work, "v@:");
+    p_objc_registerClassPair(cls);
+    g_helper_inst = p_class_createInstance(cls, 0);
+    log2("[CAP] helper inst ", (unsigned)(g_helper_inst != 0));
+}
+
+static void n31_schedule_work(void)
+{
+    if (!g_helper_inst) return;
+    p_objc_msgSend(g_helper_inst, p_sel_registerName("performSelectorOnMainThread:withObject:waitUntilDone:"),
+                   p_sel_registerName("n31Work"), 0, 0);
+}
+
+/* watchOS 3.0 has no IOSSHLHIDHandler: find whichever class owns -HandleHIDEvent: instead. */
+static int g_hid_hooked = 0;
+static void try_hid_hooks(void)
+{
+    if (g_hid_hooked || !p_objc_getClassList || !p_class_getName) return;
+    if (!(CAP_HOOKS & 0x01)) return;
+    void *buf[2048];
+    int n = p_objc_getClassList(buf, 2048);
+    if (n > 2048) n = 2048;
+    if (n < 0) n = 0;
+    for (int i = 0; i < n; i++) {
+        const char *cn = p_class_getName(buf[i]);
+        if (!cn) continue;
+        int ish = 0;
+        for (const char *q = cn; *q; q++)
+            if (q[0] == 'H' && q[1] == 'I' && q[2] == 'D') { ish = 1; break; }
+        if (!ish) continue;
+        unsigned int mn = 0;
+        void *ms = p_class_copyMethodList(buf[i], &mn);
+        if (!ms) continue;
+        for (unsigned int k = 0; k < mn; k++) {
+            void *m = ((void **)ms)[k];
+            void *sel = m ? p_method_getName(m) : 0;
+            const char *nm = (sel && p_sel_getName) ? p_sel_getName(sel) : 0;
+            if (!nm || !streq(nm, "handleHIDEvent:")) continue;
+            void *orig = p_method_getImplementation(m);
+            p_method_setImplementation(m, (void *)hook_handleHID);
+            orig_handleHID = (unsigned int (*)(void *, void *, void *))orig;
+            g_hid_hooked = 1;
+            log_s("[CAP] hid hooked ", cn);
+            log_s("[CAP] hid meth ", nm);
+            return;
+        }
+    }
+}
+
 static unsigned int hook_handleHID(void *self, void *cmd, void *ev)
 {
     static int hid_log = 0;
@@ -1158,15 +1457,194 @@ static unsigned int hook_handleHID(void *self, void *cmd, void *ev)
     return r;
 }
 
+/* Print every method of a class so we can hook the real watchOS 3.0 entry points. */
+static void dump_methods(void *cls, const char *tag)
+{
+    if (!cls || !p_class_copyMethodList || !p_method_getName) return;
+    unsigned int n = 0;
+    void *ms = p_class_copyMethodList(cls, &n);
+    if (!ms) return;
+    log_s("[CAP] -- methods ", tag);
+    for (unsigned int i = 0; i < n && i < 160; i++) {
+        void *m = ((void **)ms)[i];
+        void *sel = m ? p_method_getName(m) : 0;
+        const char *nm = (sel && p_sel_getName) ? p_sel_getName(sel) : 0;
+        log_s("[CAP] meth ", nm ? nm : "?");
+    }
+}
+
+static const char *cls_name(void *cls)
+{
+    if (!cls) return 0;
+    return p_class_getName ? p_class_getName(cls) : 0;
+}
+
+static const char *obj_name(void *o)
+{
+    if (!o) return 0;
+    return p_object_getClassName ? p_object_getClassName(o) : 0;
+}
+
+/* Resolve the Carousel window straight from UIApplication. watchOS 3.0 never reaches
+ * -[CSLUIMainViewController viewDidAppear:] in our runs, so the shim must not depend on it. */
+static int obj_responds(void *obj, const char *selname)
+{
+    if (!obj || !p_objc_msgSend) return 0;
+    return (unsigned int)p_objc_msgSend(obj, p_sel_registerName("respondsToSelector:"),
+                                       p_sel_registerName(selname)) ? 1 : 0;
+}
+
+/* Report whether the wrist/setup keys we wrote into the image are actually visible to the app. */
+static void dump_defaults(void)
+{
+    static const char *keys[4] = {"FakeAlwaysOnWrist", "DisableWristDetection",
+                                  "ShowOnWristStatus", "ShowCompanionLinkStatus"};
+    static const char *doms[3] = {"com.apple.demo-settings", "com.apple.Carousel",
+                                   "NSGlobalDomain"};
+    for (int d = 0; d < 3; d++) {
+        for (int k = 0; k < 4; k++) {
+            void *v = p_CFPreferencesCopyAppValue ? p_CFPreferencesCopyAppValue(keys[k], doms[d]) : 0;
+            char line[160];
+            int n = 0;
+            const char *p1 = doms[d];
+            while (*p1 && n < 120) line[n++] = *p1++;
+            line[n++] = ' ';
+            p1 = keys[k];
+            while (*p1 && n < 150) line[n++] = *p1++;
+            line[n++] = '=';
+            line[n++] = v ? '1' : '0';
+            line[n] = 0;
+            log_s("[CAP] pref ", line);
+        }
+    }
+}
+
+static void *find_carousel_window(void **out_mvc)
+{
+    if (out_mvc) *out_mvc = 0;
+    void *uiAppCls = p_objc_getClass("UIApplication");
+    if (!uiAppCls) return 0;
+    void *app = p_objc_msgSend(uiAppCls, p_sel_registerName("sharedApplication"));
+    if (!app) return 0;
+    void *win = 0;
+    if (obj_responds(app, "keyWindow"))
+        win = p_objc_msgSend(app, p_sel_registerName("keyWindow"));
+    void *wins = obj_responds(app, "windows") ? p_objc_msgSend(app, p_sel_registerName("windows")) : 0;
+    long wn = wins ? p_CFArrayGetCount(wins) : 0;
+    {
+        static int wlog = 0;
+        if (!wlog) { wlog = 1; log2("[CAP] windows ", (unsigned)wn); }
+    }
+    for (long i = 0; i < wn && !win; i++)
+        win = p_CFArrayGetValueAtIndex(wins, i);
+    if (!win) return 0;
+    void *rvc = obj_responds(win, "rootViewController")
+        ? p_objc_msgSend(win, p_sel_registerName("rootViewController")) : 0;
+    {
+        static int rlog = 0;
+        if (!rlog && rvc) { rlog = 1; log_s("[CAP] rootVC ", obj_name(rvc)); }
+    }
+    for (int d = 0; rvc && d < 12; d++) {
+        const char *cn = obj_name(rvc);
+        if (cn && streq(cn, "CSLUIMainViewController")) {
+            if (out_mvc) *out_mvc = rvc;
+            return win;
+        }
+        rvc = p_objc_msgSend(rvc, p_sel_registerName("parentViewController"));
+    }
+    return win;
+}
+
+static const char *find_str(const char *hay, const char *needle)
+{
+    if (!hay || !needle) return 0;
+    size_t nl = 0;
+    while (needle[nl]) nl++;
+    if (!nl) return hay;
+    for (; *hay; hay++) {
+        size_t i = 0;
+        while (i < nl && hay[i] == needle[i]) i++;
+        if (i == nl) return hay;
+    }
+    return 0;
+}
+
+/* watchOS 3.0 needs a different boot path from the verified 2.1 one, so the shim asks the
+ * filesystem which OS it runs on instead of guessing from the Carousel class layout. */
+static int detect_os_major(void)
+{
+    const char *paths[2] = {"/System/Library/CoreServices/SystemVersion.plist",
+                            "/System/Library/CoreServices/Preferences/SystemVersion.plist"};
+    for (int i = 0; i < 2; i++) {
+        if (!p_open || !p_read || !p_close) break;
+        int fd = p_open(paths[i], O_RDONLY, 0);
+        if (fd < 0) continue;
+        char buf[512];
+        long n = p_read(fd, buf, (size_t)sizeof(buf) - 1);
+        p_close(fd);
+        if (n <= 0) continue;
+        buf[n] = 0;
+        const char *hit = find_str(buf, "ProductVersion");
+        if (!hit) continue;
+        /* XML plist: <key>ProductVersion</key><string>3.0</string> */
+        while (*hit && *hit != '>') hit++;
+        if (*hit != '>') continue;
+        hit++;
+        while (*hit && *hit != '>') hit++;
+        if (*hit != '>') continue;
+        hit++;
+        {
+            int maj = 0;
+            while (*hit >= '0' && *hit <= '9') {
+                maj = maj * 10 + (*hit - '0');
+                hit++;
+            }
+            if (maj > 0) return maj;
+        }
+    }
+    return 0;
+}
+
+/* Log every loaded Carousel class once, so we can see what watchOS 3.0 really provides. */
+static void dump_csl_classes(void)
+{
+    if (!p_objc_getClassList || !p_class_getName) return;
+    static void *seen[2048];
+    static int seen_n = 0;
+    void *buf[2048];
+    int n = p_objc_getClassList(buf, 2048);
+    /* objc_getClassList reports the total class count, which can exceed the buffer we gave it:
+     * reading past the end made class_getName() chase a garbage pointer and SIGBUS the app. */
+    if (n > 2048) n = 2048;
+    if (n < 0) n = 0;
+    for (int i = 0; i < n; i++) {
+        const char *cn = p_class_getName(buf[i]);
+        if (!cn) continue;
+        if (!((cn[0] == 'C' && cn[1] == 'S' && cn[2] == 'L') ||
+              (cn[0] == 'I' && cn[1] == 'O' && cn[2] == 'S' && cn[3] == 'S' && cn[4] == 'H' && cn[5] == 'L') ||
+              (cn[0] == 'H' && cn[1] == 'I' && cn[2] == 'D') ||
+              (cn[0] == 'C' && cn[1] == 'L' && cn[2] == 'K') ||
+              (cn[0] == 'N' && cn[1] == 'C'))) continue;
+        int dup = 0;
+        for (int k = 0; k < seen_n; k++)
+            if (seen[k] == buf[i]) { dup = 1; break; }
+        if (dup) continue;
+        if (seen_n < 2048) seen[seen_n++] = buf[i];
+        log_s("[CAP] class ", cn);
+    }
+}
+
 static void swizzle(void *cls, const char *name, void **orig, void *hook)
 {
     if (!cls) return;
     void *sel = p_sel_registerName(name);
     void *m = p_class_getInstanceMethod(cls, sel);
-    if (!m) return;
+    if (!m) { log_s("[CAP] missing ", name); return; }
     *orig = p_method_getImplementation(m);
     p_method_setImplementation(m, hook);
     log1("[CAP] hooked");
+    log_s("[CAP] hook ", name);
+    log_s("[CAP] hookcls ", cls_name(cls) ? cls_name(cls) : "?");
 }
 
 static int hook_ret1(void *self, void *sel) {
@@ -1191,9 +1669,18 @@ __attribute__((constructor)) static void caprobe_init(void)
     p_CFArrayGetCount = dlsym(hcf ? hcf : (void *)-2, "CFArrayGetCount");
     p_CFArrayGetValueAtIndex = dlsym(hcf ? hcf : (void *)-2, "CFArrayGetValueAtIndex");
     p_CFRelease = dlsym(hcf ? hcf : (void *)-2, "CFRelease");
+    p_CFPreferencesCopyAppValue = dlsym(hcf ? hcf : (void *)-2, "CFPreferencesCopyAppValue");
     p_pthread_create = dlsym((void *)-2, "pthread_create");
     p_dispatch_async_f = dlsym((void *)-2, "dispatch_async_f");
-    p_main_q = dlsym((void *)-2, "_dispatch_main_q");
+    p_main_q = 0;
+    p_dispatch_get_main_queue = dlsym((void *)-2, "dispatch_get_main_queue");
+    if (p_dispatch_get_main_queue) {
+        /* watchOS 3.0 exports _dispatch_main_q as a function, not the queue object: using it as a
+         * queue made the worker jump into garbage (SIGBUS). Always go through the public API. */
+        p_main_q = p_dispatch_get_main_queue();
+    } else {
+        p_main_q = dlsym((void *)-2, "_dispatch_main_q");
+    }
     p_posix_spawn = dlsym((void *)-2, "posix_spawn");
     if (!p_open || !p_write) { p_open = dlsym(h, "open"); p_write = dlsym(h, "write"); }
     if (!p_read || !p_close) { p_read = dlsym(h, "read"); p_close = dlsym(h, "close"); }
@@ -1202,7 +1689,11 @@ __attribute__((constructor)) static void caprobe_init(void)
         if (fd < 0) fd = p_open("/tmp/caprobe.txt", O_WRONLY | O_CREAT | O_APPEND, 0666);
         fd_con = p_open("/dev/console", O_WRONLY, 0);
     }
-    log1("[CAP] loaded v51");
+    log1("[CAP] loaded v55");
+    log2("[CAP] dispatch_async_f ", (unsigned)(p_dispatch_async_f != 0));
+    log2("[CAP] main_q ", (unsigned)(p_main_q != 0));
+    log2("[CAP] get_main_queue fn ", (unsigned)(p_dispatch_get_main_queue != 0));
+    log2("[CAP] main_q ptr ", (unsigned)(uint32_t)p_main_q);
 
     if (p_open) {
         int afd = p_open("/private/var/mobile/n31_autotest_audio", O_RDONLY, 0);
@@ -1215,12 +1706,22 @@ __attribute__((constructor)) static void caprobe_init(void)
 
     void *ho = dlopen("/usr/lib/libobjc.A.dylib", 2);
     p_objc_getClass = dlsym(ho, "objc_getClass");
+    p_objc_allocateClassPair = dlsym(ho, "objc_allocateClassPair");
+    p_class_addMethod = dlsym(ho, "class_addMethod");
+    p_objc_registerClassPair = dlsym(ho, "objc_registerClassPair");
+    p_class_createInstance = dlsym(ho, "class_createInstance");
+    p_object_getClass = dlsym(ho, "object_getClass");
     p_sel_registerName = dlsym(ho, "sel_registerName");
     p_class_getInstanceMethod = dlsym(ho, "class_getInstanceMethod");
     p_method_getImplementation = dlsym(ho, "method_getImplementation");
     p_method_setImplementation = dlsym(ho, "method_setImplementation");
     p_objc_msgSend = dlsym(ho, "objc_msgSend");
     p_object_getClassName = dlsym(ho, "object_getClassName");
+    p_objc_getClassList = dlsym(ho, "objc_getClassList");
+    p_class_getName = dlsym(ho, "class_getName");
+    p_class_copyMethodList = dlsym(ho, "class_copyMethodList");
+    p_method_getName = dlsym(ho, "method_getName");
+    p_sel_getName = dlsym(ho, "sel_getName");
     if (!p_objc_getClass) return;
 
     void *hio = dlopen("/System/Library/Frameworks/IOSurface.framework/IOSurface", 2);
@@ -1248,7 +1749,19 @@ __attribute__((constructor)) static void caprobe_init(void)
     p_UIGraphicsPushContext = dlsym(hui ? hui : (void *)-2, "UIGraphicsPushContext");
     p_UIGraphicsPopContext = dlsym(hui ? hui : (void *)-2, "UIGraphicsPopContext");
 
+    g_os_major = detect_os_major();
+    log2("[CAP] os major ", (unsigned)g_os_major);
+
     void *mvc = p_objc_getClass("CSLUIMainViewController");
+    if (mvc && g_os_major == 0) {
+        /* Fallback version probe: -[IOSSHLWorkspace canLaunchApplication:launchIntoBackground:url:error:]
+         * exists in watchOS 2.1 but was dropped in 3.0, so its absence identifies 3.0. */
+        void *wsChk = p_objc_getClass("IOSSHLWorkspace");
+        void *mChk = wsChk ? p_class_getInstanceMethod(
+            wsChk, p_sel_registerName("canLaunchApplication:launchIntoBackground:url:error:")) : 0;
+        g_os_major = mChk ? 2 : 3;
+        log2("[CAP] os major fallback ", (unsigned)g_os_major);
+    }
     if (!mvc) {
         void *bndCls = p_objc_getClass("NSBundle");
         void *mb = bndCls ? p_objc_msgSend(bndCls, p_sel_registerName("mainBundle")) : 0;
@@ -1267,8 +1780,9 @@ __attribute__((constructor)) static void caprobe_init(void)
                 log1("[CAP] NanoMusic local+3.5mm audio hooks installed!");
             }
             void *uiAppCls = p_objc_getClass("UIApplication");
-            swizzle(uiAppCls, "sendEvent:", (void **)&orig_sendEvent, (void *)hook_sendEvent);
-            if (p_pthread_create) {
+            if (CAP_HOOKS & 0x02)
+                swizzle(uiAppCls, "sendEvent:", (void **)&orig_sendEvent, (void *)hook_sendEvent);
+            if (p_pthread_create && (CAP_HOOKS & 0x08)) {
                 unsigned long tid[4] = {0, 0, 0, 0};
                 p_pthread_create(tid, 0, app_worker_fn, 0);
                 log1("[CAP] started non-Carousel app render worker!");
@@ -1278,20 +1792,59 @@ __attribute__((constructor)) static void caprobe_init(void)
     }
     g_is_carousel = 1;
 
+    if (g_os_major >= 3 && (CAP_HOOKS & 0x08)) {
+        /* watchOS 3.0: -[CSLUIMainViewController viewDidAppear:] never fires in our runs, so the
+         * render worker has to start on its own and find the window through UIApplication. */
+        if (!g_worker_started && p_pthread_create) {
+            g_worker_started = 1;
+            unsigned long tid[4] = {0, 0, 0, 0};
+            int perr = p_pthread_create(tid, 0, worker_fn, 0);
+            log2("[CAP] worker pthread err ", (unsigned)perr);
+            log1("[CAP] started render worker thread (os3)");
+        }
+        if (p_pthread_create) {
+            unsigned long tid2[4] = {0, 0, 0, 0};
+            p_pthread_create(tid2, 0, discover_fn, 0);
+        }
+        if (CAP_HOOKS & 0x04)
+            swizzle(mvc, "viewDidLoad", (void **)&orig_viewDidLoad, (void *)hook_viewDidLoad);
+        n31_helper_setup();
+        void *owmCls = p_objc_getClass("CSLUIOnWristManager");
+        if (owmCls) {
+            swizzle(owmCls, "init", (void **)&orig_owm_init, (void *)hook_owm_init);
+            swizzle(owmCls, "initOnWrist", (void **)&orig_owm_initOnWrist, (void *)hook_owm_initOnWrist);
+        }
+        if (CAP_HOOKS & 0x40) {
+            /* CFPreferencesCopyAppValue() goes through cfprefsd over XPC and crashes the Carousel
+             * on our kernel, so the defaults probe stays disabled. */
+            dump_methods(p_objc_getClass("CSLUIHIDHandler"), "CSLUIHIDHandler");
+            dump_methods(mvc, "CSLUIMainViewController");
+            dump_methods(p_objc_getClass("CSLUICarouselApplication"), "CSLUICarouselApplication");
+            dump_methods(p_objc_getClass("CSLUICompanionLinkStatusViewController"), "CSLUICompanionLinkStatusViewController");
+            dump_methods(p_objc_getClass("CSLUIOnWristManager"), "CSLUIOnWristManager");
+            dump_methods(p_objc_getClass("CSLClockWindowManager"), "CSLClockWindowManager");
+        }
+    }
+
     void *hid = p_objc_getClass("IOSSHLHIDHandler");
     swizzle(hid, "HandleHIDEvent:", (void **)&orig_handleHID, (void *)hook_handleHID);
-    swizzle(mvc, "viewDidAppear:", (void **)&orig_viewDidAppear, (void *)hook_viewDidAppear);
+    if (CAP_HOOKS & 0x04)
+        swizzle(mvc, "viewDidAppear:", (void **)&orig_viewDidAppear, (void *)hook_viewDidAppear);
     void *cUiAppCls = p_objc_getClass("UIApplication");
-    swizzle(cUiAppCls, "sendEvent:", (void **)&orig_sendEvent, (void *)hook_carousel_sendEvent);
+    if (CAP_HOOKS & 0x02)
+        swizzle(cUiAppCls, "sendEvent:", (void **)&orig_sendEvent, (void *)hook_carousel_sendEvent);
     void *lvcCls = p_objc_getClass("CSLLauncherViewController");
-    swizzle(lvcCls, "tappedIconWithBundleIdentifier:", (void **)&orig_tappedIcon, (void *)hook_tappedIcon);
+    if (CAP_HOOKS & 0x20)
+        swizzle(lvcCls, "tappedIconWithBundleIdentifier:", (void **)&orig_tappedIcon, (void *)hook_tappedIcon);
     void *wsCls = p_objc_getClass("IOSSHLWorkspace");
     void *orig_allow = 0;
-    swizzle(wsCls, "shouldAllowAppLaunch", &orig_allow, (void *)hook_allowAppLaunch);
     void *orig_can = 0;
-    swizzle(wsCls, "canLaunchApplication:launchIntoBackground:url:error:", &orig_can, (void *)hook_canLaunchApp);
     void *appCls = p_objc_getClass("IOSSHLApplication");
     void *orig_lds = 0;
-    swizzle(appCls, "isLaunchableDuringSetup", &orig_lds, (void *)hook_launchableDuringSetup);
-    log1("[CAP] init v51 done");
+    if (CAP_HOOKS & 0x10) {
+        swizzle(wsCls, "shouldAllowAppLaunch", &orig_allow, (void *)hook_allowAppLaunch);
+        swizzle(wsCls, "canLaunchApplication:launchIntoBackground:url:error:", &orig_can, (void *)hook_canLaunchApp);
+        swizzle(appCls, "isLaunchableDuringSetup", &orig_lds, (void *)hook_launchableDuringSetup);
+    }
+    log1("[CAP] init v55 done");
 }
