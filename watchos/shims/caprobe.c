@@ -1,7 +1,12 @@
 /* Compile-time hook mask, so a crashing hook can be bisected without changing code paths:
  *   0x01 HID hook   0x02 sendEvent hook   0x04 view controller hooks
  *   0x08 render worker (watchOS 3)         0x10 launch-allow hooks
- *   0x20 tappedIcon hook                    0x40 window/method diagnostics */
+ *   0x20 tappedIcon hook                    0x40 window/method diagnostics
+ *   0x100 class discovery thread (no render worker)
+ *   0x1000 pre-hook sharedApplication probe   0x2000 UIKit method/IMP dump
+ *   0x4000 CarouselStartup/CSLSetupAssistant class methods
+ *   0x8000 UIApplication init/window-server class methods
+ *   0x10000 watchOS 3.0 startup chain, instance methods (trace table) */
 #ifndef CAP_HOOKS
 #define CAP_HOOKS 0x7f
 #endif
@@ -63,6 +68,7 @@ static void *call0(void *, const char *);
 static void (*orig_owm_init)(void *, void *);
 static void (*orig_owm_initOnWrist)(void *, void *);
 static void dump_methods(void *, const char *);
+static void log_caller(const char *tag, void *addr);
 static unsigned int hook_handleHID(void *, void *, void *);
 static const char *obj_name(void *o);
 static int obj_responds(void *obj, const char *selname);
@@ -105,7 +111,11 @@ static void (*p_CGImageRelease)(void *);
 
 static int fd = -1;
 static int fd_con = -1;
-static char lbuf[200];
+static char lbuf[240];
+static unsigned int g_pid = 0;
+/* Every line is prefixed with the pid: the shim is injected into every process, so without it
+ * we cannot tell which process produced a line. */
+#define LOG_PRE 14
 
 static int streq(const char *a, const char *b)
 {
@@ -125,20 +135,32 @@ static int appc(char *d, int n, const char *s)
 
 static void emit(int n)
 {
-    if (fd >= 0) p_write(fd, lbuf, (size_t)n);
-    if (fd_con >= 0) p_write(fd_con, lbuf, (size_t)n);
+    char pre[LOG_PRE];
+    int m = 0;
+    pre[m++] = '[';
+    pre[m++] = 'C';
+    for (int i = 3; i >= 0; i--) {
+        unsigned int nib = (g_pid >> (i * 4)) & 15;
+        pre[m++] = (char)(nib < 10 ? '0' + nib : 'a' + nib - 10);
+    }
+    pre[m++] = ']';
+    pre[m++] = ' ';
+    if (fd >= 0) p_write(fd, pre, (size_t)m);
+    if (fd_con >= 0) p_write(fd_con, pre, (size_t)m);
+    if (fd >= 0) p_write(fd, lbuf + LOG_PRE, (size_t)(n - LOG_PRE));
+    if (fd_con >= 0) p_write(fd_con, lbuf + LOG_PRE, (size_t)(n - LOG_PRE));
 }
 
 static void log1(const char *a)
 {
-    int n = appc(lbuf, 0, a);
+    int n = appc(lbuf, LOG_PRE, a);
     lbuf[n++] = '\n';
     emit(n);
 }
 
 static void log_s(const char *a, const char *b)
 {
-    int n = appc(lbuf, 0, a);
+    int n = appc(lbuf, LOG_PRE, a);
     n = appc(lbuf, n, b ? b : "(null)");
     lbuf[n++] = '\n';
     emit(n);
@@ -146,7 +168,7 @@ static void log_s(const char *a, const char *b)
 
 static void log2(const char *a, unsigned int v)
 {
-    int i, n = appc(lbuf, 0, a);
+    int i, n = appc(lbuf, LOG_PRE, a);
     lbuf[n++] = '0'; lbuf[n++] = 'x';
     for (i = 7; i >= 0; i--) {
         unsigned int nib = (v >> (i * 4)) & 15;
@@ -771,7 +793,7 @@ static void *discover_fn(void *arg)
     (void)arg;
     for (int i = 0; i < 120; i++) {
         if (p_sleep) p_sleep(1);
-        if ((i % 10) == 0) dump_csl_classes();
+        if ((CAP_HOOKS & 0x40) && (i % 10) == 0) dump_csl_classes();
         try_hid_hooks();
         /* try_vc_hooks() races the main thread's swizzle on the same Method and crashes the
          * app, so it stays disabled until we can serialise it. */
@@ -1255,9 +1277,9 @@ static int g_vc_hooked = 0;
 static void try_vc_hooks(void)
 {
     if (g_vc_hooked || !p_objc_getClassList || !p_class_getName || !p_class_copyMethodList) return;
-    void *buf[2048];
-    int n = p_objc_getClassList(buf, 2048);
-    if (n > 2048) n = 2048;
+    void *buf[8192];
+    int n = p_objc_getClassList(buf, 8192);
+    if (n > 8192) n = 8192;
     if (n < 0) n = 0;
     for (int i = 0; i < n; i++) {
         const char *cn = p_class_getName(buf[i]);
@@ -1428,9 +1450,9 @@ static void try_hid_hooks(void)
 {
     if (g_hid_hooked || !p_objc_getClassList || !p_class_getName) return;
     if (!(CAP_HOOKS & 0x01)) return;
-    void *buf[2048];
-    int n = p_objc_getClassList(buf, 2048);
-    if (n > 2048) n = 2048;
+    void *buf[8192];
+    int n = p_objc_getClassList(buf, 8192);
+    if (n > 8192) n = 8192;
     if (n < 0) n = 0;
     for (int i = 0; i < n; i++) {
         const char *cn = p_class_getName(buf[i]);
@@ -1560,9 +1582,9 @@ static void *find_carousel_window(void **out_mvc)
 {
     if (out_mvc) *out_mvc = 0;
     void *uiAppCls = p_objc_getClass("UIApplication");
-    if (!uiAppCls) return 0;
+    if (!uiAppCls) { log1("[CAP] fcw no UIApplication class"); return 0; }
     void *app = p_objc_msgSend(uiAppCls, p_sel_registerName("sharedApplication"));
-    if (!app) return 0;
+    if (!app) { log1("[CAP] fcw sharedApplication nil"); return 0; }
     void *win = 0;
     if (obj_responds(app, "keyWindow"))
         win = p_objc_msgSend(app, p_sel_registerName("keyWindow"));
@@ -1574,7 +1596,11 @@ static void *find_carousel_window(void **out_mvc)
     }
     for (long i = 0; i < wn && !win; i++)
         win = p_CFArrayGetValueAtIndex(wins, i);
-    if (!win) return 0;
+    if (!win) {
+        static int nwlog = 0;
+        if (nwlog < 3) { nwlog++; log2("[CAP] fcw windows count=", (unsigned)wn); }
+        return 0;
+    }
     void *rvc = obj_responds(win, "rootViewController")
         ? p_objc_msgSend(win, p_sel_registerName("rootViewController")) : 0;
     {
@@ -1590,6 +1616,436 @@ static void *find_carousel_window(void **out_mvc)
         rvc = p_objc_msgSend(rvc, p_sel_registerName("parentViewController"));
     }
     return win;
+}
+
+
+/* --- watchOS 3.0 main-thread probe (CAP_HOOKS 0x200) ---
+ *
+ * Everything we tried so far ran find_carousel_window() from the render worker thread, where
+ * [UIApplication sharedApplication] comes back NULL (UIKit is main-thread-only), so the 3.0
+ * fallback path was never actually exercised. These hooks run on the main thread and report
+ * what UIKit really has: the window list, the key window and the view controllers that appear.
+ */
+static void (*orig_base_vc_viewDidLoad)(void *, void *);
+static void (*orig_window_makeKey)(void *, void *);
+static void *g_probe_first_vc = 0;
+static int g_probe_report_done = 0;
+
+static void probe_report(void)
+{
+    void *uiAppCls = p_objc_getClass("UIApplication");
+    if (!uiAppCls) { log1("[CAP] probe no UIApplication class"); return; }
+    void *app = p_objc_msgSend(uiAppCls, p_sel_registerName("sharedApplication"));
+    if (!app) { log1("[CAP] probe sharedApplication nil"); return; }
+    void *wins = obj_responds(app, "windows") ? p_objc_msgSend(app, p_sel_registerName("windows")) : 0;
+    long wn = wins ? p_CFArrayGetCount(wins) : -1;
+    void *kw = obj_responds(app, "keyWindow") ? p_objc_msgSend(app, p_sel_registerName("keyWindow")) : 0;
+    log2("[CAP] probe app=", (unsigned)app);
+    log2("[CAP] probe windows=", (unsigned)wn);
+    log2("[CAP] probe keyWindow=", (unsigned)kw);
+    for (long i = 0; i < wn && i < 8; i++) {
+        void *w = p_CFArrayGetValueAtIndex(wins, i);
+        log_s("[CAP] probe win ", obj_name(w));
+        void *rvc = obj_responds(w, "rootViewController")
+            ? p_objc_msgSend(w, p_sel_registerName("rootViewController")) : 0;
+        log_s("[CAP] probe rootVC ", obj_name(rvc));
+    }
+}
+
+static void probe_report_once(void)
+{
+    if (g_probe_report_done) return;
+    g_probe_report_done = 1;
+    probe_report();
+}
+
+static void hook_base_vc_viewDidLoad(void *self, void *cmd)
+{
+    if (orig_base_vc_viewDidLoad) orig_base_vc_viewDidLoad(self, cmd);
+    if (!g_probe_first_vc) {
+        g_probe_first_vc = self;
+        log_s("[CAP] probe first VC ", obj_name(self));
+        probe_report_once();
+    }
+}
+
+static void hook_window_makeKeyAndVisible(void *self, void *cmd)
+{
+    log_s("[CAP] probe makeKeyAndVisible ", obj_name(self));
+    if (orig_window_makeKey) orig_window_makeKey(self, cmd);
+    probe_report();
+    /* The window exists on the main thread now: rasterise it into our IOSurface. */
+    render_window_to_surface(self);
+}
+
+
+/* --- watchOS 3.0 startup trace (CAP_HOOKS 0x400) ---
+ *
+ * watchOS 3.0's Carousel never gets past the Apple logo: no UIViewController ever loads its
+ * view and no UIWindow is ever made key. The objc metadata of the 3.0 Carousel shows the
+ * startup chain (CarouselStartup -> waitForServices / runDemoOrSetupAssistantIfNeeded ->
+ * Carousel startUI -> mainInterfaceDidAppear), so we trace exactly those steps to see which
+ * one never happens.
+ */
+static void (*orig_startUI)(void *, void *);
+static void (*orig_waitForServices)(void *, void *);
+static void (*orig_runDemoOrSetup)(void *, void *, void *, int);
+static void (*orig_appleLogoDone)(void *, void *);
+static void (*orig_mainInterfaceDidAppear)(void *, void *);
+static void (*orig_makeMainWindowVisible)(void *, void *);
+static void (*orig_loadPlugins)(void *, void *);
+static unsigned int (*orig_isInSetup)(void *, void *);
+static unsigned int (*orig_setupNeedsToRun)(void *, void *);
+static unsigned int (*orig_setupCompleted)(void *, void *);
+static unsigned int (*orig_inSetup)(void *, void *);
+static unsigned int (*orig_isOrShouldBeRunning)(void *, void *);
+
+static void hook_startUI(void *self, void *cmd)
+{
+    log1("[CAP] trace Carousel startUI enter");
+    if (orig_startUI) orig_startUI(self, cmd);
+    log1("[CAP] trace Carousel startUI exit");
+}
+
+static void hook_waitForServices(void *self, void *cmd)
+{
+    log1("[CAP] trace CarouselStartup waitForServices enter");
+    if (orig_waitForServices) orig_waitForServices(self, cmd);
+    log1("[CAP] trace CarouselStartup waitForServices exit");
+}
+
+static void hook_runDemoOrSetup(void *self, void *cmd, void *arg, int checkDemo)
+{
+    log1("[CAP] trace runDemoOrSetupAssistantIfNeeded checkDemo=");
+    log2("[CAP] trace   checkDemo=", (unsigned)checkDemo);
+    if (orig_runDemoOrSetup) orig_runDemoOrSetup(self, cmd, arg, checkDemo);
+}
+
+static void hook_appleLogoDone(void *self, void *cmd)
+{
+    log1("[CAP] trace CarouselStartup _appleLogoDone");
+    if (orig_appleLogoDone) orig_appleLogoDone(self, cmd);
+}
+
+static void hook_mainInterfaceDidAppear(void *self, void *cmd)
+{
+    log1("[CAP] trace CarouselStartup mainInterfaceDidAppear");
+    if (orig_mainInterfaceDidAppear) orig_mainInterfaceDidAppear(self, cmd);
+}
+
+static void hook_makeMainWindowVisible(void *self, void *cmd)
+{
+    log1("[CAP] trace Carousel _makeMainWindowVisibleAndKeyWindowIfNone");
+    if (orig_makeMainWindowVisible) orig_makeMainWindowVisible(self, cmd);
+}
+
+static void hook_loadPlugins(void *self, void *cmd)
+{
+    log1("[CAP] trace CarouselStartup loadPlugins");
+    if (orig_loadPlugins) orig_loadPlugins(self, cmd);
+}
+
+/* Force the device into "setup already done / not in setup" state: watchOS 3.0 blocks the whole
+ * main UI behind the Setup Assistant, which cannot finish without a paired iPhone. */
+static unsigned int hook_isInSetup(void *self, void *cmd)
+{
+    log1("[CAP] force Carousel isInSetup -> 0");
+    return 0;
+}
+
+static unsigned int hook_setupNeedsToRun(void *self, void *cmd)
+{
+    log1("[CAP] force CSLSetupAssistant _setupNeedsToRun -> 0");
+    return 0;
+}
+
+static unsigned int hook_setupCompleted(void *self, void *cmd)
+{
+    log1("[CAP] force CSLSetupAssistant setupCompleted -> 1");
+    return 1;
+}
+
+static unsigned int hook_inSetup(void *self, void *cmd)
+{
+    log1("[CAP] force CSLSetupAssistant inSetup -> 0");
+    return 0;
+}
+
+static unsigned int hook_isOrShouldBeRunning(void *self, void *cmd)
+{
+    log1("[CAP] force CSLSetupAssistant isOrShouldBeRunning -> 0");
+    return 0;
+}
+
+
+/* deeper startup trace: everything that runs before CarouselStartup's work */
+static void (*orig_app_didFinishLaunching)(void *, void *, void *, void *);
+static void (*orig_preFBHook)(void *, void *);
+static void (*orig_postFBHook)(void *, void *);
+static void (*orig_preFBSystemAppMain)(void *, void *);
+static void (*orig_carousel_init)(void *, void *);
+static void (*orig_startup_init)(void *, void *);
+static void (*orig_populateUIState)(void *, void *, void *);
+static void (*orig_aliveForWatchdog)(void *, void *, void *);
+static void (*orig_performDeferredLaunchWork)(void *, void *);
+static void (*orig_finishCarouselStartup)(void *, void *);
+
+static void hook_app_didFinishLaunching(void *self, void *cmd, void *app, void *opts)
+{
+    log1("[CAP] trace Carousel applicationDidFinishLaunching");
+    if (orig_app_didFinishLaunching) orig_app_didFinishLaunching(self, cmd, app, opts);
+    log1("[CAP] trace Carousel applicationDidFinishLaunching exit");
+}
+static void hook_preFBHook(void *self, void *cmd)
+{
+    log1("[CAP] trace preFrontBoardInitializationHook");
+    if (orig_preFBHook) orig_preFBHook(self, cmd);
+    log1("[CAP] trace preFrontBoardInitializationHook exit");
+}
+static void hook_postFBHook(void *self, void *cmd)
+{
+    log1("[CAP] trace postFrontBoardInitializationHook");
+    if (orig_postFBHook) orig_postFBHook(self, cmd);
+}
+static void hook_preFBSystemAppMain(void *self, void *cmd)
+{
+    log1("[CAP] trace preFBSystemAppMain");
+    if (orig_preFBSystemAppMain) orig_preFBSystemAppMain(self, cmd);
+}
+static void hook_carousel_init(void *self, void *cmd)
+{
+    log1("[CAP] trace Carousel init");
+    if (orig_carousel_init) orig_carousel_init(self, cmd);
+}
+static void hook_startup_init(void *self, void *cmd)
+{
+    log1("[CAP] trace CarouselStartup init");
+    if (orig_startup_init) orig_startup_init(self, cmd);
+}
+static void hook_populateUIState(void *self, void *cmd, void *state)
+{
+    log1("[CAP] trace Carousel populateUIState");
+    if (orig_populateUIState) orig_populateUIState(self, cmd, state);
+}
+static void hook_aliveForWatchdog(void *self, void *cmd, void *dict)
+{
+    log1("[CAP] trace Carousel applicationIsAliveForSystemWatchdog");
+    if (orig_aliveForWatchdog) orig_aliveForWatchdog(self, cmd, dict);
+}
+static void hook_performDeferredLaunchWork(void *self, void *cmd)
+{
+    log1("[CAP] trace CarouselStartup _performDeferredLaunchWork");
+    if (orig_performDeferredLaunchWork) orig_performDeferredLaunchWork(self, cmd);
+}
+static void hook_finishCarouselStartup(void *self, void *cmd)
+{
+    log1("[CAP] trace CarouselStartup _finishCarouselStartup");
+    if (orig_finishCarouselStartup) orig_finishCarouselStartup(self, cmd);
+}
+
+
+/* --- UIKit startup probe (CAP_HOOKS 0x800) ---
+ *
+ * The Carousel app delegate is never even created (-[Carousel init] never runs), so the process
+ * dies inside UIKit's own startup. These hooks show how far UIApplicationMain gets.
+ */
+static void (*orig_uiapp_init)(void *, void *);
+static void (*orig_uiapp_run)(void *, void *);
+static void (*orig_uiapp_setDelegate)(void *, void *, void *);
+static void *(*orig_uiapp_shared)(void *, void *);
+
+static void hook_uiapp_init(void *self, void *cmd)
+{
+    log_s("[CAP] trace UIApplication-ish init ", obj_name(self));
+    if (orig_uiapp_init) orig_uiapp_init(self, cmd);
+    log1("[CAP] trace UIApplication init exit");
+}
+
+static void hook_uiapp_run(void *self, void *cmd)
+{
+    log1("[CAP] trace UIApplication run");
+    if (orig_uiapp_run) orig_uiapp_run(self, cmd);
+}
+
+static void hook_uiapp_setDelegate(void *self, void *cmd, void *del)
+{
+    log_s("[CAP] trace UIApplication setDelegate ", obj_name(del));
+    if (orig_uiapp_setDelegate) orig_uiapp_setDelegate(self, cmd, del);
+}
+
+static void *hook_uiapp_shared(void *self, void *cmd)
+{
+    void *r = orig_uiapp_shared ? orig_uiapp_shared(self, cmd) : 0;
+    static int n = 0;
+    if (n < 10) {
+        n++;
+        log2("[CAP] trace +[UIApplication sharedApplication] -> ", (unsigned)r);
+        /* Who asks for the UIApplication instance before UIApplicationMain runs? */
+        log_caller("[CAP] sharedApplication caller", __builtin_return_address(0));
+    }
+    return r;
+}
+
+static void swizzle_classmethod(void *cls, const char *name, void **orig, void *hook)
+{
+    if (!cls || !p_object_getClass || !p_class_getInstanceMethod) return;
+    void *meta = p_object_getClass(cls);
+    void *m = meta ? p_class_getInstanceMethod(meta, p_sel_registerName(name)) : 0;
+    if (!m) { log_s("[CAP] missing class method ", name); return; }
+    *orig = p_method_getImplementation(m);
+    p_method_setImplementation(m, hook);
+    log1("[CAP] hooked");
+    log_s("[CAP] hook +[", name);
+}
+
+
+/* dladdr() lets us name the image a return address belongs to (the 32-bit Dl_info layout is
+ * four pointers, which matches the armv7 ABI). */
+typedef struct {
+    const char *dli_fname;
+    void *dli_fbase;
+    const char *dli_sname;
+    void *dli_saddr;
+} n31_dl_info;
+static int (*p_dladdr)(const void *, n31_dl_info *);
+
+static void log_caller(const char *tag, void *addr)
+{
+    if (!addr) { log_s(tag, "(null)"); return; }
+    log2(tag, (unsigned)addr);
+    if (p_dladdr) {
+        n31_dl_info info;
+        info.dli_fname = 0; info.dli_fbase = 0; info.dli_sname = 0; info.dli_saddr = 0;
+        if (p_dladdr(addr, &info) && info.dli_fname) {
+            log_s("[CAP] caller image ", info.dli_fname);
+            log2("[CAP] caller image base=", (unsigned)info.dli_fbase);
+            log2("[CAP] caller offset=", (unsigned)((char *)addr - (char *)info.dli_fbase));
+        }
+    }
+}
+
+
+/* --- UIKit method dump (CAP_HOOKS 0x2000) ---
+ *
+ * watchOS 3.0's Carousel never gets a UIApplication instance: UIKit's own
+ * +[UIApplication sharedApplication] returns nil. To see why, we need the real implementation
+ * of that class method, so we look it up in the metaclass at runtime and print its IMP.
+ */
+static void dump_methods_of(void *cls, const char *tag, int maxn)
+{
+    if (!cls || !p_class_copyMethodList || !p_method_getName || !p_sel_getName) return;
+    unsigned int n = 0;
+    void *ms = p_class_copyMethodList(cls, &n);
+    if (!ms) { log_s(tag, "(no method list)"); return; }
+    log_s(tag, " count=");
+    log2(tag, n);
+    int printed = 0;
+    for (unsigned int i = 0; i < n && printed < maxn; i++) {
+        void *m = ((void **)ms)[i];
+        void *sel = m ? p_method_getName(m) : 0;
+        const char *nm = (sel && p_sel_getName) ? p_sel_getName(sel) : 0;
+        if (!nm) continue;
+        printed++;
+        log_s("[CAP] sel ", nm);
+        void *imp = p_method_getImplementation(m);
+        log2("[CAP]   imp=", (unsigned)imp);
+        if (streq(nm, "sharedApplication") || streq(nm, "init") || streq(nm, "run"))
+            log_caller("[CAP]   imp image", imp);
+    }
+}
+
+
+/* watchOS 3.0 moved the startup chain into class methods on CarouselStartup / CSLSetupAssistant.
+ * swizzle() only finds instance methods, so the class methods have to be hooked through the
+ * metaclass - otherwise they are silently skipped ("[CAP] missing ..."). */
+static void (*orig_cls_preFBSystemAppMain)(void *, void *);
+static void (*orig_cls_preFBHook)(void *, void *);
+static void (*orig_cls_postFBHook)(void *, void *);
+static unsigned int (*orig_cls_setupNeedsToRun)(void *, void *);
+static unsigned int (*orig_cls_inSetup)(void *, void *);
+static void (*orig_cls_runDemoOrSetup)(void *, void *, void *);
+
+static void hook_cls_preFBSystemAppMain(void *self, void *cmd)
+{
+    log1("[CAP] trace +[CarouselStartup preFBSystemAppMain] enter");
+    if (orig_cls_preFBSystemAppMain) orig_cls_preFBSystemAppMain(self, cmd);
+    log1("[CAP] trace +[CarouselStartup preFBSystemAppMain] exit");
+}
+
+static void hook_cls_postFBHook(void *self, void *cmd)
+{
+    log1("[CAP] trace +[CarouselStartup postFrontBoardInitializationHook] enter");
+    if (orig_cls_postFBHook) orig_cls_postFBHook(self, cmd);
+    log1("[CAP] trace +[CarouselStartup postFrontBoardInitializationHook] exit");
+}
+
+static void hook_cls_preFBHook(void *self, void *cmd)
+{
+    log1("[CAP] trace +[CarouselStartup preFrontBoardInitializationHook] enter");
+    if (orig_cls_preFBHook) orig_cls_preFBHook(self, cmd);
+    log1("[CAP] trace +[CarouselStartup preFrontBoardInitializationHook] exit");
+}
+
+static unsigned int hook_cls_setupNeedsToRun(void *self, void *cmd)
+{
+    unsigned int r = orig_cls_setupNeedsToRun ? orig_cls_setupNeedsToRun(self, cmd) : 0;
+    log2("[CAP] trace +[CSLSetupAssistant _setupNeedsToRun] = ", r);
+    return r;
+}
+
+static unsigned int hook_cls_inSetup(void *self, void *cmd)
+{
+    unsigned int r = orig_cls_inSetup ? orig_cls_inSetup(self, cmd) : 0;
+    log2("[CAP] trace +[CSLSetupAssistant inSetup] = ", r);
+    return r;
+}
+
+static void hook_cls_runDemoOrSetup(void *self, void *cmd, void *arg)
+{
+    log1("[CAP] trace +[CarouselStartup runDemoOrSetupAssistantIfNeeded:]");
+    if (orig_cls_runDemoOrSetup) orig_cls_runDemoOrSetup(self, cmd, arg);
+}
+
+
+/* --- watchOS 3.0: find where FBSystemAppMain stops (CAP_HOOKS 0x8000) ---
+ *
+ * The startup chain reaches +[CarouselStartup preFrontBoardInitializationHook] but never
+ * reaches the app delegate's -applicationDidFinishLaunching:, and +[UIApplication
+ * sharedApplication] returns nil. UIKit's own class methods tell us which step blocks:
+ * _startWindowServerIfNecessary / _startStatusBarServerIfNecessary talk to the render
+ * server and the status bar server over XPC.
+ */
+static void (*orig_uiapp_init)(void *, void *);
+static void (*orig_startWindowServer)(void *, void *);
+static void (*orig_startStatusBarServer)(void *, void *);
+static void (*orig_registerAsSystemApp)(void *, void *);
+
+static void hook_uiapp_init2(void *self, void *cmd)
+{
+    log1("[CAP] trace -[UIApplication init] enter");
+    if (orig_uiapp_init) orig_uiapp_init(self, cmd);
+    log1("[CAP] trace -[UIApplication init] exit");
+}
+
+static void hook_startWindowServer(void *self, void *cmd)
+{
+    log1("[CAP] trace +[UIApplication _startWindowServerIfNecessary] enter");
+    if (orig_startWindowServer) orig_startWindowServer(self, cmd);
+    log1("[CAP] trace +[UIApplication _startWindowServerIfNecessary] exit");
+}
+
+static void hook_startStatusBarServer(void *self, void *cmd)
+{
+    log1("[CAP] trace +[UIApplication _startStatusBarServerIfNecessary] enter");
+    if (orig_startStatusBarServer) orig_startStatusBarServer(self, cmd);
+    log1("[CAP] trace +[UIApplication _startStatusBarServerIfNecessary] exit");
+}
+
+static void hook_registerAsSystemApp(void *self, void *cmd)
+{
+    log1("[CAP] trace +[UIApplication registerAsSystemApp] enter");
+    if (orig_registerAsSystemApp) orig_registerAsSystemApp(self, cmd);
+    log1("[CAP] trace +[UIApplication registerAsSystemApp] exit");
 }
 
 static const char *find_str(const char *hay, const char *needle)
@@ -1646,13 +2102,13 @@ static int detect_os_major(void)
 static void dump_csl_classes(void)
 {
     if (!p_objc_getClassList || !p_class_getName) return;
-    static void *seen[2048];
+    static void *seen[8192];
     static int seen_n = 0;
-    void *buf[2048];
-    int n = p_objc_getClassList(buf, 2048);
+    void *buf[8192];
+    int n = p_objc_getClassList(buf, 8192);
     /* objc_getClassList reports the total class count, which can exceed the buffer we gave it:
      * reading past the end made class_getName() chase a garbage pointer and SIGBUS the app. */
-    if (n > 2048) n = 2048;
+    if (n > 8192) n = 8192;
     if (n < 0) n = 0;
     for (int i = 0; i < n; i++) {
         const char *cn = p_class_getName(buf[i]);
@@ -1666,7 +2122,7 @@ static void dump_csl_classes(void)
         for (int k = 0; k < seen_n; k++)
             if (seen[k] == buf[i]) { dup = 1; break; }
         if (dup) continue;
-        if (seen_n < 2048) seen[seen_n++] = buf[i];
+        if (seen_n < 8192) seen[seen_n++] = buf[i];
         log_s("[CAP] class ", cn);
     }
 }
@@ -1705,6 +2161,129 @@ static int hook_ret1(void *self, void *sel) {
     return 1;
 }
 
+/* --- watchOS 3.0 startup trace table (CAP_HOOKS 0x10000) ---
+ *
+ * The previous probe only hooked *class* methods of CarouselStartup / CSLSetupAssistant, but
+ * otool -oV on Carousel3 shows that init, applicationDidFinishLaunching, waitForServices,
+ * runDemoOrSetupAssistantIfNeeded: and the whole CSLSetupAssistant gate are *instance*
+ * methods ("[CAP] missing ..." therefore meant "not installed", not "never called").
+ *
+ * One generic hook per return kind keeps the table small: the original IMP is looked up by
+ * (class, selector), so the same hook can serve several classes.
+ */
+#define TRACE_MAX 48
+#define TRACE_LOGS 8
+
+typedef struct {
+    const char *cls;
+    const char *sel;
+    void *orig;
+    int logs;
+} trace_ent;
+
+static trace_ent g_trace[TRACE_MAX];
+static int g_trace_n = 0;
+
+static trace_ent *trace_find(void *self, void *cmd)
+{
+    const char *nm = (p_sel_getName && cmd) ? p_sel_getName(cmd) : 0;
+    const char *cn = self ? obj_name(self) : 0;
+    trace_ent *fallback = 0;
+    int nfallback = 0;
+    int i;
+    if (!nm) return 0;
+    for (i = 0; i < g_trace_n; i++) {
+        if (!streq(g_trace[i].sel, nm)) continue;
+        if (cn && g_trace[i].cls && streq(g_trace[i].cls, cn)) return &g_trace[i];
+        fallback = &g_trace[i];
+        nfallback++;
+    }
+    /* A subclass instance misses the exact match: fall back only when the selector is
+     * unambiguous, otherwise we could call the wrong implementation. */
+    return (nfallback == 1) ? fallback : 0;
+}
+
+static void trace_hook_void(void *self, void *cmd, void *arg)
+{
+    trace_ent *e = trace_find(self, cmd);
+    const char *nm = e ? e->sel : "?";
+    if (!e) { log1("[CAP] trace (unresolved) "); return; }
+    if (e->logs < TRACE_LOGS) { e->logs++; log_s("[CAP] trace ", nm); }
+    if (e->orig) ((void (*)(void *, void *, void *))e->orig)(self, cmd, arg);
+}
+
+static void *trace_hook_id(void *self, void *cmd)
+{
+    trace_ent *e = trace_find(self, cmd);
+    const char *nm = e ? e->sel : "?";
+    void *r = 0;
+    if (!e) { log1("[CAP] trace (unresolved id) "); return 0; }
+    if (e->logs < TRACE_LOGS) { e->logs++; log_s("[CAP] trace ", nm); }
+    if (e->orig) r = ((void *(*)(void *, void *))e->orig)(self, cmd);
+    return r;
+}
+
+static unsigned int trace_hook_bool(void *self, void *cmd)
+{
+    trace_ent *e = trace_find(self, cmd);
+    const char *nm = e ? e->sel : "?";
+    unsigned int r = 0;
+    if (!e) { log1("[CAP] trace (unresolved bool) "); return 0; }
+    if (e->logs < TRACE_LOGS) {
+        e->logs++;
+        log_s("[CAP] trace ", nm);
+        if (e->orig) r = ((unsigned int (*)(void *, void *))e->orig)(self, cmd);
+        log2("[CAP]   -> ", r);
+        return r;
+    }
+    if (e->orig) r = ((unsigned int (*)(void *, void *))e->orig)(self, cmd);
+    return r;
+}
+
+static void trace_register(void *cls, const char *sel, void *orig, int kind)
+{
+    if (g_trace_n >= TRACE_MAX) return;
+    void *hook = (kind == 1) ? (void *)trace_hook_id :
+                 (kind == 2) ? (void *)trace_hook_bool : (void *)trace_hook_void;
+    g_trace[g_trace_n].cls = cls_name(cls);
+    g_trace[g_trace_n].sel = sel;
+    g_trace[g_trace_n].orig = orig;
+    g_trace[g_trace_n].logs = 0;
+    g_trace_n++;
+    log_s("[CAP] traced ", sel);
+    log_s("[CAP] tracecls ", cls_name(cls) ? cls_name(cls) : "?");
+    return;
+}
+
+static void trace_install(void *cls, const char *sel, int kind)
+{
+    if (!cls || !p_class_getInstanceMethod || !p_method_getImplementation ||
+        !p_method_setImplementation || !p_sel_registerName) return;
+    if (!class_implements(cls, sel)) { log_s("[CAP] no impl ", sel); return; }
+    void *m = p_class_getInstanceMethod(cls, p_sel_registerName(sel));
+    if (!m) { log_s("[CAP] missing ", sel); return; }
+    void *orig = p_method_getImplementation(m);
+    p_method_setImplementation(m, (kind == 1) ? (void *)trace_hook_id :
+                                    (kind == 2) ? (void *)trace_hook_bool :
+                                                  (void *)trace_hook_void);
+    trace_register(cls, sel, orig, kind);
+}
+
+static void trace_install_class(void *cls, const char *sel, int kind)
+{
+    if (!cls || !p_object_getClass || !p_class_getInstanceMethod ||
+        !p_method_getImplementation || !p_method_setImplementation || !p_sel_registerName) return;
+    void *meta = p_object_getClass(cls);
+    if (!meta) return;
+    void *m = p_class_getInstanceMethod(meta, p_sel_registerName(sel));
+    if (!m) { log_s("[CAP] missing class method ", sel); return; }
+    void *orig = p_method_getImplementation(m);
+    p_method_setImplementation(m, (kind == 1) ? (void *)trace_hook_id :
+                                    (kind == 2) ? (void *)trace_hook_bool :
+                                                  (void *)trace_hook_void);
+    trace_register(cls, sel, orig, kind);
+}
+
 __attribute__((constructor)) static void caprobe_init(void)
 {
     void *h = dlopen("/usr/lib/libSystem.B.dylib", 2);
@@ -1725,6 +2304,7 @@ __attribute__((constructor)) static void caprobe_init(void)
     p_CFRelease = dlsym(hcf ? hcf : (void *)-2, "CFRelease");
     p_CFPreferencesCopyAppValue = dlsym(hcf ? hcf : (void *)-2, "CFPreferencesCopyAppValue");
     p_pthread_create = dlsym((void *)-2, "pthread_create");
+    p_dladdr = (int (*)(const void *, n31_dl_info *))dlsym((void *)-2, "dladdr");
     p_dispatch_async_f = dlsym((void *)-2, "dispatch_async_f");
     p_main_q = 0;
     p_dispatch_get_main_queue = dlsym((void *)-2, "dispatch_get_main_queue");
@@ -1743,7 +2323,23 @@ __attribute__((constructor)) static void caprobe_init(void)
         if (fd < 0) fd = p_open("/tmp/caprobe.txt", O_WRONLY | O_CREAT | O_APPEND, 0666);
         fd_con = p_open("/dev/console", O_WRONLY, 0);
     }
-    log1("[CAP] loaded v55");
+    {
+        int (*p_getpid)(void) = (int (*)(void))dlsym((void *)-2, "getpid");
+        g_pid = p_getpid ? (unsigned int)p_getpid() : 0;
+    }
+    log1("[CAP] loaded v70");
+    {
+        /* The dyld shared cache is mapped with an ASLR slide: report its base so the PC
+         * samples can be turned back into static cache addresses for symbolisation. */
+        void *(*p_cachebase)(void) = (void *(*)(void))dlsym((void *)-2, "_dyld_get_shared_cache_base_address");
+        if (p_cachebase) {
+            void *b = p_cachebase();
+            log2("[CAP] shared cache base=", (unsigned)b);
+            if (b) log2("[CAP] shared cache slide=", (unsigned)b - 0x1a000000u);
+        } else {
+            log1("[CAP] no _dyld_get_shared_cache_base_address");
+        }
+    }
     log2("[CAP] dispatch_async_f ", (unsigned)(p_dispatch_async_f != 0));
     log2("[CAP] main_q ", (unsigned)(p_main_q != 0));
     log2("[CAP] get_main_queue fn ", (unsigned)(p_dispatch_get_main_queue != 0));
@@ -1846,19 +2442,20 @@ __attribute__((constructor)) static void caprobe_init(void)
     }
     g_is_carousel = 1;
 
-    if (g_os_major >= 3 && (CAP_HOOKS & 0x08)) {
+    if (g_os_major >= 3 && (CAP_HOOKS & (0x08 | 0x100))) {
         /* watchOS 3.0: -[CSLUIMainViewController viewDidAppear:] never fires in our runs, so the
          * render worker has to start on its own and find the window through UIApplication. */
-        if (!g_worker_started && p_pthread_create) {
+        if ((CAP_HOOKS & 0x08) && !g_worker_started && p_pthread_create) {
             g_worker_started = 1;
             unsigned long tid[4] = {0, 0, 0, 0};
             int perr = p_pthread_create(tid, 0, worker_fn, 0);
             log2("[CAP] worker pthread err ", (unsigned)perr);
             log1("[CAP] started render worker thread (os3)");
         }
-        if (p_pthread_create) {
+        if ((CAP_HOOKS & 0x100) && p_pthread_create) {
             unsigned long tid2[4] = {0, 0, 0, 0};
             p_pthread_create(tid2, 0, discover_fn, 0);
+            log1("[CAP] started class discovery thread (os3)");
         }
         if (CAP_HOOKS & 0x04)
             swizzle(mvc, "viewDidLoad", (void **)&orig_viewDidLoad, (void *)hook_viewDidLoad);
@@ -1889,6 +2486,213 @@ __attribute__((constructor)) static void caprobe_init(void)
         }
     }
 
+    if (CAP_HOOKS & 0x200) {
+        /* Probe from the main thread: the render worker cannot touch UIKit safely. */
+        void *uvc = p_objc_getClass("UIViewController");
+        if (uvc && class_implements(uvc, "viewDidLoad")) {
+            swizzle(uvc, "viewDidLoad", (void **)&orig_base_vc_viewDidLoad, (void *)hook_base_vc_viewDidLoad);
+            log1("[CAP] probe: UIViewController viewDidLoad hooked");
+        }
+        void *uw = p_objc_getClass("UIWindow");
+        if (uw && class_implements(uw, "makeKeyAndVisible")) {
+            swizzle(uw, "makeKeyAndVisible", (void **)&orig_window_makeKey, (void *)hook_window_makeKeyAndVisible);
+            log1("[CAP] probe: UIWindow makeKeyAndVisible hooked");
+        }
+    }
+
+    if (CAP_HOOKS & 0x400) {
+        void *carCls = p_objc_getClass("Carousel");
+        void *startupCls = p_objc_getClass("CarouselStartup");
+        void *setupCls = p_objc_getClass("CSLSetupAssistant");
+        if (carCls) {
+            swizzle(carCls, "startUI", (void **)&orig_startUI, (void *)hook_startUI);
+            swizzle(carCls, "isInSetup", (void **)&orig_isInSetup, (void *)hook_isInSetup);
+            swizzle(carCls, "_makeMainWindowVisibleAndKeyWindowIfNone",
+                    (void **)&orig_makeMainWindowVisible, (void *)hook_makeMainWindowVisible);
+        }
+        if (startupCls) {
+            swizzle(startupCls, "waitForServices", (void **)&orig_waitForServices, (void *)hook_waitForServices);
+            swizzle(startupCls, "_runDemoOrSetupAssistantIfNeeded:shouldCheckDemoMode:",
+                    (void **)&orig_runDemoOrSetup, (void *)hook_runDemoOrSetup);
+            swizzle(startupCls, "_appleLogoDone", (void **)&orig_appleLogoDone, (void *)hook_appleLogoDone);
+            swizzle(startupCls, "mainInterfaceDidAppear", (void **)&orig_mainInterfaceDidAppear, (void *)hook_mainInterfaceDidAppear);
+            swizzle(startupCls, "loadPlugins", (void **)&orig_loadPlugins, (void *)hook_loadPlugins);
+        }
+        if (carCls) {
+            swizzle(carCls, "applicationDidFinishLaunching:", (void **)&orig_app_didFinishLaunching, (void *)hook_app_didFinishLaunching);
+            swizzle(carCls, "preFrontBoardInitializationHook", (void **)&orig_preFBHook, (void *)hook_preFBHook);
+            swizzle(carCls, "postFrontBoardInitializationHook", (void **)&orig_postFBHook, (void *)hook_postFBHook);
+            swizzle(carCls, "init", (void **)&orig_carousel_init, (void *)hook_carousel_init);
+            swizzle(carCls, "populateUIState:", (void **)&orig_populateUIState, (void *)hook_populateUIState);
+            swizzle(carCls, "applicationIsAliveForSystemWatchdog:", (void **)&orig_aliveForWatchdog, (void *)hook_aliveForWatchdog);
+        }
+        if (startupCls) {
+            swizzle(startupCls, "preFBSystemAppMain", (void **)&orig_preFBSystemAppMain, (void *)hook_preFBSystemAppMain);
+            swizzle(startupCls, "preFrontBoardInitializationHook", (void **)&orig_preFBHook, (void *)hook_preFBHook);
+            swizzle(startupCls, "postFrontBoardInitializationHook", (void **)&orig_postFBHook, (void *)hook_postFBHook);
+            swizzle(startupCls, "init", (void **)&orig_startup_init, (void *)hook_startup_init);
+            swizzle(startupCls, "_performDeferredLaunchWork", (void **)&orig_performDeferredLaunchWork, (void *)hook_performDeferredLaunchWork);
+            swizzle(startupCls, "_finishCarouselStartup", (void **)&orig_finishCarouselStartup, (void *)hook_finishCarouselStartup);
+        }
+        if (setupCls) {
+            swizzle(setupCls, "_setupNeedsToRun", (void **)&orig_setupNeedsToRun, (void *)hook_setupNeedsToRun);
+            swizzle(setupCls, "setupCompleted", (void **)&orig_setupCompleted, (void *)hook_setupCompleted);
+            swizzle(setupCls, "inSetup", (void **)&orig_inSetup, (void *)hook_inSetup);
+            swizzle(setupCls, "isOrShouldBeRunning", (void **)&orig_isOrShouldBeRunning, (void *)hook_isOrShouldBeRunning);
+        }
+        log1("[CAP] startup trace hooks installed");
+    }
+
+    if (CAP_HOOKS & 0x800) {
+        /* Runtime address of objc_msgSend: matching it against the static dyld-cache symbol
+         * table gives the cache slide, which is needed to symbolise PC samples. */
+        log2("[CAP] objc_msgSend addr=", (unsigned)p_objc_msgSend);
+        void *uiAppCls = p_objc_getClass("UIApplication");
+        if (uiAppCls) {
+            swizzle(uiAppCls, "run", (void **)&orig_uiapp_run, (void *)hook_uiapp_run);
+            swizzle(uiAppCls, "setDelegate:", (void **)&orig_uiapp_setDelegate, (void *)hook_uiapp_setDelegate);
+            log1("[CAP] UIKit startup probe installed");
+        } else {
+            log1("[CAP] UIKit startup probe: no UIApplication class");
+        }
+        if (p_objc_getClassList) {
+            int total = p_objc_getClassList(0, 0);
+            log2("[CAP] probe objc class count=", (unsigned)total);
+        }
+    }
+
+    if (CAP_HOOKS & 0x1000) {
+        /* Probe UIKit BEFORE any of our hooks are installed: if +[UIApplication sharedApplication]
+         * is already nil here, the nil is pre-UIApplicationMain behaviour, not something the
+         * shim caused. */
+        void *uiAppCls0 = p_objc_getClass("UIApplication");
+        if (uiAppCls0) {
+            void *app0 = p_objc_msgSend(uiAppCls0, p_sel_registerName("sharedApplication"));
+            log2("[CAP] pre-hook +[UIApplication sharedApplication] -> ", (unsigned)app0);
+            void *cls2 = p_objc_getClass("UIApplication");
+            void *app2 = cls2 ? p_objc_msgSend(cls2, p_sel_registerName("sharedApplication")) : 0;
+            log2("[CAP] pre-hook second call -> ", (unsigned)app2);
+        } else {
+            log1("[CAP] pre-hook: no UIApplication class");
+        }
+    }
+
+    if (CAP_HOOKS & 0x4000) {
+        void *startupCls2 = p_objc_getClass("CarouselStartup");
+        void *setupCls2 = p_objc_getClass("CSLSetupAssistant");
+        if (startupCls2) {
+            swizzle_classmethod(startupCls2, "preFBSystemAppMain",
+                                (void **)&orig_cls_preFBSystemAppMain, (void *)hook_cls_preFBSystemAppMain);
+            swizzle_classmethod(startupCls2, "preFrontBoardInitializationHook",
+                                (void **)&orig_cls_preFBHook, (void *)hook_cls_preFBHook);
+            swizzle_classmethod(startupCls2, "postFrontBoardInitializationHook",
+                                (void **)&orig_cls_postFBHook, (void *)hook_cls_postFBHook);
+            swizzle_classmethod(startupCls2, "runDemoOrSetupAssistantIfNeeded:",
+                                (void **)&orig_cls_runDemoOrSetup, (void *)hook_cls_runDemoOrSetup);
+        } else {
+            log1("[CAP] no CarouselStartup class");
+        }
+        if (setupCls2) {
+            swizzle_classmethod(setupCls2, "_setupNeedsToRun",
+                                (void **)&orig_cls_setupNeedsToRun, (void *)hook_cls_setupNeedsToRun);
+            swizzle_classmethod(setupCls2, "inSetup",
+                                (void **)&orig_cls_inSetup, (void *)hook_cls_inSetup);
+        } else {
+            log1("[CAP] no CSLSetupAssistant class");
+        }
+    }
+
+    if (CAP_HOOKS & 0x2000) {
+        log2("[CAP] objc_msgSend addr=", (unsigned)p_objc_msgSend);
+        void *uiAppCls2 = p_objc_getClass("UIApplication");
+        if (uiAppCls2) {
+            void *meta = p_object_getClass(uiAppCls2);
+            dump_methods_of(meta, "[CAP] UIApplication +methods", 80);
+            dump_methods_of(uiAppCls2, "[CAP] UIApplication -methods", 80);
+            log_s("[CAP] UIApplication class=", p_object_getClassName ? p_object_getClassName(uiAppCls2) : "?");
+            log_s("[CAP] UIApplication meta=", p_object_getClassName && meta ? p_object_getClassName(meta) : "?");
+        } else {
+            log1("[CAP] no UIApplication class");
+        }
+    }
+
+    if (CAP_HOOKS & 0x800) {
+        /* Install the sharedApplication hook only AFTER the 0x2000 dump, otherwise the dumped
+         * IMP would be our own hook instead of UIKit's implementation. */
+        void *uiAppCls3 = p_objc_getClass("UIApplication");
+        if (uiAppCls3) {
+            swizzle_classmethod(uiAppCls3, "sharedApplication", (void **)&orig_uiapp_shared, (void *)hook_uiapp_shared);
+        }
+    }
+
+    if (CAP_HOOKS & 0x8000) {
+        void *uiAppCls4 = p_objc_getClass("UIApplication");
+        if (uiAppCls4) {
+            if (class_implements(uiAppCls4, "init"))
+                swizzle(uiAppCls4, "init", (void **)&orig_uiapp_init, (void *)hook_uiapp_init2);
+            swizzle_classmethod(uiAppCls4, "_startWindowServerIfNecessary",
+                                (void **)&orig_startWindowServer, (void *)hook_startWindowServer);
+            swizzle_classmethod(uiAppCls4, "_startStatusBarServerIfNecessary",
+                                (void **)&orig_startStatusBarServer, (void *)hook_startStatusBarServer);
+            swizzle_classmethod(uiAppCls4, "registerAsSystemApp",
+                                (void **)&orig_registerAsSystemApp, (void *)hook_registerAsSystemApp);
+            log1("[CAP] UIApplication init/server hooks installed");
+        }
+    }
+
+    if (CAP_HOOKS & 0x10000) {
+        /* Runtime anchors: the class object and two C symbols give three independent
+         * slide checks against the static dyld-cache symbol table. */
+        {
+            void *aCls = p_objc_getClass("UIApplication");
+            log2("[CAP] anchor UIApplication class=", (unsigned)aCls);
+            log2("[CAP] anchor UIApplication meta=", (unsigned)(aCls ? p_object_getClass(aCls) : 0));
+            log2("[CAP] anchor _UIApplicationMain=", (unsigned)dlsym((void *)-2, "_UIApplicationMain"));
+            log2("[CAP] anchor FBSystemAppMain=", (unsigned)dlsym((void *)-2, "FBSystemAppMain"));
+        }
+        /* watchOS 3.0 startup chain, *instance* methods (otool -oV dump of Carousel3):
+         * CarouselStartup owns init / applicationDidFinishLaunching / waitForServices /
+         * runDemoOrSetupAssistantIfNeeded:, CSLSetupAssistant owns the setup gate, and
+         * Carousel owns startUI. The 0x4000 probe only reached class methods, so these
+         * steps were never actually observed before. */
+        void *startupCls3 = p_objc_getClass("CarouselStartup");
+        void *setupCls3 = p_objc_getClass("CSLSetupAssistant");
+        void *carouselCls3 = p_objc_getClass("Carousel");
+        if (startupCls3) {
+            trace_install(startupCls3, "init", 1);
+            trace_install(startupCls3, "applicationDidFinishLaunching", 0);
+            trace_install(startupCls3, "waitForServices", 0);
+            trace_install(startupCls3, "runDemoOrSetupAssistantIfNeeded:", 0);
+            trace_install(startupCls3, "_finishCarouselStartup", 0);
+            trace_install(startupCls3, "loadPlugins", 0);
+            trace_install(startupCls3, "launchCompleted", 2);
+            trace_install(startupCls3, "setupManager", 1);
+        } else {
+            log1("[CAP] no CarouselStartup class");
+        }
+        if (setupCls3) {
+            trace_install(setupCls3, "init", 1);
+            trace_install(setupCls3, "setupApplication", 1);
+            trace_install(setupCls3, "setupCompleted", 0);
+            trace_install(setupCls3, "isInSetup", 2);
+            trace_install(setupCls3, "isInSetup_uncached", 2);
+            trace_install(setupCls3, "isOrShouldBeRunning", 2);
+            trace_install(setupCls3, "applicationDidFinishLaunching", 0);
+            trace_install_class(setupCls3, "sharedInstance", 1);
+        } else {
+            log1("[CAP] no CSLSetupAssistant class");
+        }
+        if (carouselCls3) {
+            trace_install(carouselCls3, "init", 1);
+            trace_install(carouselCls3, "startUI", 0);
+            trace_install(carouselCls3, "makeMainWindowVisibleAndKeyIfHidden", 0);
+            trace_install(carouselCls3, "applicationDidFinishLaunching:", 0);
+        } else {
+            log1("[CAP] no Carousel class");
+        }
+        log1("[CAP] instance startup trace installed");
+    }
+
     void *hid = p_objc_getClass("IOSSHLHIDHandler");
     swizzle(hid, "HandleHIDEvent:", (void **)&orig_handleHID, (void *)hook_handleHID);
     if (CAP_HOOKS & 0x04)
@@ -1909,5 +2713,5 @@ __attribute__((constructor)) static void caprobe_init(void)
         swizzle(wsCls, "canLaunchApplication:launchIntoBackground:url:error:", &orig_can, (void *)hook_canLaunchApp);
         swizzle(appCls, "isLaunchableDuringSetup", &orig_lds, (void *)hook_launchableDuringSetup);
     }
-    log1("[CAP] init v55 done");
+    log1("[CAP] init v71 done");
 }
