@@ -77,7 +77,7 @@ clang -target armv7k-apple-ios9.0 -O2 -Wno-builtin-requires-header -c "$work/stu
     -install_name /usr/lib/system/libsystem_kernel.dylib "$work/stub.o" -o "$work/libSystem.B.dylib"
 install_name_tool -id /usr/lib/libSystem.B.dylib "$work/libSystem.B.dylib"
 
-clang -target armv7k-apple-ios9.0 -O2 -ffixed-r9 -fno-stack-protector -c "$src" -o "$work/caprobe.o" 2>/dev/null
+clang -target armv7k-apple-ios9.0 -O2 -ffixed-r9 -fno-stack-protector ${CAP_HOOKS:+-DCAP_HOOKS=$CAP_HOOKS} -c "$src" -o "$work/caprobe.o"
 mkdir -p "$(dirname "$out")"
 "$LD" -arch armv7k -dylib -ios_version_min 9.0 \
     -install_name /usr/lib/libn31ui.dylib \
