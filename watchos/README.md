@@ -16,6 +16,14 @@ Bringup, audio pipeline, and standalone Mac music sync tooling for running **wat
   - Uploads staged `iTunes_Control/` to a live device over USBMux / AFC (`afcclient`) and posts `com.apple.mobileipod.librarychanged`.
 - **`watchos/tools/finder_bridge.py`**
   - Tier 2 Mac-side `lockdownd` (`62078`) + `AFC` + `AirTraffic` (`com.apple.atc`) protocol bridge and simulator test harness (`--self-test`).
+- **`watchos/package-watchos21.sh`**
+  - Packs the working watchOS 2.1 state into `dist/watchos-2.1/xnu_watchos.bin` + `dist/watchos-2.1/watchOS 2.1.img` (2.5 GB HFS+ with the armv7k compositor shim and the 27-app LaunchServices store).
+- **`watchos/deploy-watchos21.sh`**
+  - Disk-mode deployment for a real nano: installs the bundle under `/iOS/xnu_watchos.bin` *and* `/iOS/xnu_ios.bin` (the loader app hardcodes the latter), the image as `/iOS/watchOS 2.1.img`, and arms `/Apps/.nanoboot_autostart`.
+- **`watchos/build-shim-armv7k.sh`**
+  - Builds the compositor shim (`shims/caprobe.c`) for armv7k. The shim resolves every framework symbol through `dlopen`/`dlsym`, so the same source serves watchOS 2.1 and watchOS 3.0; it needs the project's own `ld64` because Apple's linker dropped `-arch armv7k`.
+- **`watchos/screenshots/`**
+  - Captured frames used by the top-level README (watchOS 1.0 SwitchBoard, watchOS 2.1 App Grid / Settings / Stopwatch / Alarm / watch face).
 - **`watchos/patches/`** & **`watchos/run/`**
   - XNU kernel bringup patches, NanoEmu runner scripts (`run-emu-ctl.sh` with `-audiodev coreaudio,id=snd0`), and `HANDOFF.md` engineering notes.
 
