@@ -57,6 +57,9 @@ static void n31_main_work(void *, void *);
 static void n31_schedule_work(void);
 static void n31_helper_setup(void);
 static void *g_owm = 0;
+static void (*orig_setWristState)(void *, void *, int);
+static void (*orig_setSensorState)(void *, void *, int);
+static void *call0(void *, const char *);
 static void (*orig_owm_init)(void *, void *);
 static void (*orig_owm_initOnWrist)(void *, void *);
 static void dump_methods(void *, const char *);
@@ -789,10 +792,6 @@ static void *worker_fn(void *arg)
                 g_rendering = 1;
                 setup_app_grid_and_render(0);
             }
-            if (CAP_HOOKS & 0x08) {
-                static int sched = 0;
-                if (sched < 40) { sched++; n31_schedule_work(); }
-            }
         } else if (!g_rendering && p_dispatch_async_f && p_main_q) {
             g_rendering = 1;
             p_dispatch_async_f(p_main_q, 0, setup_app_grid_and_render);
@@ -1299,14 +1298,52 @@ static void *g_helper_inst = 0;
  * only reliable handle we have (there is no +sharedInstance in the class-method table). */
 static void hook_owm_init(void *self, void *cmd)
 {
-    if (!g_owm) { g_owm = self; log1("[CAP] captured CSLUIOnWristManager"); }
     if (orig_owm_init) orig_owm_init(self, cmd);
+    if (g_owm) return;
+    g_owm = self;
+    log1("[CAP] captured CSLUIOnWristManager");
+    /* We are on the main thread here, so we can drive the wrist state directly. */
+    log2("[CAP] owm fakeAlwaysOnWrist ", (unsigned)(call0(self, "_fakeAlwaysOnWrist") != 0));
+    log2("[CAP] owm wristDisabledPref ", (unsigned)(call0(self, "_wristDetectionDisabledPreference") != 0));
+    if (obj_responds(self, "forceOnWristDetect")) {
+        p_objc_msgSend(self, p_sel_registerName("forceOnWristDetect"));
+        log1("[CAP] called forceOnWristDetect");
+    }
+    if (obj_responds(self, "forceOnWristUpdate")) {
+        p_objc_msgSend(self, p_sel_registerName("forceOnWristUpdate"));
+        log1("[CAP] called forceOnWristUpdate");
+    }
+    log2("[CAP] owm onWristState ", (unsigned)(call0(self, "onWristState") != 0));
 }
 
 static void hook_owm_initOnWrist(void *self, void *cmd)
 {
-    if (!g_owm) { g_owm = self; log1("[CAP] captured CSLUIOnWristManager (initOnWrist)"); }
     if (orig_owm_initOnWrist) orig_owm_initOnWrist(self, cmd);
+    if (g_owm) return;
+    g_owm = self;
+    log1("[CAP] captured CSLUIOnWristManager (initOnWrist)");
+    if (obj_responds(self, "forceOnWristDetect")) {
+        p_objc_msgSend(self, p_sel_registerName("forceOnWristDetect"));
+        log1("[CAP] called forceOnWristDetect");
+    }
+    if (obj_responds(self, "forceOnWristUpdate")) {
+        p_objc_msgSend(self, p_sel_registerName("forceOnWristUpdate"));
+        log1("[CAP] called forceOnWristUpdate");
+    }
+}
+
+/* watchOS 3 keeps the wrist state behind CSLWristDetectionSensor / CSLOnWristDeviceState.
+ * Intercept the setters so we can see (and later force) the on-wrist value. */
+static void hook_setWristState(void *self, void *cmd, int state)
+{
+    log2("[CAP] wrist sensor _setOnWristState ", (unsigned)state);
+    if (orig_setWristState) orig_setWristState(self, cmd, state);
+}
+
+static void hook_setSensorState(void *self, void *cmd, int state)
+{
+    log2("[CAP] wrist deviceState setSensorOnWristState ", (unsigned)state);
+    if (orig_setSensorState) orig_setSensorState(self, cmd, state);
 }
 
 static void *find_class_method(void *cls, const char *name)
@@ -1634,6 +1671,23 @@ static void dump_csl_classes(void)
     }
 }
 
+/* Only swizzle a method the class implements ITSELF: class_getInstanceMethod() also finds
+ * inherited methods, and replacing (for example) NSObject's -init would break every allocation. */
+static int class_implements(void *cls, const char *name)
+{
+    if (!cls || !p_class_copyMethodList || !p_method_getName || !p_sel_getName) return 0;
+    unsigned int mn = 0;
+    void *ms = p_class_copyMethodList(cls, &mn);
+    if (!ms) return 0;
+    for (unsigned int i = 0; i < mn; i++) {
+        void *m = ((void **)ms)[i];
+        void *sel = m ? p_method_getName(m) : 0;
+        const char *nm = (sel && p_sel_getName) ? p_sel_getName(sel) : 0;
+        if (nm && streq(nm, name)) return 1;
+    }
+    return 0;
+}
+
 static void swizzle(void *cls, const char *name, void **orig, void *hook)
 {
     if (!cls) return;
@@ -1808,11 +1862,17 @@ __attribute__((constructor)) static void caprobe_init(void)
         }
         if (CAP_HOOKS & 0x04)
             swizzle(mvc, "viewDidLoad", (void **)&orig_viewDidLoad, (void *)hook_viewDidLoad);
-        n31_helper_setup();
         void *owmCls = p_objc_getClass("CSLUIOnWristManager");
-        if (owmCls) {
-            swizzle(owmCls, "init", (void **)&orig_owm_init, (void *)hook_owm_init);
+        if (owmCls && class_implements(owmCls, "initOnWrist")) {
             swizzle(owmCls, "initOnWrist", (void **)&orig_owm_initOnWrist, (void *)hook_owm_initOnWrist);
+        }
+        void *sensorCls = p_objc_getClass("CSLWristDetectionSensor");
+        if (sensorCls && class_implements(sensorCls, "_setOnWristState:")) {
+            swizzle(sensorCls, "_setOnWristState:", (void **)&orig_setWristState, (void *)hook_setWristState);
+        }
+        void *devStateCls = p_objc_getClass("CSLOnWristDeviceState");
+        if (devStateCls && class_implements(devStateCls, "setSensorOnWristState:")) {
+            swizzle(devStateCls, "setSensorOnWristState:", (void **)&orig_setSensorState, (void *)hook_setSensorState);
         }
         if (CAP_HOOKS & 0x40) {
             /* CFPreferencesCopyAppValue() goes through cfprefsd over XPC and crashes the Carousel
@@ -1823,6 +1883,9 @@ __attribute__((constructor)) static void caprobe_init(void)
             dump_methods(p_objc_getClass("CSLUICompanionLinkStatusViewController"), "CSLUICompanionLinkStatusViewController");
             dump_methods(p_objc_getClass("CSLUIOnWristManager"), "CSLUIOnWristManager");
             dump_methods(p_objc_getClass("CSLClockWindowManager"), "CSLClockWindowManager");
+            dump_methods(p_objc_getClass("CSLWristDetectionSensor"), "CSLWristDetectionSensor");
+            dump_methods(p_objc_getClass("CSLForcedOnWristAggdObserver"), "CSLForcedOnWristAggdObserver");
+            dump_methods(p_objc_getClass("CSLOnWristDeviceState"), "CSLOnWristDeviceState");
         }
     }
 
