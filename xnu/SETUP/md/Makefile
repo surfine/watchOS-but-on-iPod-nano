@@ -9,7 +9,7 @@ include $(MakeInc_def)
 
 OBJS = md.o
 
-CFLAGS = -isysroot $(HOST_SDKROOT) -g -O0 -I$(SOURCE) -I.
+CFLAGS = -isysroot $(HOST_SDKROOT) -g -O0 -I$(SOURCE) -I. -std=gnu89 -Wno-implicit-function-declaration -Wno-implicit-int -Wno-deprecated-non-prototype -Wno-int-conversion
 
 WARNFLAGS = -Wall
 

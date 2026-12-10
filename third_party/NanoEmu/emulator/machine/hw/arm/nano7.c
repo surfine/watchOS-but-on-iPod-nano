@@ -718,6 +718,16 @@ static void nano7_init(MachineState *machine)
      * DRAM half 15:0 keeps the fill) */
     nano7_regfile_poke("clkcon", 0x00, 0x40009001, 0xf);
     nano7_regfile_poke("clkcon", 0x1c, 0xe0010000, 0xc);
+    /* Stock signature n31_boost_cpu_clock() requires before it will
+     * accept n31_cpu_mhz=532|684. Unwritten clkcon reads as all-ones,
+     * which fails the PLL / divider / lock compare and the boost
+     * returns without changing the clock. These are the values the
+     * kernel treats as the 342 MHz stock point (div /4 /4 /4, PLL-A
+     * 684, both PLLs enabled and locked). */
+    nano7_regfile_poke("clkcon", 0x04, 0x00404240, 0xf);
+    nano7_regfile_poke("clkcon", 0x20, 0x03000558, 0xf);
+    nano7_regfile_poke("clkcon", 0x40, 0x00000003, 0xf);
+    nano7_regfile_poke("clkcon", 0x44, 0x00030003, 0xf);
     {
         Nano7RegfileOpts o = { .fill = 0x00,
                                .preset_off = s->warm ? 1 : -1,

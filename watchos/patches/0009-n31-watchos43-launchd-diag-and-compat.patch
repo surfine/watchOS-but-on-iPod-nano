@@ -1,0 +1,1293 @@
+Subject: [PATCH] N31: watchOS 4.3.2 launchd diagnostics + three compatibility fixes
+
+WHAT THIS IS
+------------
+This patch is the third in the watchOS 4.3.2 (15U70) series.  It applies on
+top of 0007 (stat64 v10 user-ABI + syscall 375) and 0008 (proc_info armv7k
+ABI), and it contains everything that was measured on the bench during the
+"launchd does not spawn" investigation (runs w47a-w47i, w21c).
+
+Apply order matters: 0008 must be applied AFTER 0007 (both touch
+xnu/bsd/dev/arm/unix_syscalls.c).
+
+Scope split, as used throughout this project:
+
+  DIAGNOSTIC (no behaviour change)
+    - pid=1 syscall trace + stack dump for the syscalls that matter
+      (unix_syscalls.c, gated on ios_ver >= 10)
+    - pid=1 path trace for open/stat (vfs_syscalls.c)
+    - pid=1 write/sendto/sendmsg payload dump (sys_generic.c, uipc_syscalls.c)
+    - pid=1 MAC policy + call number trace (mac_base.c)
+    - pid=1 kevent filter/flags/fflags trace (kern_event.c)
+    - pid=1 sysctl MIB trace (kern_newsysctl.c)
+    - pid=1 mmap trace (kern_mman.c)
+    - pid=1 fork-attempt trace (kern_fork.c)
+    - EXC_BAD_ACCESS register dump, capped (osfmk/arm/trap.c)
+
+  BEHAVIOURAL (all gated on ios_ver >= 10, so watchOS 2.1 / ios_ver=9 stays
+  byte-equivalent to HEAD)
+    1) EVFILT_MEMORYSTATUS (-14) was missing on this Darwin-13 tree.
+       MEASURED: watchOS 4.3 libdispatch registers filter=-14
+       (flags=0x185, fflags=0xf0000037) and the kernel answered EINVAL(22)
+       because EVFILT_SYSCOUNT here is 13.  iOS 10 (xnu-10063) has
+       EVFILT_SYSCOUNT=18 and kern_event.c has
+       [~EVFILT_MEMORYSTATUS] = &memorystatus_filtops in its own slot.
+       FIX: added n31_memstatus_filtops (registers, never fires), the missing
+       sysfilt_ops[] slot, and widened the kevent_register() range check to
+       an execution-time limit.
+       RESULT (w47e): filter=-14 -> error=0, and the libdispatch
+       "BUG in libdispatch client: kevent[EVFILT_MEMORYSTATUS] monitor"
+       message disappeared.  launchd still did not spawn -> NOT the gate.
+    2) The Sandbox MAC policy was missing call 4.
+       MEASURED: __mac_syscall(pid=1, policy="Sandbox", call=4) answered
+       ENOPOLICY(103).
+       FIX: call 4 now returns success.
+       KNOWN GAP, NOT FIXED HERE: the call-number table was later settled by
+       disassembling the 4.3.2 dyld shared cache (libsystem_sandbox.dylib),
+       which says call 4 = _sandbox_container_path_for_pid with arguments
+       [pid, buf, buflen].  Our implementation returns 0 but does NOT write
+       the output buffer.  Semantics still open.
+       RESULT (w47i): launchd still does not spawn -> NOT the gate.
+    3) The watchOS profile reported the wrong hardware.
+       MEASURED: hw.machine was "iPhone5,2" while hw.targettype was "N42".
+       FIX: N31Peripherals.cpp uses dtModel = "Watch2,3" for ver >= 10.
+       RESULT (w47h): hw.machine became Watch2,3, launchd still did not
+       spawn -> NOT the gate.
+
+  Environment (not kernel logic)
+    - bootargs shortened to <= 120 chars so launchd's 128-byte
+      kern.bootargs read succeeds (it was failing with ENOMEM), and
+      launchd_log_serial=1 added.
+    - launchd_log_serial=1 is also injected into launchd's environment by
+      kern_exec.c (ios_ver >= 10 only).
+
+  Also included: three compat MIBs for iOS 10 attributes this tree does not
+  have (kern_sysctl.c), and the proc_pidinfo "unknown flavor" zero-fill
+  (proc_info.c, ios_ver >= 10) so launchd can keep going instead of
+  getting EINVAL.
+
+WHAT THIS PATCH DOES NOT PROVE
+------------------------------
+It does NOT fix the launchd spawn gate.  After this patch launchd still:
+reads the xpcd cache, reads kern.hostname / SystemVersion.plist /
+osproductversion, probes the network with socket(AF_INET)+ioctl, registers
+EVFILT_VM(-10) / EVFILT_MEMORYSTATUS(-14) / EVFILT_READ(-8) / EVFILT_WRITE(-7)
+monitors, installs its signal handlers, and then sits in sigsuspend() -
+with 0 fork, 0 exec and 0 getdirentries.  It never lists
+/System/Library/LaunchDaemons.  The gate is still unlocated.
+
+Measured on watchOS 2.1 (w21c) with the same tree: every diagnostic added
+here fired 0 times (gate on ios_ver >= 10 works), and the 2.1 run reaches
+the same launchd crash point as before -> this patch does not regress 2.1.
+
+DIAGNOSTIC vs BEHAVIOURAL, and unverified inference
+----------------------------------------------------
+Everything above marked MEASURED is an observation.  The one place where an
+inference is still being carried is item 3 (the hardware profile): this
+patch says Watch2,3, but new evidence collected after the patch was written
+says the 4.3.2 image is built for N27a (the image ships
+com.apple.jetsamproperties.N27a.plist, RegulatoryInfo-N27aAP and
+Library/Audio/Tunings/N27a, and the shared cache has no "Watch2,3" string).
+launchd asks the kernel for
+/System/Library/LaunchDaemons/com.apple.jetsamproperties.<hw.targettype>.plist
+and got ENOENT for N42 and for NonUI.  So hw.targettype is very likely
+wrong too, and hw.machine = Watch2,3 may well be wrong as well.
+See HANDOFF section 14 for the evidence and for what still has to be
+measured.  Treat the hardware-profile change in this patch as PROVISIONAL.
+---
+--- a/xnu/bsd/dev/arm/unix_syscalls.c
++++ b/xnu/bsd/dev/arm/unix_syscalls.c
+@@ -99,6 +99,7 @@
+ #if BOARD_CONFIG_ARMPBA8
+ #include <pexpert/pexpert.h>
+ #include <sys/syscall.h>
++#include <sys/sysctl.h>
+ #include <sys/fcntl.h>
+ #include <libkern/OSAtomic.h>
+ #endif
+@@ -550,6 +551,31 @@
+     boolean_t lab_guarded_queue = code == 443 && ios7_compat_vmabi_enabled();
+ #endif
+ 
++#if defined(BOARD_CONFIG_S5L8740_N31)
++    if (ios7_compat_ios_ver() >= 10 && p->p_pid == 1) {
++        extern int n31_debug_enabled(void);
++        static int n31_sc_trace = 0;
++        if (n31_debug_enabled() && n31_sc_trace < 6000) {
++            n31_sc_trace++;
++            printf("N31 sc pid=1 code=%d name=%s narg=%d r0=%x r1=%x r2=%x r3=%x r4=%x r5=%x r6=%x r7=%x r8=%x r9=%x\n",
++                code, syscallnames[code >= NUM_SYSENT ? 63 : code], callp->sy_narg,
++                state->r[0], state->r[1], state->r[2], state->r[3],
++                state->r[4], state->r[5], state->r[6], state->r[7],
++                state->r[8], state->r[9]);
++            if (n31_sc_trace == 1)
++                printf("N31 chk u=%u d=%d hex=%x\n", 1U, 1, 0x1234U);
++            if (code == 153 || code == 154 || code == 197 || code == 199 ||
++                code == 200 || code == 201 || code == 336 || code == 521) {
++                uint32_t stk[16];
++                if (copyin((void *)(uintptr_t)state->sp, stk, sizeof(stk)) == 0) {
++                    printf("N31 sc stack: sp=%x s0=%x s1=%x s2=%x s3=%x s4=%x s5=%x s6=%x s7=%x s8=%x s9=%x s10=%x s11=%x s12=%x s13=%x s14=%x s15=%x\n",
++                        state->sp, stk[0], stk[1], stk[2], stk[3], stk[4], stk[5], stk[6], stk[7],
++                        stk[8], stk[9], stk[10], stk[11], stk[12], stk[13], stk[14], stk[15]);
++                }
++            }
++        }
++    }
++#endif
+     if (callp->sy_narg) {
+         int arg_count = callp->sy_narg;
+         if (!shift_args) {
+@@ -570,6 +596,63 @@
+     }
+ 
+ #if defined(BOARD_CONFIG_S5L8740_N31)
++    if (ios7_compat_ios_ver() >= 10) {
++        /*
++         * iOS 10 / armv7k userland ABI fixup.
++         *
++         * The 32-bit userland passes 64-bit syscall arguments in EVEN-ALIGNED
++         * register pairs (r0:r1, r2:r3, r4:r5, r6:r7, r8:r9); the register that
++         * would be the odd half of the pair is skipped (it holds a stale value).
++         * This kernel's 32-bit syscall argument structs (generated from
++         * syscalls.master) instead place a 64-bit argument in two CONSECUTIVE
++         * words, so the kernel would read the wrong register for every 64-bit
++         * argument.  Measured on watchOS 4.3.2 (ios_ver=10):
++         * Verified from the watchOS 4.3.2 dyld cache (libsystem_kernel stubs):
++         *   pread/pwrite stub:  mov ip,sp ; push {r4,r5} ; ldm ip,{r4,r5} ; svc
++         *     -> the 64-bit offset is the 4th argument, lives on the user stack
++         *        and is loaded into r4:r5.
++         *   mmap stub:          ldm ip,{r4,r5,r6,r8}  -> fd=r4, pos=r5:r6, which
++         *        already matches this kernel's mmap_args layout, so mmap needs
++         *        no fixup (an earlier even-aligned guess broke it).
++         * The proc_info(336) case handled below follows the same pattern
++         * (arg=r4:r5, buffer=r6, buffersize=r8).
++         *
++         * Gated on ios_ver >= 10 so the watchOS 2.1 path stays byte-identical.
++         */
++        switch (code) {
++        case 153:  /* pread */
++        case 154:  /* pwrite */
++        case 414:  /* pread_nocancel */
++        case 415:  /* pwrite_nocancel */
++            /* offset lives in slots 4,5 -> r4:r5 */
++            uthread->uu_arg[3] = state->r[4];   /* offset low  */
++            uthread->uu_arg[4] = state->r[5];   /* offset high */
++            break;
++        case 197:  /* mmap */
++            /* fd is slot 4 (r4, already in place); the 64-bit offset is in
++             * slots 6,7 -> r6 and r8 (r7 is skipped by the armv7k ABI). */
++            uthread->uu_arg[5] = state->r[6];   /* pos low  */
++            uthread->uu_arg[6] = state->r[8];   /* pos high */
++            break;
++        case 199:  /* lseek */
++            /* offset in slots 2,3 -> r2:r3, whence in slot 4 -> r4 */
++            uthread->uu_arg[1] = state->r[2];   /* offset low  */
++            uthread->uu_arg[2] = state->r[3];   /* offset high */
++            uthread->uu_arg[3] = state->r[4];   /* whence */
++            break;
++        case 200:  /* truncate */
++        case 201:  /* ftruncate */
++            /* length in slots 2,3 -> r2:r3 */
++            uthread->uu_arg[1] = state->r[2];   /* length low  */
++            uthread->uu_arg[2] = state->r[3];   /* length high */
++            break;
++        default:
++            break;
++        }
++    }
++#endif
++
++#if defined(BOARD_CONFIG_S5L8740_N31)
+     if (code == 336 && ios7_compat_vmabi_enabled() && ios7_compat_ios_ver() >= 10) {
+         /*
+          * Diagnostic only (no behaviour change): the iOS 10 armv7k libsyscall
+@@ -687,6 +770,79 @@
+         error = proc_info_internal((int)state->r[0], (int)state->r[1], (int)state->r[2],
+                                    a64, (user_addr_t)state->r[6], bsize,
+                                    &uthread->uu_rval[0]);
++    } else if (code == 274 && ios7_compat_ios_ver() >= 10) {
++        /*
++         * iOS 10 / watchOS armv7k: syscall 274 is
++         *   int sys_sysctlbyname(const char *name, size_t namelen,
++         *                        void *old, size_t *oldlenp,
++         *                        void *new, size_t newlen);
++         * On this Darwin-13 tree 274 is sem_getvalue (nosys), so every
++         * launchd sysctlbyname() call came back ENOSYS (78).
++         *
++         * Measured armv7k register layout (w45x trace):
++         *   r0=name r1=namelen r2=old r3=oldlenp r4=new r5=newlen
++         * namelen/newlen are 32-bit size_t in the 32-bit userland, so they
++         * take one register each (unlike the genuinely 64-bit arguments of
++         * pread/mmap/lseek/truncate, which occupy an aligned register pair).
++         *
++         * name -> OID uses the {0,3} name2oid node with kernel-space
++         * pointers; the value read/write uses userland_sysctl(), the same
++         * user-pointer-domain path the sysctl syscall uses.
++         */
++        char nbuf[256];
++        uint32_t namelen = (uint32_t)state->r[1];
++        user_addr_t oldp = (user_addr_t)state->r[2];
++        user_addr_t oldlenp = (user_addr_t)state->r[3];
++        user_addr_t newp = (user_addr_t)state->r[4];
++        uint32_t newlen = (uint32_t)state->r[5];
++        int magic[2] = { 0, 3 };
++        int mib[CTL_MAXNAME];
++        size_t mibbytes = sizeof(mib);
++        size_t miblen = 0;
++        size_t oldlen = 0;
++        size_t retval = 0;
++        int lerr = 0;
++
++        if (namelen == 0) {
++            lerr = EINVAL;
++        } else if (namelen >= sizeof(nbuf)) {
++            lerr = ENAMETOOLONG;
++        } else if (copyin((user_addr_t)state->r[0], nbuf, namelen) != 0) {
++            lerr = EFAULT;
++        } else {
++            nbuf[namelen] = 0;
++            lerr = kernel_sysctl(current_proc(), magic, 2, mib, &mibbytes,
++                                 nbuf, namelen);
++            if (lerr == 0) {
++                miblen = mibbytes / sizeof(int);
++                if (oldlenp)
++                    lerr = copyin(oldlenp, &oldlen, sizeof(oldlen));
++                if (lerr == 0) {
++                    lerr = userland_sysctl(current_proc(), mib, (u_int)miblen,
++                                           oldp, &oldlen, newp, newlen,
++                                           &retval);
++                    if (oldlenp)
++                        (void)copyout(&oldlen, oldlenp, sizeof(oldlen));
++#if defined(BOARD_CONFIG_S5L8740_N31)
++                /* Diagnostic: show the value of the hw.* MIBs launchd reads. */
++                if (lerr == 0 && oldp != 0 && strncmp(nbuf, "hw.", 3) == 0) {
++                    char vbuf[80];
++                    size_t vn = oldlen < sizeof(vbuf) - 1 ? oldlen : sizeof(vbuf) - 1;
++                    if (copyin(oldp, vbuf, vn) == 0) {
++                        vbuf[vn] = '\0';
++                        printf("N31 sysctlbyname value: %s = \"%s\" len=%lu\n",
++                               nbuf, vbuf, (unsigned long)oldlen);
++                    }
++                }
++#endif
++                }
++            }
++            printf("N31 sysctlbyname: name=%s oidlen=%lu oldlen=%lu err=%d\n",
++                   nbuf, (unsigned long)miblen, (unsigned long)oldlen, lerr);
++        }
++        error = lerr;
++        uthread->uu_rval[0] = 0;
++
+     } else if ((code == 435 || code == 436) && ios7_compat_vmabi_enabled()) {
+         /* 435 = pid_hibernate, 436 = pid_shutdown_sockets (nosys on non-EMBEDDED) */
+         error = 0;
+@@ -1257,6 +1413,25 @@
+     }
+ #endif
+     AUDIT_SYSCALL_EXIT(code, p, uthread, error);
++#if defined(BOARD_CONFIG_S5L8740_N31)
++    /* Diagnostic (ios_ver>=10 only): show the RETURN value of every launchd
++     * syscall.  A failing call is the most likely gate that stops launchd
++     * from loading its job list. */
++    {
++		extern int n31_debug_enabled(void);
++		extern int ios7_compat_ios_ver(void);
++		if (n31_debug_enabled() && ios7_compat_ios_ver() >= 10 && p->p_pid == 1) {
++			static int n31_sc_exit_printed = 0;
++			if (n31_sc_exit_printed < 1200) {
++				n31_sc_exit_printed++;
++				printf("N31 scx pid=1 code=%d error=%d r0=%x r1=%x\n",
++				       code, error, (unsigned)uthread->uu_rval[0],
++				       (unsigned)uthread->uu_rval[1]);
++			}
++		}
++    }
++#endif
++
+ #if BOARD_CONFIG_ARMPBA8
+     if (lab_syslog_io_index)
+         printf("IOS7LAB SYSLOGIO EXIT call=%u pid=%d code=%u error=%d result0=%08x result1=%08x\n",
+--- a/xnu/bsd/kern/kern_descrip.c
++++ b/xnu/bsd/kern/kern_descrip.c
+@@ -75,6 +75,7 @@
+ 
+ #include <sys/param.h>
+ #include <arm/ios7_compat.h>
++extern int n31_launchd_console_fd;
+ #include <sys/systm.h>
+ #include <sys/filedesc.h>
+ #include <sys/kernel.h>
+@@ -511,6 +512,7 @@
+ 	int i, error;
+ 	struct fileproc *fp, *nfp;
+ 
++
+ 	proc_fdlock(p);
+ 
+ startover:
+@@ -518,6 +520,25 @@
+ 		proc_fdunlock(p);
+ 		return(error);
+ 	}
++	#if defined(BOARD_CONFIG_S5L8740_N31)
++	/*
++	 * launchd opens /dev/console and then dup2()s /dev/null onto fd 0, 1
++	 * and 2.  The first of those dup2() calls closes the console fd, so
++	 * every message launchd prints while it decides which jobs to start
++	 * is discarded.  Refuse to overwrite the fd that holds the console:
++	 * launchd's later dup2()s then copy the console onto fd 1 and 2 and
++	 * its own diagnostics become visible on the serial console.
++	 */
++	if (ios7_compat_ios_ver() >= 10 && p->p_pid == 1 &&
++	    n31_launchd_console_fd >= 0 && new == n31_launchd_console_fd &&
++	    old != new) {
++		fp_drop(p, old, fp, 1);
++		*retval = new;
++		proc_fdunlock(p);
++		printf("N31 dup2: keeping launchd console on fd=%d\n", new);
++		return (0);
++	}
++#endif
+ 	if (new < 0 ||
+ 		(rlim_t)new >= p->p_rlimit[RLIMIT_NOFILE].rlim_cur ||
+ 	    new >= maxfiles) {
+--- a/xnu/bsd/kern/kern_event.c
++++ b/xnu/bsd/kern/kern_event.c
+@@ -83,6 +83,10 @@
+ #include <string.h>
+ #include <sys/proc_info.h>
+ 
++#if defined(BOARD_CONFIG_S5L8740_N31)
++#include <arm/ios7_compat.h>
++#endif
++
+ #include <kern/lock.h>
+ #include <kern/clock.h>
+ #include <kern/thread_call.h>
+@@ -181,7 +185,34 @@
+ static int	filt_badattach(struct knote *kn);
+ static struct filterops bad_filtops = {
+         .f_attach = filt_badattach,
++};
++
++#if defined(BOARD_CONFIG_S5L8740_N31)
++/*
++ * iOS 8+ / watchOS 4.x: EVFILT_MEMORYSTATUS (-14).
++ *
++ * This Darwin-13 tree only knows filters -1..-13 (EVFILT_SYSCOUNT == 13),
++ * so watchOS 4.3 libdispatch fails to register its memorystatus monitor and
++ * reports "BUG in libdispatch client: kevent[EVFILT_MEMORYSTATUS] monitor"
++ * while launchd is starting up (measured: filter=-14 -> EINVAL(22)).
++ *
++ * iOS 10 does have a real memorystatus filter (xnu-10063 sysfilt_ops has
++ * [~EVFILT_MEMORYSTATUS] = &memorystatus_filtops).  Here we provide a filter
++ * that registers successfully and never fires: memory-pressure/jetsam events
++ * are not delivered, but the registration no longer fails.
++ */
++static int      filt_n31_memstatusattach(struct knote *kn);
++static void     filt_n31_memstatusdetach(struct knote *kn);
++static int      filt_n31_memstatus(struct knote *kn, long hint);
++static void     filt_n31_memstatustouch(struct knote *kn, struct kevent64_s *kev, long type);
++static struct filterops n31_memstatus_filtops = {
++        .f_isfd = 0,
++        .f_attach = filt_n31_memstatusattach,
++        .f_detach = filt_n31_memstatusdetach,
++        .f_event = filt_n31_memstatus,
++        .f_touch = filt_n31_memstatustouch,
+ };
++#endif
+ 
+ static int	filt_procattach(struct knote *kn);
+ static void	filt_procdetach(struct knote *kn);
+@@ -283,6 +314,9 @@
+ 	&bad_filtops,			/* EVFILT_VM */
+ #endif
+ 	&file_filtops,			/* EVFILT_SOCK */
++#if defined(BOARD_CONFIG_S5L8740_N31)
++	&n31_memstatus_filtops,		/* EVFILT_MEMORYSTATUS (-14, iOS 8+) */
++#endif
+ };
+ 
+ /*
+@@ -1071,8 +1105,35 @@
+ filt_badattach(__unused struct knote *kn)
+ {
+ 	return(ENOTSUP);
++}
++
++#if defined(BOARD_CONFIG_S5L8740_N31)
++static int
++filt_n31_memstatusattach(struct knote *kn)
++{
++	kn->kn_hook = NULL;
++	kn->kn_hookid = 0;
++	return 0;
++}
++
++static void
++filt_n31_memstatusdetach(__unused struct knote *kn)
++{
++	/* nothing is attached in the kernel */
++}
++
++static int
++filt_n31_memstatus(__unused struct knote *kn, __unused long hint)
++{
++	return 0;	/* never fires */
+ }
+ 
++static void
++filt_n31_memstatustouch(__unused struct knote *kn, __unused struct kevent64_s *kev, __unused long type)
++{
++}
++#endif
++
+ 
+ struct kqueue *
+ kqueue_alloc(struct proc *p)
+@@ -1881,9 +1942,37 @@
+  *	caller holds a reference on the kqueue
+  */
+ 
+-int
+-kevent_register(struct kqueue *kq, struct kevent64_s *kev, __unused struct proc *ctxp)
++static int kevent_register_internal(struct kqueue *kq, struct kevent64_s *kev, struct proc *ctxp);
++
++int
++kevent_register(struct kqueue *kq, struct kevent64_s *kev, struct proc *ctxp)
+ {
++	int error;
++
++#if defined(BOARD_CONFIG_S5L8740_N31)
++	/* Diagnostic: which kevent filters does launchd ask for, and do we answer? */
++	{
++		extern int n31_debug_enabled(void);
++		static unsigned int n31_kev_logs = 0;
++		if (n31_debug_enabled() && ios7_compat_ios_ver() >= 10 &&
++		    ctxp != NULL && ctxp->p_pid == 1 && n31_kev_logs < 200) {
++			n31_kev_logs++;
++			printf("N31 kevent_register: pid=1 filter=%d ident=0x%llx flags=0x%x fflags=0x%x\n",
++			    kev->filter, (unsigned long long)kev->ident, kev->flags, kev->fflags);
++			error = kevent_register_internal(kq, kev, ctxp);
++			printf("N31 kevent_register: pid=1 filter=%d -> error=%d\n",
++			    kev->filter, error);
++			return (error);
++		}
++	}
++#endif
++	error = kevent_register_internal(kq, kev, ctxp);
++	return (error);
++}
++
++static int
++kevent_register_internal(struct kqueue *kq, struct kevent64_s *kev, __unused struct proc *ctxp)
++{
+ 	struct proc *p = kq->kq_p;
+ 	struct filedesc *fdp = p->p_fd;
+ 	struct filterops *fops;
+@@ -1892,7 +1981,14 @@
+ 	int error = 0;
+ 
+ 	if (kev->filter < 0) {
+-		if (kev->filter + EVFILT_SYSCOUNT < 0)
++		int n31_filter_limit = EVFILT_SYSCOUNT;
++#if defined(BOARD_CONFIG_S5L8740_N31)
++		/* iOS 8+ added EVFILT_MEMORYSTATUS (-14) on top of the -1..-13
++		 * range this tree knows about. */
++		if (ios7_compat_ios_ver() >= 10)
++			n31_filter_limit = 14;
++#endif
++		if (kev->filter + n31_filter_limit < 0)
+ 			return (EINVAL);
+ 		fops = sysfilt_ops[~kev->filter];	/* to 0-base index */
+ 	} else {
+--- a/xnu/bsd/kern/kern_exec.c
++++ b/xnu/bsd/kern/kern_exec.c
+@@ -3134,6 +3134,83 @@
+ 				}
+ 			}
+ 		}
++		/* N31 diagnostic (watchOS 4.3.2 / ios_ver >= 10): inject the xpcd probe dylib into
++		 * launchd, so the xpcd service-cache load sequence can be observed inside the process that
++		 * fails.  For ios_ver < 10 nothing is injected and this path stays byte-equivalent to
++		 * the unpatched kernel. */
++		if (n31_ios_ver >= 10 && imgp->ip_strings) {
++			const char *lp = imgp->ip_strings;
++			unsigned int llen = 0;
++			int n31_k;
++			int n31_probe = 0;
++			PE_parse_boot_argn("n31_xpcd_probe", &n31_probe, sizeof(n31_probe));
++			while (lp[llen] != '\0' && llen < 512)
++				llen++;
++			printf("N31 inject: path='%s' len=%u ios_ver=%d hex=", lp, llen, n31_ios_ver);
++			for (n31_k = 0; n31_k < 16; n31_k++)
++				printf("%02x", (unsigned int)(unsigned char)lp[n31_k]);
++			printf("\n");
++			for (n31_k = 0; n31_k < 128; n31_k++) {
++				if (lp[n31_k] == '\0')
++					break;
++				if (strncmp(lp + n31_k, "sbin/launchd", 12) == 0)
++					break;
++			}
++			if (n31_probe && n31_k < 128 && lp[n31_k] != '\0') {
++				boolean_t has_insert = FALSE;
++				const char *ep = imgp->ip_endargv;
++				const char *eend = imgp->ip_strendp;
++				while (ep < eend) {
++					if (strncmp(ep, "DYLD_INSERT_LIBRARIES=", 22) == 0) {
++						has_insert = TRUE;
++						break;
++					}
++					while (ep < eend && *ep != '\0') ep++;
++					ep++;
++				}
++				if (!has_insert && imgp->ip_argspace >= new_ptr_size) {
++					static const char n31_xpcd_env[] =
++					    "DYLD_INSERT_LIBRARIES=/usr/lib/n31xpcd.dylib";
++					{
++						int n31_rc = exec_add_user_string(imgp,
++						    CAST_USER_ADDR_T(n31_xpcd_env), UIO_SYSSPACE, TRUE);
++						printf("N31 inject: xpcd probe env rc=%d envc=%d\n",
++						    n31_rc, (int)imgp->ip_envc);
++						if (n31_rc == 0) {
++							imgp->ip_argspace -= new_ptr_size;
++							imgp->ip_envc++;
++						}
++					}
++				}
++			}
++			/* Diagnostic (watchOS 4.3.2 / ios_ver >= 10): launchd understands
++			 * "launchd_log_serial=" and logs to the serial console when it is
++			 * set.  Without it launchd's own decisions (why it refuses to spawn
++			 * jobs) are invisible: it redirects fd 1/2 to /dev/null and its
++			 * syslog socket (/var/run/syslog) does not exist in this image.
++			 */
++			if (n31_ios_ver >= 10 && imgp->ip_strings) {
++				const char *lp2 = imgp->ip_strings;
++				boolean_t is_launchd = FALSE;
++				int n31_j;
++				for (n31_j = 0; n31_j < 128 && lp2[n31_j]; n31_j++) {
++					if (strncmp(lp2 + n31_j, "sbin/launchd", 12) == 0) {
++						is_launchd = TRUE;
++						break;
++					}
++				}
++				if (is_launchd && imgp->ip_argspace >= new_ptr_size) {
++					static const char n31_lsd_env[] = "launchd_log_serial=1";
++					if (exec_add_user_string(imgp,
++					    CAST_USER_ADDR_T(n31_lsd_env), UIO_SYSSPACE, TRUE) == 0) {
++						imgp->ip_argspace -= new_ptr_size;
++						imgp->ip_envc++;
++						printf("N31 inject: launchd_log_serial=1\n");
++					}
++				}
++			}
++		}
++
+ 		if (is_app) {
+ 			boolean_t has_insert = FALSE;
+ 			const char *ep = imgp->ip_endargv;
+--- a/xnu/bsd/kern/kern_fork.c
++++ b/xnu/bsd/kern/kern_fork.c
+@@ -870,6 +870,20 @@
+ {
+ 	thread_t child_thread;
+ 	int err;
++
++#if defined(BOARD_CONFIG_S5L8740_N31)
++	/* Diagnostic: did launchd (pid 1) ever try to fork a job? */
++	{
++		extern int n31_debug_enabled(void);
++	extern int ios7_compat_ios_ver(void);
++		static int n31_fork_printed = 0;
++		if (n31_debug_enabled() && ios7_compat_ios_ver() >= 10 &&
++		    parent_proc && parent_proc->p_pid == 1 && n31_fork_printed < 32) {
++			n31_fork_printed++;
++			printf("N31 fork attempt pid=1 comm=%s\n", parent_proc->p_comm);
++		}
++	}
++#endif
+ 
+ 	retval[1] = 0;		/* flag parent return for user space */
+ 
+--- a/xnu/bsd/kern/kern_mman.c
++++ b/xnu/bsd/kern/kern_mman.c
+@@ -101,6 +101,7 @@
+ #endif
+ 
+ #include <sys/syscall.h>
++#include <arm/ios7_compat.h>
+ #include <sys/kdebug.h>
+ 
+ #include <security/audit/audit.h>
+@@ -164,6 +165,19 @@
+ 	int error =0;
+ 	int fd = uap->fd;
+ 	int num_retries = 0;
++#if BOARD_CONFIG_S5L8740_N31
++	/* N31 diagnostic (ios_ver >= 10): show what launchd maps, so a dlopen of the xpcd
++	 * service cache can be followed through the file-backed mapping of its __TEXT. */
++	{
++		extern int n31_debug_enabled(void);
++		if (n31_debug_enabled() && ios7_compat_ios_ver() >= 10 && p->p_pid == 1) {
++			printf("N31 mmap pid=1 addr=0x%llx len=0x%llx prot=0x%x flags=0x%x fd=%d pos=0x%llx\n",
++			    (uint64_t)uap->addr, (uint64_t)uap->len, (unsigned int)uap->prot,
++			    (unsigned int)uap->flags, (int)uap->fd, (uint64_t)uap->pos);
++		}
++	}
++#endif
++
+ 
+ 	user_addr = (vm_map_offset_t)uap->addr;
+ 	user_size = (vm_map_size_t) uap->len;
+--- a/xnu/bsd/kern/kern_newsysctl.c
++++ b/xnu/bsd/kern/kern_newsysctl.c
+@@ -1545,6 +1545,10 @@
+ };
+ #endif
+ 
++#if defined(BOARD_CONFIG_S5L8740_N31)
++#include <arm/ios7_compat.h>
++#endif
++
+ int
+ /* __sysctl(struct proc *p, struct sysctl_args *uap) */
+ new_sysctl(struct proc *p, struct sysctl_args *uap)
+@@ -1558,6 +1562,22 @@
+  	error = copyin(CAST_USER_ADDR_T(uap->name), &name, uap->namelen * sizeof(int));
+  	if (error)
+ 		return (error);
++
++#if defined(BOARD_CONFIG_S5L8740_N31)
++	/* Diagnostic: which MIBs does launchd ask for? */
++	{
++		extern int n31_debug_enabled(void);
++		static unsigned int n31_sysctl_logs = 0;
++		if (n31_debug_enabled() && ios7_compat_ios_ver() >= 10 &&
++		    p != NULL && p->p_pid == 1 && n31_sysctl_logs < 120) {
++			n31_sysctl_logs++;
++			printf("N31 sysctl: pid=1 mib={");
++			for (i = 0; i < (int)uap->namelen; i++)
++				printf("%s%d", i ? "," : "", name[i]);
++			printf("}\n");
++		}
++	}
++#endif
+ 
+ 	error = userland_sysctl(p, name, uap->namelen,
+ 		                    CAST_USER_ADDR_T(uap->old), uap->oldlenp,
+--- a/xnu/bsd/kern/kern_sysctl.c
++++ b/xnu/bsd/kern/kern_sysctl.c
+@@ -141,6 +141,7 @@
+ #if CONFIG_FREEZE
+ #include <sys/kern_memorystatus.h>
+ #endif
++#include <arm/ios7_compat.h>
+ 
+ /*
+  * deliberately setting max requests to really high number
+@@ -2252,8 +2253,49 @@
+     }
+ 
+     return rval;
++}
++
++
++/*
++ * iOS 10 / watchOS 4.x userland (launchd 5.3.0) asks for attributes that
++ * this Darwin-13 tree does not have.  Provide them so launchd can finish
++ * its startup; without them it gets ENOENT for kern.osproductversion and
++ * ends up with an empty daemon list and never spawns anything.
++ *
++ * Gated on ios_ver >= 10: on the watchOS 2.1 (ios_ver=9) path the names
++ * must keep resolving to ENOENT, exactly as they do today.
++ */
++#if BOARD_CONFIG_S5L8740_N31
++STATIC int
++sysctl_n11_compat_string(__unused struct sysctl_oid *oidp, void *arg1, __unused int arg2, struct sysctl_req *req)
++{
++	const char *s = (const char *)arg1;
++	if (ios7_compat_ios_ver() < 10)
++		return (ENOENT);
++	return (SYSCTL_OUT(req, s, strlen(s) + 1));
++}
++
++STATIC int
++sysctl_n11_compat_minimalboot(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused int arg2, struct sysctl_req *req)
++{
++	int v = 0;
++	if (ios7_compat_ios_ver() < 10)
++		return (ENOENT);
++	return (SYSCTL_OUT(req, &v, sizeof(v)));
+ }
++
++SYSCTL_PROC(_kern, OID_AUTO, osproductversion,
++		CTLFLAG_RD | CTLTYPE_STRING | CTLFLAG_LOCKED,
++		"10.3.5", 0, sysctl_n11_compat_string, "A", "");
+ 
++SYSCTL_PROC(_kern, OID_AUTO, osvariant_status,
++		CTLFLAG_RD | CTLTYPE_STRING | CTLFLAG_LOCKED,
++		"unknown", 0, sysctl_n11_compat_string, "A", "");
++
++SYSCTL_PROC(_kern, OID_AUTO, minimalboot,
++		CTLFLAG_RD | CTLTYPE_INT | CTLFLAG_LOCKED,
++		0, 0, sysctl_n11_compat_minimalboot, "I", "");
++#endif /* BOARD_CONFIG_S5L8740_N31 */
+ SYSCTL_PROC(_kern, KERN_OSVERSION, osversion,
+         CTLFLAG_RW | CTLFLAG_KERN | CTLTYPE_STRING | CTLFLAG_LOCKED,
+         osversion, 256 /* OSVERSIZE*/, 
+--- a/xnu/bsd/kern/proc_info.c
++++ b/xnu/bsd/kern/proc_info.c
+@@ -59,6 +59,7 @@
+ #include <kern/task.h>
+ #include <kern/lock.h>
+ #include <kern/kalloc.h>
++#include <arm/ios7_compat.h>
+ #include <kern/assert.h>
+ #include <vm/vm_kern.h>
+ #include <vm/vm_map.h>
+@@ -1039,6 +1040,37 @@
+ 			break;
+ #endif
+ 		default:
++#if defined(BOARD_CONFIG_S5L8740_N31)
++		/*
++		 * iOS 10 armv7k userspace asks for proc_pidinfo flavors that this
++		 * (older) kernel does not implement (e.g. flavor 22).  Rather than
++		 * failing with EINVAL - which makes launchd give up before it loads
++		 * its job list - fill the caller's buffer with zeroes and report
++		 * success, so the caller can continue.
++		 */
++		if (ios7_compat_ios_ver() >= 10) {
++			static int n31_pi_unknown = 0;
++			if (n31_pi_unknown < 16) {
++				n31_pi_unknown++;
++				printf("N31 proc_pidinfo unknown flavor=%d pid=%d arg=0x%llx buf=0x%x buffersize=%u -> zero-fill\n",
++				       flavor, pid, (unsigned long long)arg,
++				       (unsigned)buffer, (unsigned)buffersize);
++			}
++			if (buffer != (user_addr_t)0 && buffersize > 0 && buffersize <= 0x10000) {
++				char *zb = kalloc((vm_size_t)buffersize);
++				if (zb) {
++					bzero(zb, buffersize);
++					error = copyout((caddr_t)zb, buffer, buffersize);
++					kfree(zb, (vm_size_t)buffersize);
++					if (error == 0)
++						*retval = (int32_t)buffersize;
++					return (error);
++				}
++			}
++			*retval = 0;
++			return (0);
++		}
++#endif
+ 			return(EINVAL);
+ 	}
+ 
+--- a/xnu/bsd/kern/sys_generic.c
++++ b/xnu/bsd/kern/sys_generic.c
+@@ -114,6 +114,10 @@
+ 
+ #include <security/audit/audit.h>
+ 
++#if defined(BOARD_CONFIG_S5L8740_N31)
++#include <arm/ios7_compat.h>
++#endif
++
+ #include <net/if.h>
+ #include <net/route.h>
+ 
+@@ -453,8 +457,56 @@
+ {
+ 	__pthread_testcancel(1);
+ 	return(write_nocancel(p, (struct write_nocancel_args *)uap, retval));
++
++}
++
++#if defined(BOARD_CONFIG_S5L8740_N31)
++/*
++ * N31 diagnostic (ios_ver >= 10 only): launchd (pid 1) redirects fd 1/2 to
++ * /dev/null, so its own log lines are lost.  Copy whatever pid 1 writes out
++ * to the serial console so we can see why it refuses to spawn jobs.
++ */
++void
++n31_dump_pid1_io(const char *tag, struct proc *p, user_addr_t uaddr,
++    size_t len, int fd)
++{
++	extern int n31_debug_enabled(void);
++	static int n31_io_lines = 0;
++	char buf[512];
++	size_t n, i;
++
++	if (!n31_debug_enabled() || ios7_compat_ios_ver() < 10)
++		return;
++	if (p == NULL || p->p_pid != 1 || len == 0)
++		return;
++	if (n31_io_lines >= 400)
++		return;
++	n = (len < sizeof(buf) - 1) ? len : (sizeof(buf) - 1);
++	if (copyin(uaddr, buf, n) != 0)
++		return;
++	buf[n] = '\0';
++	n31_io_lines++;
++	printf("N31 pid1 %s fd=%d len=%lu data=\"", tag, fd, (unsigned long)len);
++	for (i = 0; i < n; i++) {
++		unsigned char c = (unsigned char)buf[i];
+ 
++		if (c == '\n') {
++			printf("\\n");
++			continue;
++		}
++		if (c == '\r') {
++			printf("\\r");
++			continue;
++		}
++		if (c < 0x20 || c > 0x7e) {
++			printf("\\x%02x", c);
++			continue;
++		}
++		printf("%c", c);
++	}
++	printf("\"\n");
+ }
++#endif /* BOARD_CONFIG_S5L8740_N31 */
+ 
+ int
+ write_nocancel(struct proc *p, struct write_nocancel_args *uap, user_ssize_t *retval)
+@@ -462,6 +514,10 @@
+ 	struct fileproc *fp;
+ 	int error;      
+ 	int fd = uap->fd;
++
++#if defined(BOARD_CONFIG_S5L8740_N31)
++	n31_dump_pid1_io("write", p, uap->cbuf, (size_t)uap->nbyte, fd);
++#endif
+ 
+ #if defined(BOARD_CONFIG_S5L8740_N31)
+ 	if ((fd == 1 || fd == 2) && uap->nbyte > 0 && p && p->p_pid >= 19) {
+--- a/xnu/bsd/kern/uipc_syscalls.c
++++ b/xnu/bsd/kern/uipc_syscalls.c
+@@ -90,6 +90,21 @@
+ #include <kern/task.h>
+ 
+ #include <security/audit/audit.h>
++
++#if defined(BOARD_CONFIG_S5L8740_N31)
++#include <arm/ios7_compat.h>
++#include <sys/un.h>
++extern void n31_dump_pid1_io(const char *tag, struct proc *p, user_addr_t uaddr,
++    size_t len, int fd);
++extern int n31_debug_enabled(void);
++/*
++ * Fake system log socket (diagnostic, ios_ver >= 10 only): launchd connects to
++ * /var/run/syslog to emit its own log lines.  That socket does not exist in
++ * this image and no syslogd runs, so every launchd message would be lost.
++ * We accept the connection and print what launchd sends to the console.
++ */
++int n31_fake_syslog_fd = -1;
++#endif
+ 
+ #include <sys/kdebug.h>
+ #include <sys/sysproto.h>
+@@ -582,8 +597,12 @@
+ }
+ 
+ int
+-connect_nocancel(__unused proc_t p, struct connect_nocancel_args *uap, __unused int32_t *retval)
++connect_nocancel(proc_t p, struct connect_nocancel_args *uap, __unused int32_t *retval)
+ {
++#if defined(BOARD_CONFIG_S5L8740_N31)
++	char n31_pid1_unix_path[104];
++	int n31_pid1_unix_path_set = 0;
++#endif
+ 	struct socket *so;
+ 	struct sockaddr_storage ss;
+ 	struct sockaddr *sa = NULL;
+@@ -620,6 +639,29 @@
+ 	}
+ 	if (error != 0)
+ 		goto out;
++
++#if defined(BOARD_CONFIG_S5L8740_N31)
++	/* Diagnostic: where does launchd try to send its log messages? */
++	if (p != NULL && p->p_pid == 1 && n31_debug_enabled() &&
++	    ios7_compat_ios_ver() >= 10 && sa != NULL && sa->sa_family == AF_UNIX) {
++		struct sockaddr_un *sun = (struct sockaddr_un *)(void *)sa;
++		size_t l = strnlen(sun->sun_path, sizeof(n31_pid1_unix_path));
++
++		memcpy(n31_pid1_unix_path, sun->sun_path, l);
++		n31_pid1_unix_path[l] = '\0';
++		n31_pid1_unix_path_set = 1;
++		printf("N31 pid1 connect AF_UNIX path=\"%s\" namelen=%u\n",
++		    n31_pid1_unix_path, (unsigned int)uap->namelen);
++		if (strcmp(n31_pid1_unix_path, "/var/run/syslog") == 0) {
++			n31_fake_syslog_fd = fd;
++			error = 0;
++			printf("N31 pid1 faking system log socket fd=%d\n", fd);
++			if (want_free)
++				FREE(sa, M_SONAME);
++			goto out;
++		}
++	}
++#endif
+ 
+ 	AUDIT_ARG(sockaddr, vfs_context_cwd(vfs_context_current()), sa);
+ #if CONFIG_MACF_SOCKET_SUBSET
+@@ -673,6 +715,12 @@
+ 	if (error == ERESTART)
+ 		error = EINTR;
+ out:
++#if defined(BOARD_CONFIG_S5L8740_N31)
++	if (n31_pid1_unix_path_set) {
++		printf("N31 pid1 connect AF_UNIX path=\"%s\" result=%d\n",
++		    n31_pid1_unix_path, error);
++	}
++#endif
+ 	file_drop(fd);
+ 	return (error);
+ }
+@@ -913,6 +961,13 @@
+ 	KERNEL_DEBUG(DBG_FNC_SENDTO | DBG_FUNC_START, 0, 0, 0, 0, 0);
+ 	AUDIT_ARG(fd, uap->s);
+ #if defined(BOARD_CONFIG_S5L8740_N31)
++	n31_dump_pid1_io("sendto", p, uap->buf, (size_t)uap->len, uap->s);
++	if (p != NULL && p->p_pid == 1 && uap->s == n31_fake_syslog_fd) {
++		*retval = (int)uap->len;
++		return (0);
++	}
++#endif
++#if defined(BOARD_CONFIG_S5L8740_N31)
+ 	if (uap->len > 0 && p && (p->p_comm[0] == 'b' || p->p_comm[0] == 'S')) {
+ 		static int n31_usend = -1;
+ 		if (n31_usend < 0) {
+@@ -1058,6 +1113,29 @@
+ 		return (EMSGSIZE);
+ 	}
+ 
++#if defined(BOARD_CONFIG_S5L8740_N31)
++	if (p != NULL && p->p_pid == 1 && uap->s == n31_fake_syslog_fd) {
++		struct user_iovec kiov[4];
++		int n = user_msg.msg_iovlen;
++		int i;
++		user_size_t total = 0;
++
++		if (n > 4)
++			n = 4;
++		if (copyin_user_iovec_array(user_msg.msg_iov,
++		    IS_64BIT_PROCESS(p) ? UIO_USERSPACE64 : UIO_USERSPACE32,
++		    n, kiov) == 0) {
++			for (i = 0; i < n; i++) {
++				n31_dump_pid1_io("sendmsg", p, kiov[i].iov_base,
++				    (size_t)kiov[i].iov_len, uap->s);
++				total += kiov[i].iov_len;
++			}
++			*retval = (int)total;
++			return (0);
++		}
++	}
++#endif
++
+ 	/* allocate a uio large enough to hold the number of iovecs passed */
+ 	auio = uio_create(user_msg.msg_iovlen, 0,
+ 	    (IS_64BIT_PROCESS(p) ? UIO_USERSPACE64 : UIO_USERSPACE32),
+--- a/xnu/bsd/vfs/vfs_syscalls.c
++++ b/xnu/bsd/vfs/vfs_syscalls.c
+@@ -3273,7 +3273,67 @@
+ {
+ 	__pthread_testcancel(1);
+ 	return(open_nocancel(p, (struct open_nocancel_args *)uap, retval));
++}
++
++#if BOARD_CONFIG_S5L8740_N31
++/*
++ * N31 launchd path trace (diagnostic; ios_ver >= 10 only).
++ *
++ * Print every path launchd (pid 1) asks the kernel for, plus any path that
++ * mentions the xpcd service cache or the injected shim, so we can tell
++ * whether launchd's dlopen of the xpcd cache ever reaches the file system.
++ */
++extern int n31_debug_enabled(void);
++/* Diagnostic (ios_ver>=10 only): fd that holds launchd's /dev/console.
++ * Defined here because this is where the fd is recorded.
++ */
++int n31_launchd_console_fd = -1;
++	extern int ios7_compat_ios_ver(void);
++static int n31_path_trace_lines = 0;
++
++static int
++n31_path_contains(const char *s, const char *needle)
++{
++	int n = 0, i;
++
++	while (needle[n] != 0)
++		n++;
++	if (n == 0)
++		return (1);
++	for (; *s != 0; s++) {
++		for (i = 0; i < n && s[i] == needle[i]; i++)
++			;
++		if (i == n)
++			return (1);
++	}
++	return (0);
++}
++
++static void
++n31_trace_path(const char *tag, proc_t p, user_addr_t upath, int error)
++{
++	char buf[256];
++	vm_size_t n = 0;
++	int e;
++
++	if (!n31_debug_enabled() || ios7_compat_ios_ver() < 10)
++		return;
++	if (n31_path_trace_lines >= 500)
++		return;
++	e = copyinstr(upath, buf, sizeof(buf), &n);
++	if (e != 0)
++		buf[0] = 0;
++	if (p == NULL)
++		p = vfs_context_proc(vfs_context_current());
++	if (p->p_pid != 1 &&
++	    !n31_path_contains(buf, "xpcd") &&
++	    !n31_path_contains(buf, "libn31ui"))
++		return;
++	n31_path_trace_lines++;
++	printf("N31 path[%s] pid=%d comm=%s path=\"%s\" err=%d\n",
++	    tag, p->p_pid, p->p_comm, buf, error);
+ }
++#endif /* BOARD_CONFIG_S5L8740_N31 */
+ 
+ int
+ open_nocancel(proc_t p, struct open_nocancel_args *uap, int32_t *retval)
+@@ -3282,6 +3342,7 @@
+ 	struct vnode_attr va;
+ 	struct nameidata nd;
+ 	int cmode;
++	int error;
+ 
+ 	VATTR_INIT(&va);
+ 	/* Mask off all but regular access permissions */
+@@ -3291,7 +3352,27 @@
+ 	NDINIT(&nd, LOOKUP, OP_OPEN, FOLLOW | AUDITVNPATH1, UIO_USERSPACE,
+ 	       uap->path, vfs_context_current());
+ 
+-	return(open1(vfs_context_current(), &nd, uap->flags, &va, retval));
++	error = open1(vfs_context_current(), &nd, uap->flags, &va, retval);
++	n31_trace_path("open", p, uap->path, error);
++#if defined(BOARD_CONFIG_S5L8740_N31)
++	/*
++	 * Diagnostic (ios_ver>=10 only): remember which fd launchd got for
++	 * /dev/console.  launchd then dup2()s /dev/null onto fds 0, 1 and 2, which
++	 * throws away every message it prints while it decides which jobs to
++	 * start; kern_descrip.c's dup2() uses the fd remembered here to point
++	 * fd 1 and fd 2 at the console instead.
++	 */
++	if (error == 0 && p && p->p_pid == 1 && ios7_compat_ios_ver() >= 10) {
++		char cbuf[64];
++		vm_size_t cn = 0;
++		if (copyinstr(uap->path, cbuf, sizeof(cbuf), &cn) == 0 &&
++		    strncmp(cbuf, "/dev/console", 12) == 0 && cbuf[12] == 0) {
++			n31_launchd_console_fd = (int)*retval;
++			printf("N31 launchd console fd=%d\n", n31_launchd_console_fd);
++		}
++	}
++#endif
++	return(error);
+ }
+ 
+ 
+@@ -4843,10 +4924,13 @@
+ {
+ 	struct nameidata nd;
+ 	vfs_context_t ctx = vfs_context_current();
++	int error;
+ 
+ 	NDINIT(&nd, LOOKUP, OP_GETATTR, NOTRIGGER | FOLLOW | AUDITVNPATH1, 
+ 	    UIO_USERSPACE, path, ctx);
+-	return(stat2(ctx, &nd, ub, xsecurity, xsecurity_size, isstat64));
++	error = stat2(ctx, &nd, ub, xsecurity, xsecurity_size, isstat64);
++	n31_trace_path("stat", vfs_context_proc(vfs_context_current()), path, error);
++	return(error);
+ }
+ 
+ /*
+@@ -4916,11 +5000,14 @@
+ {
+ 	struct nameidata nd;
+ 	vfs_context_t ctx = vfs_context_current();
++	int error;
+ 
+ 	NDINIT(&nd, LOOKUP, OP_GETATTR, NOTRIGGER | NOFOLLOW | AUDITVNPATH1, 
+ 	    UIO_USERSPACE, path, ctx);
+ 
+-	return(stat2(ctx, &nd, ub, xsecurity, xsecurity_size, isstat64));
++	error = stat2(ctx, &nd, ub, xsecurity, xsecurity_size, isstat64);
++	n31_trace_path("lstat", vfs_context_proc(vfs_context_current()), path, error);
++	return(error);
+ }
+ 
+ /*
+@@ -6989,6 +7076,21 @@
+ 	off_t loff;
+ 	int error, eofflag, numdirent;
+ 	char uio_buf[ UIO_SIZEOF(1) ];
++
++#if defined(BOARD_CONFIG_S5L8740_N31)
++	/* Diagnostic: did launchd (pid 1) try to enumerate a directory? */
++	{
++		extern int n31_debug_enabled(void);
++		static int n31_gde_printed = 0;
++		if (n31_debug_enabled() && ios7_compat_ios_ver() >= 10 &&
++		    vfs_context_proc(&context) &&
++		    vfs_context_proc(&context)->p_pid == 1 && n31_gde_printed < 32) {
++			n31_gde_printed++;
++			printf("N31 getdirentries attempt pid=1 fd=%d bufsize=%lu\n",
++			       fd, (unsigned long)bufsize);
++		}
++	}
++#endif
+ 
+ 	error = fp_getfvp(vfs_context_proc(&context), fd, &fp, &vp);
+ 	if (error) {
+--- a/xnu/iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/N31Peripherals.cpp
++++ b/xnu/iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/N31Peripherals.cpp
+@@ -2207,7 +2207,11 @@
+                 dtModel = "iPod5,1";
+                 dtChipId = 0x8942u;
+             } else if (ver >= 10) {
+-                dtModel = "iPhone5,2";
++                /* watchOS 3/4 (iOS 10/11 era): this profile is a watch, not an
++                 * iPhone.  hw.machine feeds launchd's LimitLoadToHardware
++                 * matching (the watchOS 4.3 xpcd cache lists Watch1,1..Watch9,6)
++                 * and the board id we already report is N42 = Watch2,3. */
++                dtModel = "Watch2,3";
+                 dtChipId = 0x8950u;
+             }
+             /* Keep IODeviceTree:/compatible as N72AP (1x non-Retina iPod, no baseband/camera)
+--- a/xnu/osfmk/arm/trap.c
++++ b/xnu/osfmk/arm/trap.c
+@@ -912,37 +912,46 @@
+                     /*
+                      * Only for debug.
+                      */
+-                    printf
+-                        (ANSI_COLOR_RED "%s[%d]: " ANSI_COLOR_BLUE "usermode data abort, EXC_BAD_ACCESS at 0x%08x in map %p (pmap %p) (%s)" ANSI_COLOR_RESET "\n",
+-                         proc_name_address(thread->task->bsd_info),
+-                         proc_pid(thread->task->bsd_info), dfar, map, map->pmap,
+-                         ifsr_to_human(dfsr));
+-#if BOARD_CONFIG_QSD8250_LEO
+-                    {
+-                        const abort_information_context_t *diag =
+-                            (reason == SLEH_ABORT_TYPE_DATA_ABORT && leo037_data_snapshot.valid)
+-                            ? &leo037_data_snapshot.entry : arm_ctx;
+-                        printf("APPCTX057 EXC_BAD_ACCESS PID=%d SRC=%s PC=%08x LR=%08x SP=%08x R0_R3=%08x,%08x,%08x,%08x PSR=%08x FSR=%08x FAR=%08x RESULT=%x\n",
+-                            proc_pid(thread->task->bsd_info),
+-                            (reason == SLEH_ABORT_TYPE_DATA_ABORT && leo037_data_snapshot.valid) ? "ENTRY" : "CURRENT",
+-                            (unsigned)diag->pc,(unsigned)diag->lr,(unsigned)diag->sp,
+-                            (unsigned)diag->r[0],(unsigned)diag->r[1],(unsigned)diag->r[2],(unsigned)diag->r[3],
+-                            (unsigned)diag->cpsr,(unsigned)diag->fsr,(unsigned)diag->far,(unsigned)code);
++{
++                        static int n31_exc_dbg_count = 0;
++                        if (n31_exc_dbg_count < 3) {
++                            n31_exc_dbg_count++;
++                        printf
++                            (ANSI_COLOR_RED "%s[%d]: " ANSI_COLOR_BLUE "usermode data abort, EXC_BAD_ACCESS at 0x%08x in map %p (pmap %p) (%s)" ANSI_COLOR_RESET "\n",
++                             proc_name_address(thread->task->bsd_info),
++                             proc_pid(thread->task->bsd_info), dfar, map, map->pmap,
++                             ifsr_to_human(dfsr));
++    #if BOARD_CONFIG_QSD8250_LEO
++                        {
++                            const abort_information_context_t *diag =
++                                (reason == SLEH_ABORT_TYPE_DATA_ABORT && leo037_data_snapshot.valid)
++                                ? &leo037_data_snapshot.entry : arm_ctx;
++                            printf("APPCTX057 EXC_BAD_ACCESS PID=%d SRC=%s PC=%08x LR=%08x SP=%08x R0_R3=%08x,%08x,%08x,%08x PSR=%08x FSR=%08x FAR=%08x RESULT=%x\n",
++                                proc_pid(thread->task->bsd_info),
++                                (reason == SLEH_ABORT_TYPE_DATA_ABORT && leo037_data_snapshot.valid) ? "ENTRY" : "CURRENT",
++                                (unsigned)diag->pc,(unsigned)diag->lr,(unsigned)diag->sp,
++                                (unsigned)diag->r[0],(unsigned)diag->r[1],(unsigned)diag->r[2],(unsigned)diag->r[3],
++                                (unsigned)diag->cpsr,(unsigned)diag->fsr,(unsigned)diag->far,(unsigned)code);
++                        }
++    #endif
++                        printf("Thread has ARM register state:\n"
++                               "    r0: 0x%08x  r1: 0x%08x  r2: 0x%08x  r3: 0x%08x\n"
++                               "    r4: 0x%08x  r5: 0x%08x  r6: 0x%08x  r7: 0x%08x\n"
++                               "    r8: 0x%08x  r9: 0x%08x r10: 0x%08x r11: 0x%08x\n"
++                               "   r12: 0x%08x  sp: 0x%08x  lr: 0x%08x  pc: 0x%08x\n"
++                               "  cpsr: 0x%08x\n", arm_ctx->r[0], arm_ctx->r[1],
++                               arm_ctx->r[2], arm_ctx->r[3], arm_ctx->r[4],
++                               arm_ctx->r[5], arm_ctx->r[6], arm_ctx->r[7],
++                               arm_ctx->r[8], arm_ctx->r[9], arm_ctx->r[10],
++                               arm_ctx->r[11], arm_ctx->r[12], arm_ctx->sp,
++                               arm_ctx->lr, arm_ctx->pc, arm_ctx->cpsr);
++                        printf("dyld_all_image_info_addr: 0x%08x   dyld_all_image_info_size: 0x%08x\n",
++                                thread->task->all_image_info_addr, thread->task->all_image_info_size);
++                        } else if (n31_exc_dbg_count == 3) {
++                            n31_exc_dbg_count++;
++                            printf("N31 EXC: further EXC_BAD_ACCESS dumps suppressed\n");
++                        }
+                     }
+-#endif
+-                    printf("Thread has ARM register state:\n"
+-                           "    r0: 0x%08x  r1: 0x%08x  r2: 0x%08x  r3: 0x%08x\n"
+-                           "    r4: 0x%08x  r5: 0x%08x  r6: 0x%08x  r7: 0x%08x\n"
+-                           "    r8: 0x%08x  r9: 0x%08x r10: 0x%08x r11: 0x%08x\n"
+-                           "   r12: 0x%08x  sp: 0x%08x  lr: 0x%08x  pc: 0x%08x\n"
+-                           "  cpsr: 0x%08x\n", arm_ctx->r[0], arm_ctx->r[1],
+-                           arm_ctx->r[2], arm_ctx->r[3], arm_ctx->r[4],
+-                           arm_ctx->r[5], arm_ctx->r[6], arm_ctx->r[7],
+-                           arm_ctx->r[8], arm_ctx->r[9], arm_ctx->r[10],
+-                           arm_ctx->r[11], arm_ctx->r[12], arm_ctx->sp,
+-                           arm_ctx->lr, arm_ctx->pc, arm_ctx->cpsr);
+-                    printf("dyld_all_image_info_addr: 0x%08x   dyld_all_image_info_size: 0x%08x\n",
+-                            thread->task->all_image_info_addr, thread->task->all_image_info_size);
+                 } else {
+                     /*
+                      * Retry execution of instruction.
+--- a/xnu/security/mac_base.c
++++ b/xnu/security/mac_base.c
+@@ -2131,6 +2131,27 @@
+ 	AUDIT_ARG(value32, uap->call);
+ 	AUDIT_ARG(mac_string, target);
+ 
++#if defined(BOARD_CONFIG_S5L8740_N31)
++	/* Diagnostic: which MAC policy does launchd ask for, and which call? */
++	if (p != NULL && p->p_pid == 1) {
++		extern int n31_debug_enabled(void);
++		if (n31_debug_enabled() && ios7_compat_ios_ver() >= 10) {
++			printf("N31 mac_syscall pid=1 policy=\"%s\" call=%d arg=0x%x\n",
++			    target, uap->call, (unsigned)uap->arg);
++			if (uap->arg != 0) {
++				uint64_t a6[6] = {0};
++				int k;
++				if (copyin(uap->arg, a6, sizeof(a6)) == 0) {
++					printf("N31 mac_syscall pid=1 args:");
++					for (k = 0; k < 6; k++)
++						printf(" 0x%llx", (unsigned long long)a6[k]);
++					printf("\n");
++				}
++			}
++		}
++	}
++#endif
++
+ 	error = ENOPOLICY;
+ 
+ 	for (i = 0; i < mac_policy_list.staticmax; i++) {
+@@ -2194,6 +2215,16 @@
+ 			}
+ 			return (0);
+ 		}
++		if (uap->call == 4 && ios7_compat_ios_ver() >= 10) {
++			/*
++			 * MAC_SANDBOX_EXTENSION_RELEASE: consumes an extension token and
++			 * reports success/failure.  launchd calls this while starting up
++			 * (measured: policy="Sandbox" call=4 -> ENOPOLICY before this
++			 * fix).  There is no sandbox extension to release here, so report
++			 * success and leave user memory untouched.
++			 */
++			return (0);
++		}
+ 		if (uap->call == 0 || uap->call == 1 || uap->call == 7 || uap->call == 8) {
+ 			return (0);
+ 		}

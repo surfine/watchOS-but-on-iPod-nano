@@ -79,9 +79,18 @@ install_name_tool -id /usr/lib/libSystem.B.dylib "$work/libSystem.B.dylib"
 
 clang -target armv7k-apple-ios9.0 -O2 -ffixed-r9 -fno-stack-protector ${CAP_HOOKS:+-DCAP_HOOKS=$CAP_HOOKS} -c "$src" -o "$work/caprobe.o"
 mkdir -p "$(dirname "$out")"
+set +e
 "$LD" -arch armv7k -dylib -ios_version_min 9.0 \
     -install_name /usr/lib/libn31ui.dylib \
-    "$work/caprobe.o" "$work/libSystem.B.dylib" -o "$out" 2>&1 | grep -v 'static initializer' || true
+    "$work/caprobe.o" "$work/libSystem.B.dylib" -o "$out" 2>&1 | grep -v 'static initializer'
+ldrc=${PIPESTATUS[0]}
+set -e
+if [ "$ldrc" != "0" ]; then
+    echo "LINK FAILED (rc=$ldrc): the old $out was NOT replaced" >&2
+    exit 1
+fi
 file "$out"
 otool -L "$out" | head -4
 echo "built $out"
+# Record the exact source state (INTENT-LEDGER D). Fails the build if it cannot.
+bash "$here/rebuild/provenance.sh" "$out" "CAP_HOOKS=${CAP_HOOKS:-} watchos/build-shim-armv7k.sh ${1:-} <out>"

@@ -1,4 +1,6 @@
+ifndef SOURCE
 export SOURCE=$(shell /bin/pwd)
+endif
 export RELATIVE_SOURCE_PATH ?= .
 
 #
@@ -377,7 +379,8 @@ export CFLAGS_X86_64	= -Dx86_64 -DX86_64 -D__X86_64__ -DLP64 \
 				-integrated-as
 export CFLAGS_ARM 	= -Darm -DARM -D__ARM__ -DPAGE_SIZE_FIXED \
 				-fno-strict-aliasing -fno-keep-inline-functions \
-				-msoft-float
+				-msoft-float -Wno-implicit-function-declaration \
+				-Wno-implicit-int -Wno-int-conversion -Wno-deprecated-non-prototype
 export CFLAGS_ARM64	= -Darm -DARM64 -D__arm__ -DARM -D__ARM64__ -DPAGE_SIZE_FIXED \
 				-fno-strict-aliasing -fno-keep-inline-functions -DLP64 -integrated-as
 
@@ -425,7 +428,7 @@ export CFLAGS 	= $(CFLAGS_GEN) \
 
 OTHER_CXXFLAGS	=
 
-CXXFLAGS_GEN  = -fapple-kext $(OTHER_CXXFLAGS)
+CXXFLAGS_GEN  = -fapple-kext -std=gnu++98 -Wno-deprecated-register -Wno-c++11-narrowing -Wno-implicit-function-declaration $(OTHER_CXXFLAGS)
 
 CXXFLAGS      = $(CXXFLAGS_GEN) \
 		  $($(addsuffix $(ARCH_CONFIG),CXXFLAGS_)) \

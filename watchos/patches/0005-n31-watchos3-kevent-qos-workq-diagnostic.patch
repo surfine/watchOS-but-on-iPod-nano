@@ -1,0 +1,931 @@
+Subject: [PATCH] N31: watchOS 3.0 kevent_qos(WORKQ) diagnostic + userland call-chain trace
+
+WHAT THIS IS
+------------
+The full delta between the shipped kernel in this repo and the experimental tree
+used on the bench (/tmp/n31w/src) as of 2026-12-07.  It is a *diagnostic* patch:
+
+  * unix_syscalls.c
+      - n31_sr_user_chain(): prints the USERLAND call chain (lr + r7 frame
+        pointer chain) of the thread that made a traced syscall.  watchOS 3.0's
+        libdispatch keeps frame pointers (Apple ARM ABI: push {r4..r7,lr} +
+        add r7,sp,#0xc), so the chain can be walked from the kernel.
+      - the N31-SR trace is rate limited (print on syscall change + every 512
+        repeats) so the boot is not slowed down by the diagnostics.
+      - N31-CAR echoes the Carousel's fd1/fd2 writes into the serial log.
+      - n31_ulock_cmp_mode() is an EXPERIMENTAL switch (bootarg n31_ulock_cmp=1)
+        that changes ulock op 0x1010002 into "wait until equal".  Measured
+        result: watchOS 3.0 stalls EARLIER with it on, so it stays OFF by default
+        and is only a bench aid.
+
+  * kern_event.c
+      - n31_kevent_qos(): per-process logging of the kevent_qos arguments
+        (the old global cap of 12 was always eaten by launchd/fud).
+      - N31-WQREG: prints what the caller registers on the process workqueue
+        kqueue (ident/filter/flags/fflags/data/udata).
+      - N31-WQEV / N31-WQWAIT: prints the event that is actually handed to a
+        waiting thread, and the result of the wait.
+      - The WORKQ branch can now BLOCK and deliver an event instead of always
+        returning 0.  IMPORTANT: this is currently restricted to processes
+        named "Carousel" and is a DIAGNOSTIC MEASURE, NOT A FIX.  It removes the
+        libdispatch busy loop (watchOS 3.0's Carousel went from 16,095 traced
+        kevent_qos calls to 1) but the Carousel then waits forever for an event
+        that this kernel never triggers, because there is no knote_trigger path
+        in the tree at all.
+
+  * pthread_synch.c
+      - N31-KERET: prints what can be copied out of the WQOPS_THREAD_KEVENT_RETURN
+        "item" argument (plus the thread's stack range) so the 2.1 and 3.0
+        meanings of that argument can be told apart.
+
+STATUS / RISK
+-------------
+Nothing here changes the shipped behaviour unless the bench bootargs ask for
+it, except the added prints (which are cheap but do add serial output) and the
+Carousel-only blocking wait.  Applying this patch to the repo kernel REQUIRES
+the user's approval: the repo kernel is what gets shipped for watchOS 2.1, and
+the 2.1 regression must be re-verified (42,844 B screenshot) afterwards.
+
+--- a/xnu/bsd/kern/kern_event.c
++++ b/xnu/bsd/kern/kern_event.c
+@@ -82,6 +82,9 @@
+ #include <sys/vnode_internal.h>
+ #include <string.h>
+ #include <sys/proc_info.h>
++#if defined(BOARD_CONFIG_S5L8740_N31)
++#include <arm/ios7_compat.h>
++#endif
+ 
+ #include <kern/lock.h>
+ #include <kern/clock.h>
+@@ -203,6 +206,39 @@
+ };
+ #endif /* VM_PRESSURE_EVENTS */
+ 
++/* Memory-pressure filter (EVFILT_MEMORYSTATUS): registration must succeed so that
++ * libdispatch/libsystem can set up their pressure sources; events are not generated
++ * by this kernel, which is enough for clients that only need the kevent to register. */
++static int	filt_msattach(struct knote *kn);
++static void	filt_msdetach(struct knote *kn);
++static int	filt_ms(struct knote *kn, long hint);
++static struct filterops memorystatus_filtops = {
++	.f_attach = filt_msattach,
++	.f_detach = filt_msdetach,
++	.f_event = filt_ms,
++};
++
++static int
++filt_msattach(struct knote *kn)
++{
++	kn->kn_flags |= EV_CLEAR;
++	return 0;
++}
++
++static void
++filt_msdetach(struct knote *kn)
++{
++	(void)kn;
++}
++
++static int
++filt_ms(struct knote *kn, long hint)
++{
++	(void)kn;
++	(void)hint;
++	return 0;
++}
++
+ extern struct filterops fs_filtops;
+ 
+ extern struct filterops sig_filtops;
+@@ -283,6 +319,7 @@
+ 	&bad_filtops,			/* EVFILT_VM */
+ #endif
+ 	&file_filtops,			/* EVFILT_SOCK */
++	&memorystatus_filtops,		/* EVFILT_MEMORYSTATUS */
+ };
+ 
+ /*
+@@ -1551,6 +1588,8 @@
+ 	int count;
+ 	int is_mgr;
+ };
++
++static unsigned int n31_wq_ev_logs = 0;
+ 
+ static int
+ n31_wq_kevent_callback(__unused struct kqueue *kq, struct kevent64_s *kevp, void *data)
+@@ -1565,6 +1604,19 @@
+ 		ctx->count++;
+ 		if ((uint32_t)qos & N31_PTHREAD_PRI_EV_MGR_FLAG)
+ 			ctx->is_mgr = 1;
++		/* Show what the waiting thread actually gets handed over: without this
++		 * we cannot tell a real work event from a registration receipt. */
++		{
++			struct proc *cp = current_proc();
++			if (cp->p_comm && strncmp(cp->p_comm, "Carousel", 8) == 0 && n31_wq_ev_logs < 32) {
++				n31_wq_ev_logs++;
++				printf("N31-WQEV p%d t%x ident=%x filter=%d flags=%x fflags=%x data=%lld qos=%x\n",
++				       cp->p_pid, (unsigned)thread_tid(current_thread()),
++				       (unsigned)kevp->ident, (int)kevp->filter,
++				       (unsigned)kevp->flags, (unsigned)kevp->fflags,
++				       (long long)kevp->data, (unsigned)qos);
++			}
++		}
+ 		return EWOULDBLOCK; /* deliver 1 event per scan so is_mgr is exact */
+ 	}
+ 	return error;
+@@ -1626,19 +1678,32 @@
+ 		if (cerr)
+ 			return cerr;
+ 	}
+-	if (qos_logs < 12) {
+-		extern int n31_debug_enabled(void);
+-		if (n31_debug_enabled()) {
+-			qos_logs++;
+-			printf("N31 kevent_qos: %s(%d) fd=%d nch=%d nev=%d dout=0x%x avail=%u fl=0x%x\n",
+-			       p->p_comm, p->p_pid, fd, nchanges, nevents,
+-			       (unsigned)data_out, (unsigned)avail32, flags);
++	/* Print per process: the global cap of 12 was always eaten by launchd/fud,
++	 * which hid what the Carousel actually asks for. */
++	{
++		static pid_t qos_last_pid = 0;
++		static unsigned int qos_pid_logs = 0;
++		if (qos_last_pid != p->p_pid) {
++			qos_last_pid = p->p_pid;
++			qos_pid_logs = 0;
++		}
++		if (qos_pid_logs < 12) {
++			extern int n31_debug_enabled(void);
++			if (n31_debug_enabled()) {
++				qos_pid_logs++;
++				qos_logs++;
++				printf("N31 kevent_qos: %s(%d) fd=%d nch=%d nev=%d dout=0x%x avail=%u fl=0x%x\n",
++				       p->p_comm, p->p_pid, fd, nchanges, nevents,
++				       (unsigned)data_out, (unsigned)avail32, flags);
++			}
+ 		}
+ 	}
+ 	if (flags & N31_KEVENT_FLAG_WORKQ) {
+ 		struct kqueue *kq = n31_proc_get_wq_kq(p, 1);
+ 		struct kevent64_s kev;
+ 		int error = 0, noutputs = 0;
++		static unsigned int n31_wq_reg_logs = 0;
++		static unsigned int n31_wq_wait_logs = 0;
+ 
+ 		if (kq == NULL)
+ 			return ENOMEM;
+@@ -1648,6 +1713,16 @@
+ 			if (error)
+ 				break;
+ 			kev.flags &= ~EV_SYSFLAGS;
++			/* Show what the caller registers: without this we cannot tell whether
++			 * the note it waits for is ever triggered (this kernel has no
++			 * knote_trigger path at all). */
++			if (p->p_comm && strncmp(p->p_comm, "Carousel", 8) == 0 && n31_wq_reg_logs < 24) {
++				n31_wq_reg_logs++;
++				printf("N31-WQREG p%d reg ident=%x filter=%d flags=%x fflags=%x data=%lld udata=%x\n",
++				       p->p_pid, (unsigned)kev.ident, (int)kev.filter,
++				       (unsigned)kev.flags, (unsigned)kev.fflags,
++				       (long long)kev.data, (unsigned)kev.udata);
++			}
+ 			error = kevent_register(kq, &kev, p);
+ 			if ((error || (kev.flags & EV_RECEIPT)) && nevents > 0 && ueventlist != USER_ADDR_NULL) {
+ 				kev.flags = EV_ERROR;
+@@ -1665,6 +1740,36 @@
+ 			nchanges--;
+ 		}
+ 		if (error == 0) {
++			/*
++			 * libdispatch waits for work with
++			 *   kevent_qos(fd, changelist, nchanges, eventlist, nevents, ...,
++			 *         flags = KEVENT_FLAG_WORKQ | 0x2)
++			 * and only makes progress when the call returns > 0 (cache static
++			 * 0x1a522cbf: "cmp r5, #0 / ble retry"). Returning 0 without
++			 * waiting made watchOS 3.0's Carousel spin on the syscall forever
++			 * (74% CPU, no UI). So the WORKQ path has to block until the
++			 * queue actually has an event, and hand it back to the caller.
++			 */
++			/* Only for the Carousel for now: launchd/fud use the very same
++			 * call, and a blocking wait there could freeze the whole boot
++			 * (this kernel has no knote_trigger path at all). */
++			if (nevents > 0 && noutputs == 0 &&
++			    p->p_comm && strncmp(p->p_comm, "Carousel", 8) == 0) {
++				int is_mgr = 0;
++				int n = n31_wq_kq_wait_one(p, ueventlist, data_out,
++						avail32, &is_mgr);
++				if (n > 0) {
++					noutputs = n;
++				} else if (n < 0) {
++					error = EINTR;
++				}
++				if (p->p_comm && strncmp(p->p_comm, "Carousel", 8) == 0 && n31_wq_wait_logs < 24) {
++					n31_wq_wait_logs++;
++					printf("N31-WQWAIT p%d t%x n=%d is_mgr=%d err=%d\n",
++					       p->p_pid, (unsigned)thread_tid(current_thread()),
++					       n, is_mgr, error);
++				}
++			}
+ 			n31_workqueue_ensure_kevent_thread(p);
+ 			*retval = noutputs;
+ 		}
+@@ -1878,6 +1983,13 @@
+ 	struct fileproc *fp = NULL;
+ 	struct knote *kn = NULL;
+ 	int error = 0;
++#if defined(BOARD_CONFIG_S5L8740_N31)
++	const int request_vanish = n31_armv7k_syscall_abi() &&
++	    (kev->flags & N31_EV_VANISHED);
++	if (request_vanish && (kev->flags & (EV_ADD | EV_DISPATCH | 0x0100U)) !=
++	    (EV_ADD | EV_DISPATCH | 0x0100U))
++		return EINVAL;
++#endif
+ 
+ 	if (kev->filter < 0) {
+ 		if (kev->filter + EVFILT_SYSCOUNT < 0)
+@@ -1962,6 +2074,14 @@
+ 			kn->kn_kevent = *kev;
+ 			kn->kn_inuse = 1;  /* for f_attach() */
+ 			kn->kn_status = KN_ATTACHING;
++#if defined(BOARD_CONFIG_S5L8740_N31)
++			if (request_vanish) {
++				/* Registration requests must not mark live events as vanished. */
++				kn->kn_flags &= ~N31_EV_VANISHED;
++				if (kev->filter == EVFILT_MACHPORT)
++					kn->kn_status |= N31_KN_REQVANISH;
++			}
++#endif
+ 
+ 			/* before anyone can find it */
+ 			if (kev->flags & EV_DISABLE)
+--- a/xnu/bsd/dev/arm/unix_syscalls.c
++++ b/xnu/bsd/dev/arm/unix_syscalls.c
+@@ -77,6 +77,7 @@
+ #include <sys/proc_internal.h>
+ #include <sys/user.h>
+ #include <sys/sysproto.h>
++#include <sys/syscall.h>
+ #include <sys/sysent.h>
+ #include <sys/ucontext.h>
+ #include <sys/wait.h>
+@@ -151,6 +152,23 @@
+             cnt++;
+     }
+     return cnt;
++}
++
++/* watchOS 3.0 (iOS 10) libdispatch uses two different ulock_wait flavours:
++ *   op=0x1            -> "wait while *addr == val" (notifyd/backboardd sequence words)
++ *   op=0x1010002      -> "wait until *addr == val" (dispatch continuation/state words)
++ * The old implementation applied the first rule to both, so the Carousel's dispatch
++ * continuations never blocked and the app spun instead of making progress.
++ * n31_ulock_cmp=1 selects the second rule for the 0x1010002 family (bit 0x01000000). */
++static int
++n31_ulock_cmp_mode(void)
++{
++    static int cached = -1;
++    if (cached < 0) {
++        int v = 0;
++        cached = PE_parse_boot_argn("n31_ulock_cmp", &v, sizeof(v)) ? (v != 0) : 0;
++    }
++    return cached;
+ }
+ 
+ static int
+@@ -173,7 +191,10 @@
+         err = EFAULT;
+         goto out;
+     }
+-    if (cur == val) {
++    int is_cmp = (op & N31_ULF_NO_ERRNO) ? 1 : 0;
++    int wait_for_equal = is_cmp ? n31_ulock_cmp_mode() : 0;
++    int should_wait = wait_for_equal ? (cur != val) : (cur == val);
++    if (should_wait) {
+         struct n31_ulock_waiter w;
+         struct n31_ulock_waiter **pp;
+         wait_result_t wr;
+@@ -394,6 +415,47 @@
+ }
+ 
+ 
++#if defined(BOARD_CONFIG_S5L8740_N31)
++static int
++n31_armv7k_psynch_cv(unsigned int code, const arm_saved_state_t *state,
++                     uint32_t *arguments)
++{
++    const uint32_t *regs = state->r;
++    uint32_t stack[5];
++    size_t stack_size = code == SYS_psynch_cvbroad ? 16 : sizeof(stack);
++
++    /* The libsyscall stub saves r4,r5,r6,r8 before loading argument
++     * words 4..7. Remaining words begin at the original SP + 16. */
++    int error = copyin((user_addr_t)state->sp + 32, stack, stack_size);
++    if (error)
++        return error;
++
++    /* Skip r1 padding before cvlsgen and pack the remaining words
++     * into the existing 32-bit syscall structures. */
++    arguments[1] = regs[2];
++    arguments[2] = regs[3];
++    arguments[3] = regs[4];
++    arguments[4] = regs[5];
++    arguments[5] = regs[6];
++    switch (code) {
++    case SYS_psynch_cvbroad:
++        arguments[6] = regs[8];
++        memcpy(arguments + 7, stack, stack_size);
++        break;
++    case SYS_psynch_cvsignal:
++        /* r8 is padding before the two 64-bit values on the stack. */
++        memcpy(arguments + 6, stack, stack_size);
++        break;
++    case SYS_psynch_cvwait:
++        arguments[6] = regs[8];
++        arguments[7] = stack[0]; /* flags */
++        memcpy(arguments + 8, stack + 2, 3 * sizeof(uint32_t));
++        break;
++    }
++    return 0;
++}
++#endif
++
+ /* Scoped legacy event-queue compatibility: a real kqueue and CLOEXEC,
+  * intentionally without fd-guard enforcement, as in the accepted QEMU path. */
+ static int
+@@ -444,6 +506,39 @@
+  *
+  * Outputs:	none
+  */
++#if defined(BOARD_CONFIG_S5L8740_N31)
++/*
++ * Walk the userland call chain of the thread that just made a syscall.
++ *
++ * The userland (watchOS 3.0 libdispatch) runs on ARMv7k Thumb-2 and keeps a frame
++ * pointer chain (r7): [r7] is the caller's frame pointer, [r7+4] is the return
++ * address. lr still holds the return address into the caller of the syscall stub,
++ * so the chain is: lr, then [r7+4], then [r7+4] of the next frame, ...
++ */
++static void
++n31_sr_user_chain(arm_saved_state_t *state)
++{
++	unsigned int fp = state->r[7];
++	int i;
++
++	printf("N31-SR chain lr=%x:", (unsigned)state->lr);
++	if (state->lr)
++		printf(" %x", (unsigned)state->lr);
++	for (i = 0; i < 10 && fp != 0; i++) {
++		unsigned int ret = 0, nfp = 0;
++		if (copyin((user_addr_t)(fp + 4), (caddr_t)&ret, sizeof(ret)) != 0)
++			break;
++		printf(" %x", ret);
++		if (copyin((user_addr_t)fp, (caddr_t)&nfp, sizeof(nfp)) != 0)
++			break;
++		if (nfp <= fp || (nfp - fp) > 0x40000)
++			break;
++		fp = nfp;
++	}
++	printf("\n");
++}
++#endif
++
+ void unix_syscall(arm_saved_state_t * state)
+ {
+     thread_t thread;
+@@ -533,12 +628,167 @@
+         }
+     }
+ 
++#if defined(BOARD_CONFIG_S5L8740_N31)
++    if (!shift_args && n31_armv7k_syscall_abi() && code == SYS_mmap) {
++        /* __mmap loads fd, padding, and off_t into r4, r5, r6:r8. */
++        uint64_t offset = ((uint64_t)state->r[8] << 32) | state->r[6];
++        memcpy((char *)uthread->uu_arg + offsetof(struct mmap_args, pos),
++               &offset, sizeof(offset));
++    }
++    if (!shift_args && n31_armv7k_syscall_abi() &&
++        (code == SYS_pread || code == SYS_pread_nocancel ||
++         code == SYS_pwrite || code == SYS_pwrite_nocancel)) {
++        /* The armv7k ARM stubs load the aligned off_t into r4:r5.
++         * Copy it to the kernel argument structure, skipping r3. */
++        uint64_t offset = ((uint64_t)state->r[5] << 32) | state->r[4];
++        _Static_assert(offsetof(struct pread_args, offset) ==
++                       offsetof(struct pread_nocancel_args, offset) &&
++                       offsetof(struct pread_args, offset) ==
++                       offsetof(struct pwrite_args, offset) &&
++                       offsetof(struct pread_args, offset) ==
++                       offsetof(struct pwrite_nocancel_args, offset),
++                       "positional I/O argument layouts differ");
++        memcpy((char *)uthread->uu_arg + offsetof(struct pread_args, offset),
++               &offset, sizeof(offset));
++    }
++    if (!shift_args && n31_armv7k_syscall_abi()) {
++        /* These stubs leave a register gap before off_t in r2:r3. */
++        uint64_t offset = ((uint64_t)state->r[3] << 32) | state->r[2];
++        char *arguments = (char *)uthread->uu_arg;
++        switch (code) {
++        case SYS_psynch_mutexwait:
++        case SYS_psynch_mutexdrop:
++            /* r3 is padding before the 64-bit owner ID. */
++            uthread->uu_arg[3] = state->r[4];
++            uthread->uu_arg[4] = state->r[5];
++            uthread->uu_arg[5] = state->r[6];
++            break;
++        case SYS_ftruncate:
++            memcpy(arguments + offsetof(struct ftruncate_args, length),
++                   &offset, sizeof(offset));
++            break;
++        case SYS_truncate:
++            memcpy(arguments + offsetof(struct truncate_args, length),
++                   &offset, sizeof(offset));
++            break;
++        case SYS_lseek: {
++            int whence = (int)state->r[4];
++            memcpy(arguments + offsetof(struct lseek_args, offset),
++                   &offset, sizeof(offset));
++            memcpy(arguments + offsetof(struct lseek_args, whence),
++                   &whence, sizeof(whence));
++            break;
++        }
++        }
++    }
++#endif
++#if defined(BOARD_CONFIG_S5L8740_N31)
++    /* n31_sctrace=1: trace every BSD syscall of the first few processes (launchd diagnosis). */
++    {
++        static int n31_sc_enabled = -1;
++        static unsigned int n31_sc_count[9];
++        if (n31_sc_enabled < 0) {
++            int v = 0;
++            n31_sc_enabled = PE_parse_boot_argn("n31_sctrace", &v, sizeof(v)) ? v : 0;
++        }
++        int n31_slot = n31_sctrace_slot(p);
++        if (n31_sc_enabled > 0 && n31_slot > 0 &&
++            n31_sc_count[n31_slot] < (unsigned int)n31_sc_enabled) {
++            unsigned int tid = (unsigned int)thread_tid(thread);
++            unsigned int idx = ++n31_sc_count[n31_slot];
++            if (code == 336) {
++                uint32_t sw2[8]; unsigned wi;
++                for (wi = 0; wi < 8; wi++)
++                    (void)copyin((user_addr_t)(state->sp + 4U * wi), &sw2[wi], sizeof(uint32_t));
++                printf("N31 PIARGS sp=%x r8=%x r9=%x r10=%x stack=%x,%x,%x,%x,%x,%x,%x,%x\n",
++                       (unsigned)state->sp, (unsigned)state->r[8], (unsigned)state->r[9],
++                       (unsigned)state->r[10], sw2[0], sw2[1], sw2[2], sw2[3],
++                       sw2[4], sw2[5], sw2[6], sw2[7]);
++            }
++            if (code == 336)
++                printf("N31 PIARGS r0=%x r1=%x r2=%x r3=%x r4=%x r5=%x r6=%x r7=%x lr=%x\n",
++                       (unsigned)state->r[0], (unsigned)state->r[1], (unsigned)state->r[2],
++                       (unsigned)state->r[3], (unsigned)state->r[4], (unsigned)state->r[5],
++                       (unsigned)state->r[6], (unsigned)state->r[7], (unsigned)state->lr);
++            printf("N31-SC %u p%d t%x %u %s a=%x,%x,%x,%x", idx, p->p_pid, tid, code,
++                   syscallnames[code >= NUM_SYSENT ? 63 : code],
++                   (unsigned)uthread->uu_arg[0], (unsigned)uthread->uu_arg[1],
++                   (unsigned)uthread->uu_arg[2], (unsigned)uthread->uu_arg[3]);
++            /* path-taking calls: also print the user path string */
++            if (code == 5 || code == 338 || code == 33 || code == 398 || code == 423 ||
++                code == 58 || code == 340 || code == 341 || code == 220 || code == 221) {
++                char n31_path[160];
++                size_t n31_plen = 0;
++                n31_path[0] = '\0';
++                (void)copyinstr((user_addr_t)uthread->uu_arg[0], n31_path, sizeof(n31_path) - 1, &n31_plen);
++                n31_path[sizeof(n31_path) - 1] = '\0';
++                printf(" path=%s", n31_path);
++            }
++            printf("\n");
++        }
++        /* n31_ustack=<secs>: once the system has been up <secs> seconds, dump the
++         * user stack (Thumb return-address candidates) of every thread of the
++         * traced process the first time it enters a syscall. */
++        static int n31_ustack_after = -1;
++        if (n31_ustack_after < 0) {
++            int v = 0;
++            n31_ustack_after = PE_parse_boot_argn("n31_ustack", &v, sizeof(v)) ? v : 0;
++        }
++        if (n31_ustack_after > 0 && n31_slot > 0) {
++            unsigned tid = (unsigned)thread_tid(thread);
++            static unsigned n31_us_tids[96];
++            static unsigned long long n31_us_last[96][8];
++            unsigned slot_i;
++            for (slot_i = 0; slot_i < 96 && n31_us_tids[slot_i] && n31_us_tids[slot_i] != tid; slot_i++) {}
++            if (slot_i < 96) {
++                clock_sec_t secs = 0;
++                clock_usec_t usecs = 0;
++                uint32_t words[160];
++                unsigned n = 0, k;
++                n31_us_tids[slot_i] = tid;
++                clock_get_system_microtime(&secs, &usecs);
++                /* from <secs> uptime: one sample per thread for each distinct
++                 * syscall number (so polling loops get a stack too) */
++                unsigned word = code >> 6, bit = code & 63U;   /* no shifts >= 64 (UB on ARM) */
++                if (secs < (clock_sec_t)n31_ustack_after || word >= 8 ||
++                    (n31_us_last[slot_i][word] & (1ULL << bit)))
++                    goto n31_ustack_out;
++                n31_us_last[slot_i][word] |= 1ULL << bit;
++                for (; n < 160; n++) {
++                    if (copyin((user_addr_t)(state->sp + 4U * n), &words[n], sizeof(words[n])) != 0)
++                        break;
++                }
++                printf("N31-USTACK p%d(%s) t%x %s pc=%x lr=%x sp=%x:", p->p_pid, p->p_comm, tid,
++                       syscallnames[code >= NUM_SYSENT ? 63 : code],
++                       (unsigned)state->pc, (unsigned)state->lr, (unsigned)state->sp);
++                for (k = 0; k < n; k++) {
++                    uint32_t w = words[k];
++                    /* code addresses (Thumb return addresses are odd) inside the
++                     * dyld cache / app text */
++                    if (w >= 0x1fe00000U && w < 0x34000000U)
++                        printf(" +%u:%x%s", k, w, (w & 1U) ? "" : "(e)");
++                }
++                printf("\n");
++            }
++n31_ustack_out: ;
++        }
++    }
++#endif
++#if defined(BOARD_CONFIG_S5L8740_N31)
++extern int n31_sctrace_slot(proc_t p);
++#endif
+ #if IOS7_COMPAT_PLATFORM
+     int lab_psynch_argument_error = 0;
+     if (!shift_args && (code == 303 || code == 304 || code == 305) &&
+         ios7_compat_vmabi_enabled()) {
+-        lab_psynch_argument_error = ios7lab_psynch_stack_tail((uint32_t)code,
+-            state->sp, (uint32_t *)uthread->uu_arg, (unsigned)callp->sy_narg);
++#if defined(BOARD_CONFIG_S5L8740_N31)
++        if (n31_armv7k_syscall_abi())
++            lab_psynch_argument_error = n31_armv7k_psynch_cv(code, state,
++                (uint32_t *)uthread->uu_arg);
++        else
++#endif
++            lab_psynch_argument_error = ios7lab_psynch_stack_tail((uint32_t)code,
++                state->sp, (uint32_t *)uthread->uu_arg, (unsigned)callp->sy_narg);
+     }
+ #endif
+ 
+@@ -812,6 +1062,16 @@
+                                     state->r[first + 2],
+                                     state->r[first + 4],
+                                     &uthread->uu_rval[0]);
++        {
++            extern int n31_debug_enabled(void);
++            static unsigned int n31_ulock_logs = 0;
++            if (n31_debug_enabled() && n31_ulock_logs++ < 256)
++                printf("N31 ULOCKW pid=%d(%s) op=0x%x addr=0x%x val=0x%x tmo=%u -> err=%d rval=0x%x shift=%u\n",
++                       p->p_pid, p->p_comm, state->r[first],
++                       (unsigned)state->r[first + 1], state->r[first + 2],
++                       (unsigned)state->r[first + 4], error,
++                       (unsigned)uthread->uu_rval[0], shift_args);
++        }
+     } else if (code == 516 && ios7_compat_vmabi_enabled()) {
+         /* iOS 10+: __ulock_wake(op, addr, wake_val_lo, wake_val_hi) */
+         unsigned int first = shift_args ? 1 : 0;
+@@ -823,6 +1083,13 @@
+         unsigned int first = shift_args ? 1 : 0;
+         int tpid = (int)state->r[first];
+         proc_t tp = proc_find(tpid);
++        {
++            extern int n31_debug_enabled(void);
++            if (n31_debug_enabled())
++                printf("N31 TERMPAYLOAD: caller pid=%d(%s) target pid=%d(%s) ns=0x%x code=0x%x/%x shift=%u\n",
++                       p->p_pid, p->p_comm, tpid, tp ? tp->p_comm : "?",
++                       state->r[first + 1], state->r[first + 2], state->r[first + 3], shift_args);
++        }
+         if (tp) {
+             psignal(tp, SIGKILL);
+             proc_rele(tp);
+@@ -837,13 +1104,61 @@
+         char rbuf[160];
+         size_t rlen = 0;
+         rbuf[0] = '\0';
+-        if (state->r[first + 5])
++        if (ios7_compat_ios_ver() >= 10 && !shift_args && state->r[6])
++            (void)copyinstr((user_addr_t)state->r[6], rbuf, sizeof(rbuf), &rlen);
++        if (!rbuf[0] && state->r[first + 5])
+             (void)copyinstr((user_addr_t)state->r[first + 5], rbuf, sizeof(rbuf), &rlen);
+         if (!rbuf[0] && state->r[first + 4])
+             (void)copyinstr((user_addr_t)state->r[first + 4], rbuf, sizeof(rbuf), &rlen);
+-        printf("N31 abort_with_payload pid=%d(%s) ns=%u code=0x%x/%x r4=0x%x r5=0x%x lr=0x%x reason=%s\n",
++        printf("N31 abort_with_payload pid=%d(%s) ns=%u code=0x%x/%x a3=0x%x a4=0x%x a5=0x%x a6=0x%x lr=0x%x reason=%s\n",
+                p->p_pid, p->p_comm, state->r[first], state->r[first + 1], state->r[first + 2],
+-               state->r[first + 4], state->r[first + 5], state->lr, rbuf);
++               state->r[first + 3], state->r[first + 4], state->r[first + 5],
++               state->r[first + 6], state->lr, rbuf);
++        {
++            /* arg3 is payload (often a message string); show a printable prefix. */
++            char pbuf[96];
++            size_t plen = 0;
++            if (state->r[first + 3] > 0x1000U) {
++                pbuf[0] = '\0';
++                if (copyinstr((user_addr_t)state->r[first + 3], pbuf, sizeof(pbuf), &plen) == 0 &&
++                    pbuf[0] >= 0x20 && pbuf[0] < 0x7f)
++                    printf("N31 abort payload3=\"%s\"\n", pbuf);
++            }
++        }
++        {
++            /* Dump the caller stack so the abort site can be resolved against the cache. */
++            uint32_t sw[128];
++            unsigned sn = 0, sk;
++            for (; sn < 128; sn++)
++                if (copyin((user_addr_t)(state->sp + 4U * sn), &sw[sn], sizeof(sw[sn])) != 0)
++                    break;
++            {
++                /* Walk the ARM frame-pointer chain: at r7 the prologue saved
++                 * {old r7, lr}; this names the abort caller even when the direct
++                 * return address is not in the first stack words. */
++                uint32_t fpp = state->r[7];
++                unsigned fi;
++                printf("N31 abort frames r7=%x:", (unsigned)fpp);
++                for (fi = 0; fi < 20 && fpp >= 0x1000U && fpp < 0x3ff00000U; fi++) {
++                    uint32_t save_fp = 0, save_lr = 0;
++                    if (copyin((user_addr_t)fpp, &save_fp, sizeof(save_fp)) != 0 ||
++                        copyin((user_addr_t)(fpp + 4), &save_lr, sizeof(save_lr)) != 0)
++                        break;
++                    printf(" f%u=%x", fi, save_lr);
++                    if (save_fp <= fpp)
++                        break;
++                    fpp = save_fp;
++                }
++                printf("\n");
++            }
++            printf("N31 abort stack pc=%x sp=%x:", (unsigned)state->pc, (unsigned)state->sp);
++            for (sk = 0; sk < sn; sk++) {
++                uint32_t w = sw[sk];
++                if (w >= 0x1a000000U && w < 0x34000000U)
++                    printf(" +%u:%x%s", sk, w, (w & 1U) ? "" : "(e)");
++            }
++            printf("\n");
++        }
+         psignal(p, SIGABRT);
+         error = 0;
+         uthread->uu_rval[0] = 0;
+@@ -859,6 +1174,24 @@
+                p->p_comm, p->p_pid, code, state->r[first], state->r[first + 1], state->lr);
+         error = ENOSYS;
+         uthread->uu_rval[0] = 0;
++    } else if (code == 336 && ios7_compat_vmabi_enabled() &&
++               (ios7_compat_ios_ver() >= 10 || n31_armv7k_syscall_abi())) {
++        /* iOS 10 armv7k/fat libsyscall passes proc_info() with the AAPCS 64-bit
++         * alignment: r3 = pad, r4:r5 = arg64, r6 = buffer, r8 = buffersize.
++         * The generic 32-bit marshaller reads arg as r3:r4, buffer as r5 and size
++         * as r6, which produced EFAULT for every proc_pidinfo() call (libxpc then
++         * aborts at launchd startup). Marshal it here instead. */
++        extern int proc_info_internal(int callnum, int pid, int flavor, uint64_t arg,
++                                      user_addr_t buffer, uint32_t buffersize, int32_t *retval);
++        unsigned int first = shift_args ? 1 : 0;
++        uint64_t a64 = ((uint64_t)state->r[first + 5] << 32) | (uint64_t)state->r[first + 4];
++        uint32_t bsize = state->r[8];
++        if (bsize == 0 || bsize > 0x10000)
++            bsize = 0x400;
++        error = proc_info_internal((int)state->r[first], (int)state->r[first + 1],
++                                   (int)state->r[first + 2], a64,
++                                   (user_addr_t)state->r[first + 6], bsize,
++                                   &uthread->uu_rval[0]);
+     } else if (code == 295) {
+         /* Legacy iOS 4.x/5.x shared_region_map_np(fd, count, mappings) -> map with slide=0 */
+         unsigned int first = shift_args ? 1 : 0;
+@@ -975,6 +1308,89 @@
+ #endif
+ #if defined(BOARD_CONFIG_S5L8740_N31)
+     {
++        extern int n31_sctrace_enabled(void);
++        static unsigned int n31_sc_count_total = 0;
++        if (n31_sctrace_enabled() && n31_sctrace_slot(p) > 0) {
++            /* Rate limit: printing every syscall floods the serial console and slows the
++             * boot down. Print on syscall-code change, plus every 512 repeats of the same
++             * code so a blocking loop still shows up (with its pc). */
++            static unsigned int n31_sc_last_code = 0xffffffffu;
++            static unsigned int n31_sc_same = 0;
++            {
++                unsigned int c = (unsigned int)code;
++                int n31_print = 0;
++                if (c != n31_sc_last_code) {
++                    n31_print = 1;
++                    n31_sc_last_code = c;
++                    n31_sc_same = 0;
++                } else if (++n31_sc_same >= 512) {
++                    n31_print = 1;
++                    n31_sc_same = 0;
++                }
++                if (!n31_print) goto n31_sc_skip;
++            }
++            printf("N31-SR p%d t%x %u e=%d r=%x,%x pc=%x a0=%x a1=%x\n", p->p_pid,
++                   (unsigned)thread_tid(thread), code, error,
++                   (unsigned)uthread->uu_rval[0], (unsigned)uthread->uu_rval[1],
++                   (unsigned)state->pc,
++                   (unsigned)uthread->uu_arg[0], (unsigned)uthread->uu_arg[1]);
++            /* The interesting syscalls for the watchOS 3.0 stall are the ones the
++             * stalled thread keeps making: print its userland call chain too. */
++            if (code == 374 || code == 92 || code == 515 || code == 368 || code == 478)
++                n31_sr_user_chain(state);
++n31_sc_skip:
++            /* launchd jobs have no stderr file: echo what they write to fd 1/2
++             * (abort reasons, assertion text) so the serial log shows them. */
++            if ((code == 4 || code == 397) && error == 0 && n31_sc_count_total < 96 &&
++                ((unsigned)uthread->uu_arg[0] == 1 || (unsigned)uthread->uu_arg[0] == 2)) {
++                char n31_msg[208];
++                size_t n31_len = 0, n31_i;
++                unsigned n31_n = (unsigned)uthread->uu_rval[0];
++                if (n31_n > sizeof(n31_msg) - 1)
++                    n31_n = sizeof(n31_msg) - 1;
++                if (copyin((user_addr_t)uthread->uu_arg[1], n31_msg, n31_n) == 0) {
++                    n31_sc_count_total++;
++                    for (n31_i = 0; n31_i < n31_n; n31_i++)
++                        if (n31_msg[n31_i] != '\n' && (unsigned char)n31_msg[n31_i] < 0x20U)
++                            n31_msg[n31_i] = '.';
++                    n31_msg[n31_n] = '\0';
++                    n31_len = 0;
++                    printf("N31-W p%d fd=%u: %s\n", p->p_pid,
++                           (unsigned)uthread->uu_arg[0], n31_msg);
++                }
++            }
++        }
++    }
++#endif
++#if defined(BOARD_CONFIG_S5L8740_N31)
++    {
++        /* Echo the Carousel's stdout/stderr. watchOS 3.0's Carousel never creates its app
++         * delegate, and its own log lines are the only direct evidence of where the startup
++         * stalls ("Device setup is not yet complete.", "Went from on-wrist to off-wrist.", ...).
++         * The process has no console, so the messages would otherwise be lost. */
++        static unsigned int n31_car_out = 0;
++        if (n31_car_out < 160 && (code == 4 || code == 397) && error == 0 &&
++            ((unsigned)uthread->uu_arg[0] == 1 || (unsigned)uthread->uu_arg[0] == 2) &&
++            p->p_comm && strncmp(p->p_comm, "Carousel", 8) == 0) {
++            char n31_msg[256];
++            size_t n31_i;
++            unsigned n31_n = (unsigned)uthread->uu_rval[0];
++            if (n31_n > sizeof(n31_msg) - 1)
++                n31_n = sizeof(n31_msg) - 1;
++            if (copyin((user_addr_t)uthread->uu_arg[1], n31_msg, n31_n) == 0) {
++                n31_car_out++;
++                for (n31_i = 0; n31_i < n31_n; n31_i++)
++                    if (n31_msg[n31_i] != '\n' && (unsigned char)n31_msg[n31_i] < 0x20U)
++                        n31_msg[n31_i] = '.';
++                n31_msg[n31_n] = '\0';
++                printf("N31-CAR p%d fd=%u: %s\n", p->p_pid,
++                       (unsigned)uthread->uu_arg[0], n31_msg);
++            }
++        }
++    }
++#endif
++#if defined(BOARD_CONFIG_S5L8740_N31)
++    {
+         extern int n31_debug_enabled(void);
+         if (n31_debug_enabled() && code != 274 &&
+             ((error == ENOSYS) ||
+--- a/xnu/bsd/kern/pthread_synch.c
++++ b/xnu/bsd/kern/pthread_synch.c
+@@ -125,6 +125,9 @@
+ extern kern_return_t semaphore_signal_internal_trap(mach_port_name_t);
+ 
+ extern void workqueue_thread_yielded(void);
++#if defined(BOARD_CONFIG_S5L8740_N31)
++extern int n31_wq_pthread80(void);
++#endif
+ 
+ #if defined(__i386__) || defined(__x86_64__)
+ extern boolean_t is_useraddr64_canonical(uint64_t addr64);
+@@ -1292,6 +1295,18 @@
+ int
+ workq_kernreturn(struct proc *p, struct workq_kernreturn_args  *uap, __unused int32_t *retval)
+ {
++#if defined(BOARD_CONFIG_S5L8740_N31)
++	{
++		extern int n31_sctrace_enabled(void);
++		extern int n31_sctrace_slot(proc_t p);
++		if (n31_sctrace_enabled() && n31_sctrace_slot(p) > 0) {
++			printf("N31-WQ p%d t%x workq_kernreturn opt=%x item=%x prio=%x aff=%x\n",
++			       p->p_pid, (unsigned)thread_tid(current_thread()),
++			       (unsigned)uap->options, (unsigned)uap->item,
++			       (unsigned)uap->prio, (unsigned)uap->affinity);
++		}
++	}
++#endif
+         struct workqueue *wq;
+ 	int error	= 0;
+ 
+@@ -1382,6 +1397,20 @@
+ 					while (bit < 5 && !(qmask & (1U << bit)))
+ 						bit++;
+ 					priority = bit;
++					/*
++					 * n31_wq_p80=1: libpthread-80 (iOS 8.0 / watchOS 1.0, 12S12130e)
++					 * decodes the worker flags {9,0x11,0x15,0x19} back to
++					 * {0x1ff,0x2ff,0x4ff,0x8ff}. A request coded (1<<(3-bit))<<8
++					 * must therefore start a worker flagged ios8_qos_pri[bit+1],
++					 * not ios8_qos_pri[bit] (which lands one root-queue level
++					 * too low, so the worker finds nothing and exits).
++					 */
++					if (n31_wq_pthread80()) {
++						if (bit < 5)
++							priority = bit + 1;
++						else
++							priority = 5;
++					}
+ 				} else if (qlow == 5U) {
+ 					priority = 0;
+ 				} else if (qlow == 9U) {
+@@ -1482,8 +1511,35 @@
+ 			struct uthread *uth = get_bsdthread_info(th);
+ 			struct threadlist *tl = uth ? uth->uu_threadlist : NULL;
+ 
+-			if (uap->item != 0 && uap->affinity > 0)
++			if (uap->item != 0 && uap->affinity > 0) {
++#if defined(BOARD_CONFIG_S5L8740_N31)
++				/* watchOS 3.0 uses this op differently from 2.1: is \"item\" a
++				 * changelist address or something else?  Print what can actually
++				 * be copied out of it, and where the thread's stack is, so the
++				 * two interpretations can be told apart. */
++				{
++					struct proc *cp = current_proc();
++					static unsigned int n31_keret_logs = 0;
++					if (cp->p_comm && strncmp(cp->p_comm, "Carousel", 8) == 0 &&
++					    n31_keret_logs < 16) {
++						uint32_t hdr[4] = {0, 0, 0, 0};
++						int cerr = copyin((user_addr_t)uap->item,
++						    (caddr_t)hdr, sizeof(hdr));
++						unsigned long long ident = ((unsigned long long)hdr[1] << 32) | hdr[0];
++						n31_keret_logs++;
++						printf("N31-KERET p%d t%x item=%x aff=%x stack=%x+%x copyin=%d ident=%llx filter=%d flags=%x qos=%x\n",
++						       cp->p_pid, (unsigned)thread_tid(current_thread()),
++						       (unsigned)uap->item, (unsigned)uap->affinity,
++						       tl ? (unsigned)tl->th_stackaddr : 0,
++						       tl ? (unsigned)tl->th_stacksize : 0,
++						       cerr, ident,
++						       (int)(hdr[2] & 0xffff), (unsigned)((hdr[2] >> 16) & 0xffff),
++						       hdr[3]);
++					}
++				}
++#endif
+ 				(void)n31_wq_kq_apply_changes(p, uap->item, uap->affinity);
++			}
+ 
+ 			if (tl != NULL && tl->th_kevent_loop) {
+ 				struct workqueue *kwq = tl->th_workq;
+@@ -1548,7 +1604,18 @@
+ 			error = EINVAL;
+ 			break;
+ 	}
+-	return (error);
++#if defined(BOARD_CONFIG_S5L8740_N31)
++	{
++		extern int n31_sctrace_enabled(void);
++		extern int n31_sctrace_slot(proc_t p);
++		if (n31_sctrace_enabled() && n31_sctrace_slot(p) > 0) {
++			printf("N31-WQR p%d t%x workq_kernreturn -> e=%d r=%x\n", p->p_pid,
++			       (unsigned)thread_tid(current_thread()), error,
++			       (unsigned)(*retval));
++		}
++	}
++#endif
++		return (error);
+ }
+ 
+ /*
+@@ -2856,3 +2923,46 @@
+ 	psynch_zoneinit();
+ #endif /* PSYNCH */
+ }
++
++#if defined(BOARD_CONFIG_S5L8740_N31)
++#include <pexpert/pexpert.h>
++int n31_sctrace_enabled(void)
++{
++	static int cached = -1;
++	if (cached < 0) {
++		int v = 0;
++		cached = PE_parse_boot_argn("n31_sctrace", &v, sizeof(v)) ? (v != 0) : 0;
++	}
++	return cached;
++}
++
++/* Trace slot for a process: 1..7 for the first processes, 8 for the process
++ * named by the n31_scname=<comm> boot-arg (e.g. n31_scname=SwitchBoard). */
++int n31_sctrace_slot(proc_t p)
++{
++	static int name_inited = 0;
++	static char name[MAXCOMLEN + 1];
++
++	if (!name_inited) {
++		name_inited = 1;
++		if (!PE_parse_boot_argn("n31_scname", name, sizeof(name)))
++			name[0] = 0;
++	}
++	if (name[0])
++		return strncmp(p->p_comm, name, sizeof(p->p_comm)) == 0 ? 8 : 0;
++	return (p->p_pid > 0 && p->p_pid < 8) ? p->p_pid : 0;
++}
++#endif
++
++#if defined(BOARD_CONFIG_S5L8740_N31)
++/* libpthread-80 worker-flag decoding (iOS 8.0 era userland such as watchOS 1.0). */
++int n31_wq_pthread80(void)
++{
++	static int cached = -1;
++	if (cached < 0) {
++		int v = 0;
++		cached = PE_parse_boot_argn("n31_wq_p80", &v, sizeof(v)) ? (v != 0) : 0;
++	}
++	return cached;
++}
++#endif

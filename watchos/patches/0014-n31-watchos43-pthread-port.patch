@@ -1,0 +1,56 @@
+Subject: [PATCH] N31: store the mach thread port at pthread+0xbc
+
+WHAT THIS IS
+------------
+Applies after 0007 through 0013. Behaviour for ios_ver >= 10 only.
+
+BEHAVIOUR (ios_ver >= 10)
+  bsdthread_create writes the new thread's mach port name into the user
+  pthread object at offset 0xbc before the thread runs.
+  libpthread-301 __pthread_start traps (thumb udf) when that word is 0 or
+  -1. The workqueue entry fills it from r1; the bsdthread_create entry
+  does not. ios_ver < 10 does not write the word.
+
+DIAGNOSTIC
+  N31 pthread port pid=... pthread=... port=... err=...
+  at most 8 times.
+
+--- a/xnu/bsd/kern/pthread_synch.c
++++ b/xnu/bsd/kern/pthread_synch.c
+@@ -64,6 +64,7 @@
+ #include <sys/sysproto.h>
+ #include <sys/pthread_internal.h>
+ #if defined(BOARD_CONFIG_S5L8740_N31)
++#include <arm/ios7_compat.h>
+ #include <sys/eventvar.h>
+ static int n31_wq_kevent_wait_loop(struct proc *p, struct workqueue *wq,
+     user_addr_t ev_uaddr, user_addr_t data_uaddr, int *out_is_mgr, int allow_retire);
+@@ -383,6 +384,28 @@
+ 		ts->r[3] = (uint32_t)user_funcarg;
+ 		ts->r[4] = (uint32_t)user_stacksize;
+ 		ts->r[5] = (uint32_t)uap->flags;
++#if defined(BOARD_CONFIG_S5L8740_N31)
++		/*
++		 * BEHAVIOUR, ios_ver >= 10.
++		 * libpthread-301 __pthread_start traps if pthread+0xbc is 0 or -1.
++		 * The workqueue entry stores the mach thread port there itself.
++		 * The bsdthread_create entry does not, and the port is only in r1.
++		 * Write it before the new thread runs. ios_ver < 10 is unchanged.
++		 */
++		if (th_pthread != 0) {
++			if (ios7_compat_ios_ver() >= 10) {
++				uint32_t n31_port = (uint32_t)th_thport;
++				int n31_cerr = copyout(&n31_port,
++				    (user_addr_t)(th_pthread + 0xbc), sizeof(n31_port));
++				static int n31_pth_logs;
++				if (n31_pth_logs < 8) {
++					n31_pth_logs++;
++					printf("N31 pthread port pid=%d pthread=0x%x port=0x%x err=%d\n",
++					    p->p_pid, (unsigned)th_pthread, n31_port, n31_cerr);
++				}
++			}
++		}
++#endif
+ #if BOARD_CONFIG_ARMPBA8
+         {
+             static unsigned int lab_thread_logs = 0;

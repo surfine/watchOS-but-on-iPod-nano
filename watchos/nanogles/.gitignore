@@ -1,0 +1,3 @@
+# Build outputs for the NanoGLES host harness (never committed).
+host/build/
+host/spike/gles_spike

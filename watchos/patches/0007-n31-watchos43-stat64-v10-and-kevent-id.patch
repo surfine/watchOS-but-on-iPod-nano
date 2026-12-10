@@ -1,0 +1,384 @@
+Subject: [PATCH] N31: watchOS 4.3.2 stat64 v10 user-ABI layout + syscall 375 (kevent_id) stub
+
+WHAT THIS IS
+------------
+Two changes that together get watchOS 4.3.2 (15U70) past the two hard blockers
+measured on the bench (run w43t / w43u / w44c):
+
+ 1) 32-bit user-visible stat64 layout (the ROOT CAUSE of the shared-cache failure)
+
+    dyld 4.3.2 validates the shared cache in preflightCacheFile() and reads the
+    cache file length from the stat buffer at OFFSET 64:
+
+        add  r1, sp, #0x48      ; stat buffer = sp+0x48
+        bl   dyld::my_stat
+        ldr  r4, [sp, #0x88]    ; = statbuf+0x40, 32-bit load -> the file length
+
+    Apple's armv7k user ABI (watchOS 3.x/4.x = iOS 10/11) aligns 64-bit struct
+    members to 8, so the user-visible struct stat is 112 bytes with st_size at
+    offset 64 (dyld even reserves exactly 0x70 bytes for it on the stack).
+    This kernel's clang armv7 target aligns 64-bit members to 4, and the tree's
+    struct user32_stat64 carries __attribute__((packed,aligned(4))), so the
+    kernel was handing out 108 bytes with st_size at offset 60 -> dyld read the
+    high half of st_size (0) -> the "code signature covers the whole file"
+    check failed -> the shared cache was abandoned ->
+    "Library not loaded: /usr/lib/libSystem.B.dylib" -> dyld::halt.
+
+    Fix: add struct user32_stat64_v10 (112 bytes, st_size@64) and pick the
+    layout at runtime from ios_ver (watchOS 2.x / iOS 9 keeps the old 108/60
+    layout byte-for-byte).  Bootarg n31_force_stat64_v10=1 forces the new one.
+
+    Measured effect (w43t/w43u, 4.3.2 image):
+      N31 STAT64v10 size=112 off_size=64 off_blocks=72 kernel_st_size=625590272
+      IOS7LAB cache mapping 0/1/2 ... + slide_info v2 OK
+      N31 shared_region_map_and_slide_np OK! slide=0x6748000
+      N31 AWP (abort_with_payload) count: 9274 -> 0
+      "Library not loaded: /usr/lib/libSystem.B.dylib": gone
+
+ 2) syscall 375 (kevent_id) - currently nosys() -> ENOSYS
+
+    watchOS 4.3.2's libdispatch calls kevent_id() and turns any error into
+    DISPATCH_CLIENT_CRASH("Unexpected error from kevent") -> udf trap ->
+    launchd dies in a crash loop.  libdispatch only tolerates ENOENT when the
+    flags carry KEVENT_FLAG_ERROR_EVENTS|KEVENT_FLAG_DYNAMIC_KQ_MUST_EXIST;
+    the measured flags are 0x403 (= WORKLOOP|ERROR_EVENTS|IMMEDIATE), i.e. no
+    MUST_EXIST, so the only answer that avoids the trap is success.
+
+    The argument layout (measured, see patch 0006) is
+        id=r0:r1 changelist=r2 nchanges=r3 eventlist=r4 nevents=r5
+        data_out=r6 data_available=sp+28 flags=sp+32
+
+    This patch answers success with no events delivered.  Measured effect
+    (w44c): EXC_BAD_INSTRUCTION count 134k -> 0; the remaining failure moves to
+    a stack overflow in libsystem_kernel.dylib (the dynamic/workloop kqueue
+    machinery is still missing).
+
+WHAT IT IS NOT
+--------------
+* Not a fix.  kevent_id is answered with a stub; the real upstream semantics
+  (per-process id -> dynamic kqueue table, KEVENT_FLAG_WORKLOOP delivery) are
+  still missing, and the new crash (stack overflow in libsystem_kernel) is a
+  consequence of that.
+* The 32-bit stat64 change touches a user-visible ABI.  It is byte-identical to
+  the current behaviour for ios_ver < 10 (watchOS 2.x), but the watchOS 2.1
+  regression must be re-run before this goes into the repo core.
+
+STATUS: diagnostic patch, NOT applied to the repo core.
+Applying it requires user approval and a rerun of the watchOS 2.1 regression.
+
+--- a/xnu/bsd/sys/stat.h
++++ b/xnu/bsd/sys/stat.h
+@@ -415,7 +415,42 @@
+ } __attribute__((packed,aligned(4)));
+ 
+ extern void munge_user64_stat64(struct stat64 *sbp, struct user64_stat64 *usbp);
++struct user32_stat64_v10 {
++	dev_t		st_dev;					/* [XSI] ID of device containing file */
++	mode_t		st_mode;				/* [XSI] Mode of file (see below) */
++	nlink_t		st_nlink;				/* [XSI] Number of hard links */
++	ino64_t		st_ino __attribute__((aligned(8)));					/* [XSI] File serial number */
++	uid_t		st_uid;					/* [XSI] User ID of the file */
++	gid_t		st_gid;					/* [XSI] Group ID of the file */
++	dev_t		st_rdev;				/* [XSI] Device ID */
++#ifndef _POSIX_C_SOURCE
++	struct user32_timespec st_atimespec;		/* time of last access */
++	struct user32_timespec st_mtimespec;		/* time of last data modification */
++	struct user32_timespec st_ctimespec;		/* time of last status change */
++	struct user32_timespec st_birthtimespec;	/* time of file creation(birth) */
++#else
++	user32_time_t	st_atime;				/* [XSI] Time of last access */
++	user32_long_t	st_atimensec;			/* nsec of last access */
++	user32_time_t	st_mtime;				/* [XSI] Last data modification time */
++	user32_long_t	st_mtimensec;			/* last data modification nsec */
++	user32_time_t	st_ctime;				/* [XSI] Time of last status change */
++	user32_long_t	st_ctimensec;			/* nsec of last status change */
++	user32_time_t	st_birthtime;			/*  File creation time(birth)  */
++	user32_long_t	st_birthtimensec;		/* nsec of File creation time */
++#endif
++	off_t		st_size __attribute__((aligned(8)));				/* [XSI] file size, in bytes */
++	blkcnt_t	st_blocks __attribute__((aligned(8)));				/* [XSI] blocks allocated for file */
++	blksize_t	st_blksize;				/* [XSI] optimal blocksize for I/O */
++	__uint32_t	st_flags;				/* user defined flags for file */
++	__uint32_t	st_gen;					/* file generation number */
++	__uint32_t	st_lspare;				/* RESERVED: DO NOT USE! */
++	__int64_t	st_qspare[2] __attribute__((aligned(8)));			/* RESERVED: DO NOT USE! */
++} __attribute__((aligned(8)));
++
++/* watchOS 3.x/4.x (iOS 10/11 era) armv7k user ABI layout: 112 bytes,
++ * st_size at offset 64 (see ios7_compat_stat64_v10_layout()). */
+ extern void munge_user32_stat64(struct stat64 *sbp, struct user32_stat64 *usbp);
++extern void munge_user32_stat64_v10(struct stat64 *sbp, struct user32_stat64_v10 *usbp);
+ 
+ #endif /* BSD_KERNEL_PRIVATE */
+ 
+--- a/xnu/bsd/vfs/vfs_syscalls.c
++++ b/xnu/bsd/vfs/vfs_syscalls.c
+@@ -4684,6 +4684,7 @@
+ 		struct user32_stat user32_sb;
+ 		struct user64_stat64 user64_sb64;
+ 		struct user32_stat64 user32_sb64;
++		struct user32_stat64_v10 user32_sb64_v10;
+ 	} dest;
+ 	caddr_t sbp;
+ 	int error, my_size;
+@@ -4738,9 +4739,38 @@
+ 			my_size = sizeof(dest.user64_sb64);
+ 			sbp = (caddr_t)&dest.user64_sb64;
+ 		} else {
+-			munge_user32_stat64(&source.sb64, &dest.user32_sb64); 
+-			my_size = sizeof(dest.user32_sb64);
+-			sbp = (caddr_t)&dest.user32_sb64;
++			/*
++			 * The 32-bit user-visible stat64 layout depends on the armv7k
++			 * user ABI of the OS being booted: watchOS 2.x (iOS 9) expects
++			 * 108 bytes with st_size at offset 60, watchOS 3.x/4.x (iOS
++			 * 10/11) expects 112 bytes with st_size at offset 64 (dyld
++			 * 4.3.2 reads the shared cache file length from statbuf+0x40).
++			 */
++			if (ios7_compat_stat64_v10_layout()) {
++				munge_user32_stat64_v10(&source.sb64, &dest.user32_sb64_v10);
++				my_size = sizeof(dest.user32_sb64_v10);
++				sbp = (caddr_t)&dest.user32_sb64_v10;
++				{
++					static int n31_stat64v10_dbg = 0;
++					if (!n31_stat64v10_dbg) {
++						int si;
++						n31_stat64v10_dbg = 1;
++						printf("N31 STAT64v10 size=%d off_size=%d off_blocks=%d kernel_st_size=%lld\n",
++							(int)sizeof(dest.user32_sb64_v10),
++							(int)__builtin_offsetof(struct user32_stat64_v10, st_size),
++							(int)__builtin_offsetof(struct user32_stat64_v10, st_blocks),
++							(long long)source.sb64.st_size);
++						printf("N31 STAT64v10 buf=");
++						for (si = 0; si < 112; si++)
++							printf("%02x", ((unsigned char *)&dest.user32_sb64_v10)[si]);
++						printf("\n");
++					}
++				}
++			} else {
++				munge_user32_stat64(&source.sb64, &dest.user32_sb64); 
++				my_size = sizeof(dest.user32_sb64);
++				sbp = (caddr_t)&dest.user32_sb64;
++			}
+ 		}
+ 		/*
+ 		 * Check if we raced (post lookup) against the last unlink of a file.
+@@ -9558,6 +9588,46 @@
+ }
+ 
+ void munge_user32_stat64(struct stat64 *sbp, struct user32_stat64 *usbp)
++{
++	bzero(usbp, sizeof(*usbp));
++
++	usbp->st_dev = sbp->st_dev;
++	usbp->st_ino = sbp->st_ino;
++	usbp->st_mode = sbp->st_mode;
++	usbp->st_nlink = sbp->st_nlink;
++	usbp->st_uid = sbp->st_uid;
++	usbp->st_gid = sbp->st_gid;
++	usbp->st_rdev = sbp->st_rdev;
++#ifndef _POSIX_C_SOURCE
++	usbp->st_atimespec.tv_sec = sbp->st_atimespec.tv_sec;
++	usbp->st_atimespec.tv_nsec = sbp->st_atimespec.tv_nsec;
++	usbp->st_mtimespec.tv_sec = sbp->st_mtimespec.tv_sec;
++	usbp->st_mtimespec.tv_nsec = sbp->st_mtimespec.tv_nsec;
++	usbp->st_ctimespec.tv_sec = sbp->st_ctimespec.tv_sec;
++	usbp->st_ctimespec.tv_nsec = sbp->st_ctimespec.tv_nsec;
++	usbp->st_birthtimespec.tv_sec = sbp->st_birthtimespec.tv_sec;
++	usbp->st_birthtimespec.tv_nsec = sbp->st_birthtimespec.tv_nsec;
++#else
++	usbp->st_atime = sbp->st_atime;
++	usbp->st_atimensec = sbp->st_atimensec;
++	usbp->st_mtime = sbp->st_mtime;
++	usbp->st_mtimensec = sbp->st_mtimensec;
++	usbp->st_ctime = sbp->st_ctime;
++	usbp->st_ctimensec = sbp->st_ctimensec;
++	usbp->st_birthtime = sbp->st_birthtime;
++	usbp->st_birthtimensec = sbp->st_birthtimensec;
++#endif
++	usbp->st_size = sbp->st_size;
++	usbp->st_blocks = sbp->st_blocks;
++	usbp->st_blksize = sbp->st_blksize;
++	usbp->st_flags = sbp->st_flags;
++	usbp->st_gen = sbp->st_gen;
++	usbp->st_lspare = sbp->st_lspare;
++	usbp->st_qspare[0] = sbp->st_qspare[0];
++	usbp->st_qspare[1] = sbp->st_qspare[1];
++}
++
++void munge_user32_stat64_v10(struct stat64 *sbp, struct user32_stat64_v10 *usbp)
+ {
+ 	bzero(usbp, sizeof(*usbp));
+ 
+--- a/xnu/bsd/kern/kern_descrip.c
++++ b/xnu/bsd/kern/kern_descrip.c
+@@ -2536,6 +2536,7 @@
+ 		struct user32_stat user32_sb;
+ 		struct user64_stat64 user64_sb64;
+ 		struct user32_stat64 user32_sb64;
++		struct user32_stat64_v10 user32_sb64_v10;
+ 	} dest;
+ 	int error, my_size;
+ 	int funnel_state;
+@@ -2614,6 +2615,10 @@
+ 				munge_user64_stat64(&source.sb64, &dest.user64_sb64); 
+ 				my_size = sizeof(dest.user64_sb64);
+ 				sbp = (caddr_t)&dest.user64_sb64;
++			} else if (ios7_compat_stat64_v10_layout()) {
++				munge_user32_stat64_v10(&source.sb64, &dest.user32_sb64_v10); 
++				my_size = sizeof(dest.user32_sb64_v10);
++				sbp = (caddr_t)&dest.user32_sb64_v10;
+ 			} else {
+ 				munge_user32_stat64(&source.sb64, &dest.user32_sb64); 
+ 				my_size = sizeof(dest.user32_sb64);
+--- a/xnu/osfmk/arm/ios7_compat.h
++++ b/xnu/osfmk/arm/ios7_compat.h
+@@ -49,6 +49,34 @@
+ #endif
+ }
+ 
++/*
++ * watchOS 3.x/4.x (iOS 10/11 era) changed the armv7k user ABI: 64-bit struct
++ * members are 8-byte aligned, so the user-visible struct stat / struct stat64
++ * is 112 bytes with st_size at offset 64.  watchOS 2.x (iOS 9 era) keeps the
++ * older layout: 108 bytes with st_size at offset 60.
++ *
++ * dyld 4.3.2 reads the shared-cache file length from statbuf+0x40 (measured:
++ * stat buffer at sp+0x48, "ldr r4, [sp, #0x88]"), so the kernel has to hand
++ * out the layout the running OS actually expects.
++ *
++ * n31_force_stat64_v10=1 forces the newer layout (bench use only).
++ */
++static inline int ios7_compat_stat64_v10_layout(void)
++{
++#if BOARD_CONFIG_S5L8740_N31
++    static int cached = -1;
++    if (cached < 0) {
++        int force = 0;
++        cached = (ios7_compat_ios_ver() >= 10) ? 1 : 0;
++        if (PE_parse_boot_argn("n31_force_stat64_v10", &force, sizeof(force)) && force)
++            cached = 1;
++    }
++    return cached;
++#else
++    return 0;
++#endif
++}
++
+ /* iOS 5.x (Darwin 11) differs from iOS 6/7 (Darwin 13/14) in IOKit MIG IDs
+  * (2872/2873), 32-bit mach_port_get_context (3228/3229), and trap -15. */
+ static inline int ios7_compat_is_ios5(void)
+--- a/xnu/bsd/kern/kern_event.c
++++ b/xnu/bsd/kern/kern_event.c
+@@ -1667,6 +1667,18 @@
+ 		if (error == 0) {
+ 			n31_workqueue_ensure_kevent_thread(p);
+ 			*retval = noutputs;
++		}
++		{
++			static int wq_logs = 0;
++			if (wq_logs < 12) {
++				extern int n31_debug_enabled(void);
++				if (n31_debug_enabled()) {
++					wq_logs++;
++					printf("N31 kevent_qos WORKQ: %s(%d) fd=%d nch=%d nev=%d fl=0x%x err=%d noutputs=%d\n",
++						   p->p_comm, p->p_pid, fd, nchanges, nevents, flags,
++						   error, noutputs);
++				}
++			}
+ 		}
+ 		return error;
+ 	}
+--- a/xnu/bsd/dev/arm/unix_syscalls.c
++++ b/xnu/bsd/dev/arm/unix_syscalls.c
+@@ -774,11 +774,58 @@
+         uint32_t qos_flags = 0;
+         if (!shift_args && !(state->sp & 3U))
+             (void)copyin((user_addr_t)(state->sp + 28U), &qos_flags, sizeof(qos_flags));
++        {
++            extern int n31_debug_enabled(void);
++            if (n31_debug_enabled()) {
++                printf("N31 374 enter pid=%d(%s) shift=%d r0=0x%x r1=0x%x r2=0x%x r3=0x%x r4=0x%x r5=0x%x r6=0x%x r7=0x%x sp=0x%x flags=0x%x\n",
++                       p->p_pid, p->p_comm, shift_args,
++                       state->r[0], state->r[1], state->r[2], state->r[3],
++                       state->r[4], state->r[5], state->r[6], state->r[7],
++                       state->sp, qos_flags);
++            }
++        }
+         error = n31_kevent_qos(p, (int)state->r[first], (user_addr_t)state->r[first + 1],
+                                (int)state->r[first + 2], (user_addr_t)state->r[first + 3],
+                                (int)state->r[first + 4], (user_addr_t)state->r[first + 5],
+                                (user_addr_t)state->r[first + 6], qos_flags,
+                                &uthread->uu_rval[0]);
++        {
++            extern int n31_debug_enabled(void);
++            if (n31_debug_enabled())
++                printf("N31 374 exit pid=%d(%s) error=%d rval=%d\n",
++                       p->p_pid, p->p_comm, error, (int)uthread->uu_rval[0]);
++        }
++    } else if (code == 375 && ios7_compat_vmabi_enabled()) {
++        /* iOS 10+: kevent_id(id, changelist, nchanges, eventlist, nevents, data_out, data_available, flags) */
++        {
++            extern int n31_debug_enabled(void);
++            if (n31_debug_enabled()) {
++                uint32_t sw[12];
++                int si;
++                for (si = 0; si < 12; si++)
++                    sw[si] = 0;
++                (void)copyin(state->sp, sw, sizeof(sw));
++                printf("N31 375 enter pid=%d(%s) shift=%d r0=0x%x r1=0x%x r2=0x%x r3=0x%x r4=0x%x r5=0x%x r6=0x%x r7=0x%x sp=0x%x\n",
++                       p->p_pid, p->p_comm, shift_args,
++                       state->r[0], state->r[1], state->r[2], state->r[3],
++                       state->r[4], state->r[5], state->r[6], state->r[7], state->sp);
++                printf("N31 375 stack:");
++                for (si = 0; si < 12; si++)
++                    printf(" %08x", sw[si]);
++                printf("\n");
++            }
++        }
++        /*
++         * This kernel has no dynamic (workloop) kqueues.  libdispatch
++         * treats any error from kevent_id() as fatal
++         * (DISPATCH_CLIENT_CRASH "Unexpected error from kevent"), and the
++         * ENOENT escape hatch only applies with
++         * KEVENT_FLAG_ERROR_EVENTS|KEVENT_FLAG_DYNAMIC_KQ_MUST_EXIST, so the
++         * only safe answer here is success with no events delivered.
++         */
++        error = 0;
++        uthread->uu_rval[0] = 0;
++        uthread->uu_rval[1] = 0;
+     } else if ((code >= 490 && code <= 493) && ios7_compat_vmabi_enabled()) {
+         /* iOS 9+: netagent_trigger(490), stack_snapshot_with_config(491),
+          * microstackshot(492), grab_pgo_data(493) */
+@@ -891,6 +938,16 @@
+     } else
+ #endif
+     error = (*(callp->sy_call)) (p, (void *) uthread->uu_arg, &(uthread->uu_rval[0]));
++#if defined(BOARD_CONFIG_S5L8740_N31)
++    {
++        extern int n31_debug_enabled(void);
++        if (n31_debug_enabled() && (code == 362 || code == 363 || code == 369)) {
++            printf("N31 KE pid=%d(%s) code=%d fd=%d nch=%d nev=%d -> error=%d\n",
++                   p->p_pid, p->p_comm, code, (int)uthread->uu_arg[0],
++                   (int)uthread->uu_arg[2], (int)uthread->uu_arg[4], error);
++        }
++    }
++#endif
+     AUDIT_SYSCALL_EXIT(code, p, uthread, error);
+ #if BOARD_CONFIG_ARMPBA8
+     if (lab_syslog_io_index)
+@@ -982,9 +1039,12 @@
+              (error == EIO && (p->p_pid == 1 || p->p_pid == 19 || p->p_pid == 29)))) {
+             static unsigned int n31_sys_logs = 0;
+             if (n31_sys_logs++ < 128) {
+-                printf("N31 sys: %s(%d) code=%d err=%d a0=0x%x a1=0x%x\n",
++                printf("N31 sys: %s(%d) code=%d err=%d a0=0x%x a1=0x%x shift=%d r0=0x%x r1=0x%x r2=0x%x r3=0x%x r12=0x%x lr=0x%x\n",
+                        p->p_comm, p->p_pid, code, error,
+-                       (unsigned)uthread->uu_arg[0], (unsigned)uthread->uu_arg[1]);
++                       (unsigned)uthread->uu_arg[0], (unsigned)uthread->uu_arg[1],
++                       shift_args, (unsigned)state->r[0], (unsigned)state->r[1],
++                       (unsigned)state->r[2], (unsigned)state->r[3],
++                       (unsigned)state->r[12], (unsigned)state->lr);
+             }
+         }
+     }

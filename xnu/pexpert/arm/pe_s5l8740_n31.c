@@ -1160,25 +1160,17 @@ void n31_display_set_power(int on)
     int want = on ? 1 : 0;
     if (gN31DisplayPowerOn == want)
         return;
-    gN31DisplayPowerOn = want;
     if (!want) {
-        /* Turn LCD backlight OFF via PMU reg 0x26 bit 0,
-         * power down LIS3DH/BMA250 accelerometer, step CPU to 342 MHz, and blank
-         * framebuffer to black so wake never flashes stale pixels. */
-        gN31ActiveFbVirt = 0;
-        gN31ActiveFbPhys = 0;
-        gN31ActiveFbFmt = 0x42475241u;
-        n31_pmu_set_backlight(0);
-        n31_pmu_set_accel_power(0);
-        if (gN31FbVirt) {
-            volatile uint32_t *fb = (volatile uint32_t *)gN31FbVirt;
-            for (uint32_t i = 0; i < 240u * 432u; i++)
-                fb[i] = 0xff000000u;
-            __asm__ volatile("dsb sy" ::: "memory");
-            n31_lcd_present((uint32_t)PE_state.video.v_baseAddr);
-        }
-        n31_cpu_set_boost(0);
-    } else {
+        /* IOMobileFramebuffer selector 12 asks to blank. Clearing the scanout
+         * here is followed immediately by launchd starting a new Carousel, so
+         * the UI restarts under the finger. Leave the panel up. */
+        static int logged;
+        if (logged++ < 4)
+            kprintf(KPRINTF_PREFIX "display_power OFF ignored (cpu=%uMHz)\n", gN31CpuMhz);
+        return;
+    }
+    gN31DisplayPowerOn = want;
+    {
         n31_cpu_set_boost(1);
         gN31LastActivityTick = gN31TickCount;
         n31_pmu_set_accel_power(1);
