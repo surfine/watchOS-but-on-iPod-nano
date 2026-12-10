@@ -32,6 +32,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import time
 import zipfile
 
 N31 = Path(__file__).resolve().parent.parent
@@ -104,6 +105,29 @@ BACKBOARDD_PATCHES = [
 def run(cmd, **kw):
     print("+", " ".join(str(x) for x in cmd))
     return subprocess.run([str(x) for x in cmd], check=True, **kw)
+
+
+def detach_dmg(target: Path | str, retries: int = 4) -> None:
+    """Detach a mounted DMG/device with retry + -force fallback for macOS EBUSY (exit 16)."""
+    for attempt in range(retries):
+        res = subprocess.run(["hdiutil", "detach", str(target)], check=False)
+        if res.returncode == 0:
+            return
+        print(f"  [retry] hdiutil detach {target} returned {res.returncode}; waiting 2s ({attempt + 1}/{retries})...")
+        time.sleep(2)
+    run(["hdiutil", "detach", "-force", str(target)])
+
+
+def umount_with_retry(target: Path, retries: int = 4) -> None:
+    """Sync and unmount an HFS+ mountpoint with retry + -f fallback for macOS EBUSY."""
+    for attempt in range(retries):
+        subprocess.run(["sync"], check=False)
+        res = subprocess.run(["umount", str(target)], check=False)
+        if res.returncode == 0:
+            return
+        print(f"  [retry] umount {target} returned {res.returncode}; waiting 2s ({attempt + 1}/{retries})...")
+        time.sleep(2)
+    run(["umount", "-f", str(target)])
 
 
 def patch_binary(path: Path, patches: list[tuple[int, bytes, bytes, str]]):
@@ -207,6 +231,36 @@ def ensure_ui_tweak(ld_wrapper: Path) -> Path:
     return out
 
 
+def ensure_sb_perf(ld_wrapper: Path) -> Path:
+    out = BUILD / "libn31sbperf.dylib"
+    obj = BUILD / "n31_sb_perf.o"
+    src = N31 / "tools/n31_sb_perf.c"
+    sdk = N31 / "sdk/armv6"
+    if not out.exists() or out.stat().st_mtime < src.stat().st_mtime:
+        run(["clang", "-target", "armv6-apple-ios4.0", "-O2", "-fno-stack-protector", "-c", src, "-o", obj])
+        run([
+            ld_wrapper, "-arch", "armv6", "-dylib", "-iphoneos_version_min", "3.1",
+            "-install_name", "/usr/lib/libn31sbperf.dylib",
+            obj, sdk / "libSystem.B.dylib", sdk / "libobjc.A.dylib", "-o", out,
+        ])
+    return out
+
+
+def ensure_bb_watchdog(ld_wrapper: Path) -> Path:
+    out = BUILD / "libn31bb.dylib"
+    obj = BUILD / "n31_bb_watchdog.o"
+    src = N31 / "tools/n31_bb_watchdog.c"
+    sdk = N31 / "sdk/armv6"
+    if not out.exists() or out.stat().st_mtime < src.stat().st_mtime:
+        run(["clang", "-target", "armv6-apple-ios4.0", "-O2", "-fno-stack-protector", "-c", src, "-o", obj])
+        run([
+            ld_wrapper, "-arch", "armv6", "-dylib", "-iphoneos_version_min", "3.1",
+            "-install_name", "/usr/lib/libn31bb.dylib",
+            obj, sdk / "libSystem.B.dylib", sdk / "libobjc.A.dylib", "-o", out,
+        ])
+    return out
+
+
 def ensure_exec_wrapper(ld_wrapper: Path, name: str, real_path: str, extra_env: list[str]) -> Path:
     """Compile a tiny nostdlib ARM execve wrapper that preserves PID, argv[0], and launchd FDs
     while injecting EnvironmentVariables that iOS 6/7 launchd ignores from LaunchDaemon plists."""
@@ -256,6 +310,8 @@ __asm__(".text\\n.align 2\\n.globl __start\\n__start:\\n mov r0, sp\\n bl _c_sta
 def apply_n31_patches(root: Path, bluetool_bin: Path, patchram_hcd: Path,
                       mbx_hw_bin: Path, gles2_wrap_bin: Path, ui_dylib: Path,
                       sb_wrap: Path, bb_wrap: Path,
+                      sb_perf_dylib: Path | None = None,
+                      bb_watchdog_dylib: Path | None = None,
                       keep_lockscreen: bool = False):
     print("[4/6] Applying N31 iOS 7.1.2 (11D257) GPU-accelerated rootfs patches...")
 
@@ -295,6 +351,12 @@ def apply_n31_patches(root: Path, bluetool_bin: Path, patchram_hcd: Path,
     # (iOS 7 launchd ignores EnvironmentVariables in LaunchDaemon plists!)
     shutil.copyfile(ui_dylib, root / "usr/lib/libn31ui.dylib")
     os.chmod(root / "usr/lib/libn31ui.dylib", 0o755)
+    if sb_perf_dylib and sb_perf_dylib.exists():
+        shutil.copyfile(sb_perf_dylib, root / "usr/lib/libn31sbperf.dylib")
+        os.chmod(root / "usr/lib/libn31sbperf.dylib", 0o755)
+    if bb_watchdog_dylib and bb_watchdog_dylib.exists():
+        shutil.copyfile(bb_watchdog_dylib, root / "usr/lib/libn31bb.dylib")
+        os.chmod(root / "usr/lib/libn31bb.dylib", 0o755)
     sb_bin = root / "System/Library/CoreServices/SpringBoard.app/SpringBoard"
     sb_real = root / "System/Library/CoreServices/SpringBoard.app/SpringBoard.real"
     if sb_bin.exists() and not sb_real.exists():
@@ -379,6 +441,11 @@ def apply_n31_patches(root: Path, bluetool_bin: Path, patchram_hcd: Path,
                     pass
     print(f"  [assets] generated {gen_icons} 1x app icon PNGs from @2x assets")
 
+    # Generate missing @1x Settings icons across Preferences.app, PreferenceBundles, and Preferences.framework
+    settings_icons_script = N31 / "tools/gen_settings_1x_icons.py"
+    if settings_icons_script.exists():
+        run([sys.executable, settings_icons_script, root])
+
     # Generate 1x default wallpaper (240x432) and register iPhone3,1 in DefaultWallpapers.plist
     wp_dir = root / "Library/Wallpaper/iPhone"
     wp_src = wp_dir / "101@2x~iphone.png"
@@ -404,7 +471,7 @@ def apply_n31_patches(root: Path, bluetool_bin: Path, patchram_hcd: Path,
     ogl_env = {
         "CA_ENABLE_OGL": "1",
         "CA_AUTO_ENABLE_OGL": "1",
-        "CA_DISABLE_DIRTY_REGIONS": "1",
+        "CA_DISABLE_DIRTY_REGIONS": "0",
         "CA_ENABLE_MBX2D": "0",
         "CA_ENABLE_TILING": "0",
     }
@@ -413,6 +480,8 @@ def apply_n31_patches(root: Path, bluetool_bin: Path, patchram_hcd: Path,
         bb_pl = plistlib.loads(bb_ld.read_bytes())
         env = dict(bb_pl.get("EnvironmentVariables", {}))
         env.update(ogl_env)
+        if bb_watchdog_dylib and bb_watchdog_dylib.exists():
+            env["DYLD_INSERT_LIBRARIES"] = "/usr/lib/libn31bb.dylib"
         bb_pl["EnvironmentVariables"] = env
         bb_pl["ThrottleInterval"] = 5
         bb_pl["StandardOutPath"] = "/dev/console"
@@ -423,7 +492,10 @@ def apply_n31_patches(root: Path, bluetool_bin: Path, patchram_hcd: Path,
     sb_pl = plistlib.loads(sb_ld.read_bytes())
     env = dict(sb_pl.get("EnvironmentVariables", {}))
     env.update(ogl_env)
-    env["DYLD_INSERT_LIBRARIES"] = "/usr/lib/libn31ui.dylib"
+    if sb_perf_dylib and sb_perf_dylib.exists():
+        env["DYLD_INSERT_LIBRARIES"] = "/usr/lib/libn31ui.dylib:/usr/lib/libn31sbperf.dylib"
+    else:
+        env["DYLD_INSERT_LIBRARIES"] = "/usr/lib/libn31ui.dylib"
     sb_pl["EnvironmentVariables"] = env
     sb_pl["RunAtLoad"] = True
     sb_pl["ThrottleInterval"] = 5
@@ -698,15 +770,32 @@ def main():
     mbx_hw_bin = ensure_mbxglengine(args.ios421_dsc)
     gles2_wrap_bin = ensure_gles2_wrapper(args.ld_wrapper)
     ui_dylib = ensure_ui_tweak(args.ld_wrapper)
+    sb_perf_dylib = ensure_sb_perf(args.ld_wrapper)
+    bb_watchdog_dylib = ensure_bb_watchdog(args.ld_wrapper)
     sb_wrap = ensure_exec_wrapper(
         args.ld_wrapper, "sb_wrap_ios7",
         "/System/Library/CoreServices/SpringBoard.app/SpringBoard.real",
-        ["DYLD_INSERT_LIBRARIES=/usr/lib/libn31ui.dylib", "CA_DISABLE_DIRTY_REGIONS=1"],
+        [
+            "DYLD_INSERT_LIBRARIES=/usr/lib/libn31ui.dylib:/usr/lib/libn31sbperf.dylib",
+            "CA_DISABLE_DIRTY_REGIONS=0",
+            "N31_GRAPHICS_QUALITY=10",
+            "N31_MAX_FPS=30",
+            "N31_CLOCK_FPS=15",
+            "N31_ANIM_SPEED_X10=10",
+        ],
     )
     bb_wrap = ensure_exec_wrapper(
         args.ld_wrapper, "bb_wrap_ios7",
         "/usr/libexec/backboardd.real",
-        ["CA_DISABLE_DIRTY_REGIONS=1", "CA_ENABLE_OGL=1", "CA_AUTO_ENABLE_OGL=1", "CA_ENABLE_TILING=0"],
+        [
+            "DYLD_INSERT_LIBRARIES=/usr/lib/libn31bb.dylib",
+            "CA_DISABLE_DIRTY_REGIONS=0",
+            "CA_ENABLE_OGL=1",
+            "CA_AUTO_ENABLE_OGL=1",
+            "CA_ENABLE_TILING=0",
+            "N31_MAX_FPS=30",
+            "N31_BB_WATCHDOG_SEC=120",
+        ],
     )
 
     args.out = args.out.resolve()
@@ -767,17 +856,20 @@ def main():
                 else:
                     shutil.copy2(entry, dst_entry)
 
-            run(["hdiutil", "detach", src_mnt])
+            detach_dmg(src_mnt)
             src_attached = False
 
             apply_n31_patches(
                 dst_mnt, bluetool_bin, args.patchram, mbx_hw_bin, gles2_wrap_bin,
-                ui_dylib, sb_wrap, bb_wrap, keep_lockscreen=args.keep_lockscreen and not getattr(args, "skip_lockscreen", False),
+                ui_dylib, sb_wrap, bb_wrap,
+                sb_perf_dylib=sb_perf_dylib,
+                bb_watchdog_dylib=bb_watchdog_dylib,
+                keep_lockscreen=args.keep_lockscreen and not getattr(args, "skip_lockscreen", False),
             )
 
             print("[5/6] Syncing and cleanly unmounting HFSX image...")
             run(["sync"])
-            run(["umount", dst_mnt])
+            umount_with_retry(dst_mnt)
             dst_mounted = False
         finally:
             if src_attached:
@@ -801,7 +893,7 @@ def main():
             j_mounted = True
             run(["diskutil", "enableJournal", dst_mnt])
             run(["sync"])
-            run(["umount", dst_mnt])
+            umount_with_retry(dst_mnt)
             j_mounted = False
             run(["fsck_hfs", "-fn", dev_j])
         finally:
