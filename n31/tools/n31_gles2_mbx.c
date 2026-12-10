@@ -1711,6 +1711,64 @@ static void gl2_tex_sub_image_2d(void *ctx, uint32_t target, int level, int xoff
     st->hw_tex_sub_image_2d(ctx, target, level, xoff, yoff, width, height, format, type, pixels);
 }
 
+
+/* Global graphics rendering frame-rate cap (default 30 FPS; override with N31_MAX_FPS) */
+struct n31_gles_timeval {
+    long tv_sec;
+    int  tv_usec;
+};
+extern int gettimeofday(void *tv, void *tz);
+
+static void n31_pace_screen_frame(const char *tag) {
+    static int s_init = 0;
+    static int s_max_fps = 30;
+    static uint32_t s_min_us = 0u;
+    static int (*s_usleep)(unsigned int) = NULL;
+    static int64_t s_last_us = 0;
+
+    if (!s_init) {
+        s_init = 1;
+        const char *env = getenv("N31_MAX_FPS");
+        if (env && *env) {
+            int v = 0, any = 0;
+            for (const char *p = env; *p >= '0' && *p <= '9'; p++) {
+                v = v * 10 + (*p - '0');
+                any = 1;
+            }
+            if (any) s_max_fps = v;
+        }
+        if (s_max_fps >= 1 && s_max_fps < 60) {
+            s_min_us = (uint32_t)(1000000u / (uint32_t)s_max_fps);
+            s_usleep = (int (*)(unsigned int))dlsym((void *)(intptr_t)-2, "usleep");
+            char msg[128];
+            snprintf(msg, sizeof(msg),
+                     "N31GLES2: global FPS cap active (%s): max_fps=%d min_interval=%uus\n",
+                     tag ? tag : "screen", s_max_fps, s_min_us);
+            gli_klog(msg);
+        }
+    }
+
+    if (s_min_us == 0u || !s_usleep) return;
+
+    struct n31_gles_timeval tv;
+    if (gettimeofday(&tv, NULL) != 0) return;
+    int64_t now_us = (int64_t)tv.tv_sec * 1000000LL + (int64_t)tv.tv_usec;
+
+    if (s_last_us > 0) {
+        int64_t elapsed = now_us - s_last_us;
+        if (elapsed >= 0 && elapsed < (int64_t)s_min_us) {
+            uint32_t wait_us = (uint32_t)((int64_t)s_min_us - elapsed);
+            if (wait_us > 200u && wait_us <= 100000u) {
+                s_usleep(wait_us);
+                if (gettimeofday(&tv, NULL) == 0) {
+                    now_us = (int64_t)tv.tv_sec * 1000000LL + (int64_t)tv.tv_usec;
+                }
+            }
+        }
+    }
+    s_last_us = now_us;
+}
+
 static void gl2_note_frame_end(N31GL2Ctx *st) {
     st->frame_seq++;
     gGl2FrameSeq++;
@@ -2530,10 +2588,13 @@ static void maybe_clear_fullscreen_opaque(N31GL2Ctx *st, void *ctx, N31Program *
     /* Double/triple-buffered compositor swapchain detection:
      * Switching to a DIFFERENT 240x432 FBO (FBO B != FBO A) proves a new frame began,
      * so clear ALL swapchain/scratch FBO bits in fb_present_mask! */
-    if (s_no_dirty_regions && st->vp_w == 240 && st->vp_h == 432 && st->bound_fb != 0u &&
+    if (st->vp_w == 240 && st->vp_h == 432 && st->bound_fb != 0u &&
         st->bound_fb != st->last_screen_fb) {
-        st->fb_present_mask = 0;
-        st->fb_present_high = 0;
+        n31_pace_screen_frame("compositor");
+        if (s_no_dirty_regions) {
+            st->fb_present_mask = 0;
+            st->fb_present_high = 0;
+        }
         st->last_screen_fb = st->bound_fb;
     }
     /* Never discard the color buffer on a partial-damage scissored draw (e.g. iOS 4.3.5
@@ -4108,5 +4169,6 @@ int gliPresentViewES(void *ctx) {
         st->fb_present_high = 0;
     }
     if (!gHwPresentView) return 1;
+    n31_pace_screen_frame("present");
     return gHwPresentView(ctx);
 }

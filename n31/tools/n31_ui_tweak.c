@@ -3471,10 +3471,11 @@ static CGRect hook_screen_appframe(id self, SEL _cmd) {
         r.origin.y = 22.0f;
         r.size.h = 458.0f;
     } else if (gScaleWindowMode == N31_SCALE_320X576) {
-        /* 20px physical status bar / 0.75 scale = 26.67 virtual px -> 27px clears status bar cleanly */
+        /* On iOS 7.1.2+, UIStatusBarWindow is scaled 0.75x as well (20pt -> 15px) */
+        int ios7_plus = objc_getClass("_UIBackdropView") != NULL;
         r.size.w = 320.0f;
-        r.origin.y = 27.0f;
-        r.size.h = 549.0f;
+        r.origin.y = ios7_plus ? 20.0f : 27.0f;
+        r.size.h = ios7_plus ? 556.0f : 549.0f;
     } else {
         r.size.w = 320.0f;
         r.origin.y = 20.0f;
@@ -3504,7 +3505,7 @@ static CGRect hook_screen_bounds_orient(id self, SEL _cmd, int orient) {
 static void apply_window_gpu_scale(id win) {
     static int in_apply = 0;
     if (gScaleWindowMode == N31_SCALE_NATIVE || !win || in_apply) return;
-    if (is_kind_of(win, "UIStatusBarWindow")) return;
+    if (is_kind_of(win, "UIStatusBarWindow") && !objc_getClass("_UIBackdropView")) return;
     in_apply = 1;
     float vw = (gScaleWindowMode == N31_SCALE_COMPAT) ? gRealW : 320.0f;
     float vh = (gScaleWindowMode == N31_SCALE_320X576) ? 576.0f : 480.0f;
@@ -3527,8 +3528,11 @@ static void apply_window_gpu_scale(id win) {
         /* 320x576 @ 0.75x -> exact 240x432 with 1:1 aspect ratio */
         sx = sy = gRealW / vw;
     }
+    /* Center UIWindow and UIStatusBarWindow on CAContext (vw/2, vh/2) on iOS 7.1.2+ */
     CGRect b = { { 0.0f, 0.0f }, { vw, vh } };
-    CGPoint ctr = { gRealW * 0.5f, gRealH * 0.5f };
+    CGPoint ctr = objc_getClass("_UIBackdropView")
+        ? (CGPoint){ vw * 0.5f, vh * 0.5f }
+        : (CGPoint){ gRealW * 0.5f, gRealH * 0.5f };
     MSG_SET_RECT(win, sSetBounds, b);
     MSG_SET_PT(win, sSetCenter, ctr);
     MSG_SET_XFORM(win, sSetTransform, make_scale(sx, sy));
@@ -3606,18 +3610,25 @@ static int default_mode_for_bundle_id(const char *bid) {
     /* Fixed-bitmap iOS 1-6 system apps with edge buttons/displays/VU meters:
      * Stretch to Fill keeps all 4 columns, digits, VU meter & toolbars 100% visible.
      * iOS 7-10 (SBLockScreenManager present) use Auto Layout and render natively at 240x432! */
+    /* On iOS 7.1.2+ (_UIBackdropView is present in every UIKit process), built-in Apple
+     * apps (Calculator, Music, Nike, Clock, Photos, Videos, Notes) target 320pt width.
+     * Use 320x576 @ 0.75x (exact 1:1 aspect ratio -> 240x432, no crop or stretch).
+     * SpringBoard and Preferences short-circuit to N31_SCALE_NATIVE in classify_bundle_id(). */
+    if (objc_getClass("_UIBackdropView")) {
+        if (strncmp(bid, "com.n31.", 8) == 0) return N31_SCALE_NATIVE;
+        if (strncmp(bid, "com.apple.", 10) == 0) return N31_SCALE_320X576;
+        return N31_SCALE_FILL;
+    }
+
     if (!objc_getClass("SBLockScreenManager")) {
         if (strcmp(bid, "com.apple.calculator") == 0) return N31_SCALE_STRETCH;
         if (strcmp(bid, "com.apple.weather") == 0) return N31_SCALE_STRETCH;
         if (strcmp(bid, "com.apple.VoiceMemos") == 0) return N31_SCALE_STRETCH;
     }
     if (strcmp(bid, "com.apple.reminders") == 0 && !objc_getClass("SBWorkspace")) {
-        /* iOS 5 Reminders uses a fixed-320px paged paper card + top segmented header */
         return N31_SCALE_STRETCH;
     }
 
-    /* All other built-in Apple apps (including hidden SpringBoard apps!) and N31 apps
-     * default to Native 240x432 (Adaptive: Sharper Text). */
     if (strncmp(bid, "com.apple.", 10) == 0 || strncmp(bid, "com.n31.", 8) == 0)
         return N31_SCALE_NATIVE;
 
@@ -3695,7 +3706,7 @@ static const char *n31_zoom_title_for_mode(int m) {
         case N31_SCALE_FILL:    return "Scale to Fill";
         case N31_SCALE_FIT:     return "Scale to Fit";
         case N31_SCALE_STRETCH: return "Stretch to Fill";
-        case N31_SCALE_320X576: return "More Compatible";
+        case N31_SCALE_320X576: return "1:1 Scaled (320x576)";
         default:                return "Automatic";
     }
 }
@@ -4252,7 +4263,7 @@ static void n31_picker_apply_check(id self, id cell, id indexPath) {
         id parentSp = MSG_ID(self, sel_registerName("specifier"));
         id bidObj = parentSp ? MSG_ID1(parentSp, sel_registerName("propertyForKey:"), nsstr("id")) : NULL;
         int curMode = n31_saved_mode_for_bid(bidObj);
-        if (curMode == N31_SCALE_320X576) curMode = N31_SCALE_COMPAT;
+        /* Keep N31_SCALE_320X576 distinct from N31_SCALE_COMPAT in Zoom picker */
         int rowMode = MSG_INT(mObj, sel_registerName("intValue"));
         int isSel = (rowMode == curMode) ? 1 : 0;
         SEL sSetChecked = sel_registerName("setChecked:");
@@ -4592,6 +4603,541 @@ static void register_app_scaling_controller(void) {
     }
 }
 
+
+/* ============================================================================
+ * iOS 7.1.2+ Settings (@1x) Left Icon Recovery & Fallback
+ * ============================================================================ */
+extern int snprintf(char *str, unsigned long size, const char *fmt, ...);
+
+static void lite_prefs_log(const char *msg) {
+    if (!msg) return;
+    static int sDebugChecked = 0;
+    static int sDebugEnabled = 0;
+    if (!sDebugChecked) {
+        sDebugChecked = 1;
+        char *(*fn_getenv)(const char *) = (char *(*)(const char *))dlsym((void *)-2, "getenv");
+        const char *v = fn_getenv ? fn_getenv("N31_PREFS_DEBUG") : NULL;
+        sDebugEnabled = (v && v[0] == '1') ? 1 : 0;
+    }
+    if (!sDebugEnabled) return;
+
+    static int (*fn_open)(const char *, int, ...) = NULL;
+    static long (*fn_write)(int, const void *, unsigned long) = NULL;
+    static int (*fn_close)(int) = NULL;
+    if (!fn_open) {
+        fn_open  = (int (*)(const char *, int, ...))dlsym((void *)-2, "open");
+        fn_write = (long (*)(int, const void *, unsigned long))dlsym((void *)-2, "write");
+        fn_close = (int (*)(int))dlsym((void *)-2, "close");
+    }
+    if (!fn_open || !fn_write || !fn_close) return;
+    unsigned long len = 0;
+    while (msg[len]) len++;
+    if (len == 0) return;
+
+    int cfd = fn_open("/dev/console", 0x0001 /* O_WRONLY */, 0);
+    if (cfd >= 0) {
+        (void)fn_write(cfd, msg, len);
+        fn_close(cfd);
+    }
+}
+
+static int lite_ci_has(const char *hay, const char *needle) {
+    if (!hay || !needle || !*needle) return 0;
+    for (const char *p = hay; *p; p++) {
+        const char *h = p, *n = needle;
+        while (*h && *n) {
+            char a = (*h >= 'A' && *h <= 'Z') ? (char)(*h + 32) : *h;
+            char b = (*n >= 'A' && *n <= 'Z') ? (char)(*n + 32) : *n;
+            if (a != b) break;
+            h++; n++;
+        }
+        if (!*n) return 1;
+    }
+    return 0;
+}
+
+typedef void  (*fn_uigr_begin_t)(CGSize, signed char, float);
+typedef void *(*fn_uigr_ctx_t)(void);
+typedef id    (*fn_uigr_img_t)(void);
+typedef void  (*fn_uigr_end_t)(void);
+typedef void  (*fn_cg_ctx_t)(void *);
+typedef void  (*fn_cg_rgba_t)(void *, float, float, float, float);
+typedef void  (*fn_cg_pt_t)(void *, float, float);
+typedef void  (*fn_cg_arc2_t)(void *, float, float, float, float, float);
+typedef void  (*fn_cg_rect_t)(void *, CGRect);
+typedef void  (*fn_cg_lw_t)(void *, float);
+typedef void  (*fn_cg_cap_t)(void *, int);
+typedef void  (*fn_cg_arc_t)(void *, float, float, float, float, float, int);
+
+typedef struct {
+    int ready;
+    fn_uigr_begin_t begin;
+    fn_uigr_ctx_t   get_ctx;
+    fn_uigr_img_t   get_img;
+    fn_uigr_end_t   end;
+    fn_cg_ctx_t     begin_path;
+    fn_cg_ctx_t     close_path;
+    fn_cg_ctx_t     clip;
+    fn_cg_ctx_t     fill_path;
+    fn_cg_ctx_t     stroke_path;
+    fn_cg_rgba_t    set_fill;
+    fn_cg_rgba_t    set_stroke;
+    fn_cg_pt_t      move_to;
+    fn_cg_pt_t      line_to;
+    fn_cg_arc2_t    arc_to;
+    fn_cg_arc_t     add_arc;
+    fn_cg_rect_t    fill_rect;
+    fn_cg_rect_t    fill_ellipse;
+    fn_cg_rect_t    stroke_ellipse;
+    fn_cg_lw_t      set_lw;
+    fn_cg_cap_t     set_cap;
+} LiteCGFns;
+
+static LiteCGFns gLiteCG;
+
+static int lite_ensure_cg_fns(void) {
+    if (gLiteCG.ready) return gLiteCG.ready > 0;
+    gLiteCG.begin          = (fn_uigr_begin_t)dlsym((void *)-2, "UIGraphicsBeginImageContextWithOptions");
+    gLiteCG.get_ctx        = (fn_uigr_ctx_t)dlsym((void *)-2, "UIGraphicsGetCurrentContext");
+    gLiteCG.get_img        = (fn_uigr_img_t)dlsym((void *)-2, "UIGraphicsGetImageFromCurrentImageContext");
+    gLiteCG.end            = (fn_uigr_end_t)dlsym((void *)-2, "UIGraphicsEndImageContext");
+    gLiteCG.begin_path     = (fn_cg_ctx_t)dlsym((void *)-2, "CGContextBeginPath");
+    gLiteCG.close_path     = (fn_cg_ctx_t)dlsym((void *)-2, "CGContextClosePath");
+    gLiteCG.clip           = (fn_cg_ctx_t)dlsym((void *)-2, "CGContextClip");
+    gLiteCG.fill_path      = (fn_cg_ctx_t)dlsym((void *)-2, "CGContextFillPath");
+    gLiteCG.stroke_path    = (fn_cg_ctx_t)dlsym((void *)-2, "CGContextStrokePath");
+    gLiteCG.set_fill       = (fn_cg_rgba_t)dlsym((void *)-2, "CGContextSetRGBFillColor");
+    gLiteCG.set_stroke     = (fn_cg_rgba_t)dlsym((void *)-2, "CGContextSetRGBStrokeColor");
+    gLiteCG.move_to        = (fn_cg_pt_t)dlsym((void *)-2, "CGContextMoveToPoint");
+    gLiteCG.line_to        = (fn_cg_pt_t)dlsym((void *)-2, "CGContextAddLineToPoint");
+    gLiteCG.arc_to         = (fn_cg_arc2_t)dlsym((void *)-2, "CGContextAddArcToPoint");
+    gLiteCG.add_arc        = (fn_cg_arc_t)dlsym((void *)-2, "CGContextAddArc");
+    gLiteCG.fill_rect      = (fn_cg_rect_t)dlsym((void *)-2, "CGContextFillRect");
+    gLiteCG.fill_ellipse   = (fn_cg_rect_t)dlsym((void *)-2, "CGContextFillEllipseInRect");
+    gLiteCG.stroke_ellipse = (fn_cg_rect_t)dlsym((void *)-2, "CGContextStrokeEllipseInRect");
+    gLiteCG.set_lw         = (fn_cg_lw_t)dlsym((void *)-2, "CGContextSetLineWidth");
+    gLiteCG.set_cap        = (fn_cg_cap_t)dlsym((void *)-2, "CGContextSetLineCap");
+    gLiteCG.ready = (gLiteCG.begin && gLiteCG.get_ctx && gLiteCG.get_img && gLiteCG.end &&
+                     gLiteCG.set_fill && gLiteCG.fill_rect) ? 1 : -1;
+    return gLiteCG.ready > 0;
+}
+
+static void lite_add_rounded_rect_path(void *ctx, float x, float y, float w, float h, float r) {
+    if (!gLiteCG.begin_path || !gLiteCG.move_to || !gLiteCG.arc_to || !gLiteCG.close_path) return;
+    gLiteCG.begin_path(ctx);
+    gLiteCG.move_to(ctx, x + r, y);
+    gLiteCG.arc_to(ctx, x + w, y,     x + w, y + h, r);
+    gLiteCG.arc_to(ctx, x + w, y + h, x,     y + h, r);
+    gLiteCG.arc_to(ctx, x,     y + h, x,     y,     r);
+    gLiteCG.arc_to(ctx, x,     y,     x + w, y,     r);
+    gLiteCG.close_path(ctx);
+}
+
+static id lite_prefs_resize_29(id img) {
+    if (!img || !lite_ensure_cg_fns()) return img;
+    CGSize sz = { 29.0f, 29.0f };
+    gLiteCG.begin(sz, 0, 1.0f);
+    void *ctx = gLiteCG.get_ctx();
+    if (ctx) {
+        if (gLiteCG.clip) {
+            lite_add_rounded_rect_path(ctx, 0.0f, 0.0f, 29.0f, 29.0f, 6.5f);
+            gLiteCG.clip(ctx);
+        }
+        CGRect dst = { { 0.0f, 0.0f }, { 29.0f, 29.0f } };
+        ((void (*)(id, SEL, CGRect))objc_msgSend)(img, sel_registerName("drawInRect:"), dst);
+    }
+    id out = gLiteCG.get_img();
+    gLiteCG.end();
+    return out ? out : img;
+}
+
+static id lite_prefs_try_file(const char *path) {
+    if (!path || !*path) return NULL;
+    Class clsImg = objc_getClass("UIImage");
+    if (!clsImg) return NULL;
+    return MSG_ID1((id)clsImg, sel_registerName("imageWithContentsOfFile:"), nsstr(path));
+}
+
+static id lite_prefs_try_car2x(id bundle, const char *name) {
+    if (!bundle || !name || !*name) return NULL;
+    SEL sAM = sel_registerName("_assetManager");
+    if (!MSG_BOOL1(bundle, sel_registerName("respondsToSelector:"), (id)sAM)) return NULL;
+    id am = MSG_ID(bundle, sAM);
+    if (!am) return NULL;
+    SEL sImg = sel_registerName("imageNamed:scale:idiom:subtype:");
+    if (MSG_BOOL1(am, sel_registerName("respondsToSelector:"), (id)sImg)) {
+        id im = ((id (*)(id, SEL, id, float, int, unsigned int))objc_msgSend)(am, sImg, nsstr(name), 2.0f, 1, 0u);
+        if (im) return im;
+    }
+    SEL sImg2 = sel_registerName("imageNamed:scale:gamut:idiom:");
+    if (MSG_BOOL1(am, sel_registerName("respondsToSelector:"), (id)sImg2)) {
+        id im = ((id (*)(id, SEL, id, float, int, int))objc_msgSend)(am, sImg2, nsstr(name), 2.0f, 0, 1);
+        if (im) return im;
+    }
+    return NULL;
+}
+
+static const char *lite_prefs_map_app_bid(const char *k) {
+    if (!k || !*k) return NULL;
+    if (lite_ci_has(k, "music")) return "com.apple.Music";
+    if (lite_ci_has(k, "video")) return "com.apple.videos";
+    if (lite_ci_has(k, "photo") || lite_ci_has(k, "camera")) return "com.apple.mobileslideshow";
+    if (lite_ci_has(k, "note")) return "com.apple.mobilenotes";
+    if (lite_ci_has(k, "victoria") || lite_ci_has(k, "nike")) return "com.apple.nike";
+    if (lite_ci_has(k, "safari")) return "com.apple.mobilesafari";
+    if (lite_ci_has(k, "message") || lite_ci_has(k, "sms")) return "com.apple.MobileSMS";
+    if (lite_ci_has(k, "mail")) return "com.apple.mobilemail";
+    if (lite_ci_has(k, "calendar")) return "com.apple.mobilecal";
+    if (lite_ci_has(k, "reminder")) return "com.apple.reminders";
+    if (lite_ci_has(k, "phone")) return "com.apple.mobilephone";
+    if (lite_ci_has(k, "facetime")) return "com.apple.facetime";
+    if (lite_ci_has(k, "maps")) return "com.apple.Maps";
+    if (lite_ci_has(k, "compass")) return "com.apple.compass";
+    if (lite_ci_has(k, "passbook")) return "com.apple.Passbook";
+    if (lite_ci_has(k, "store")) return "com.apple.MobileStore";
+    if (lite_ci_has(k, "gamecenter") || lite_ci_has(k, "game_center")) return "com.apple.gamecenter";
+    if (lite_ci_has(k, "podcast")) return "com.apple.podcasts";
+    return NULL;
+}
+
+static id lite_prefs_try_real_icon(
+    const char *iconCache, const char *iconProp, const char *ident,
+    const char *bundleName, const char *appId, int *outSource
+) {
+    Class clsImg = objc_getClass("UIImage");
+    Class clsBnd = objc_getClass("NSBundle");
+    if (!clsImg) return NULL;
+
+    /* 1. Try UIKit application icon API (format=0 -> 29x29 Settings icon) */
+    const char *bid = (appId && *appId) ? appId : lite_prefs_map_app_bid(iconCache);
+    if (!bid) bid = lite_prefs_map_app_bid(ident);
+    if (!bid) bid = lite_prefs_map_app_bid(bundleName);
+    if (bid) {
+        SEL sAppIcon = sel_registerName("_applicationIconImageForBundleIdentifier:format:scale:");
+        if (MSG_BOOL1((id)clsImg, sel_registerName("respondsToSelector:"), (id)sAppIcon)) {
+            id im = ((id (*)(id, SEL, id, int, float))objc_msgSend)((id)clsImg, sAppIcon, nsstr(bid), 0, 2.0f);
+            if (!im) im = ((id (*)(id, SEL, id, int, float))objc_msgSend)((id)clsImg, sAppIcon, nsstr(bid), 0, 1.0f);
+            if (im) {
+                if (outSource) *outSource = 1; /* appIcon */
+                return lite_prefs_resize_29(im);
+            }
+        }
+    }
+
+    const char *names[4];
+    int nn = 0;
+    if (iconCache && *iconCache) names[nn++] = iconCache;
+    if (iconProp  && *iconProp)  names[nn++] = iconProp;
+    if (ident     && *ident)     names[nn++] = ident;
+    if (bundleName && *bundleName) names[nn++] = bundleName;
+
+    /* 2. Try _UIAssetManager @2x lookup in Preferences.app & Preferences.framework */
+    if (clsBnd) {
+        id mainB = MSG_ID((id)clsBnd, sel_registerName("mainBundle"));
+        id prefB = MSG_ID1((id)clsBnd, sel_registerName("bundleWithPath:"),
+                           nsstr("/System/Library/PrivateFrameworks/Preferences.framework"));
+        for (int i = 0; i < nn; i++) {
+            id im = lite_prefs_try_car2x(mainB, names[i]);
+            if (!im) im = lite_prefs_try_car2x(prefB, names[i]);
+            if (im) {
+                if (outSource) *outSource = 2; /* car2x */
+                return lite_prefs_resize_29(im);
+            }
+        }
+    }
+
+    /* 3. Try direct @1x / @2x PNG files in Preferences.app, Preferences.framework, and PreferenceBundles */
+    char pbuf[256];
+    static const char *const kDirs[] = {
+        "/Applications/Preferences.app",
+        "/System/Library/PrivateFrameworks/Preferences.framework",
+        NULL
+    };
+    static const char *const kSufs[] = { ".png", "@2x.png", "@2x~iphone.png", "~iphone.png", NULL };
+    for (int i = 0; i < nn; i++) {
+        for (int d = 0; kDirs[d]; d++) {
+            for (int s = 0; kSufs[s]; s++) {
+                snprintf(pbuf, sizeof(pbuf), "%s/%s%s", kDirs[d], names[i], kSufs[s]);
+                id im = lite_prefs_try_file(pbuf);
+                if (im) {
+                    if (outSource) *outSource = 3; /* pngFile */
+                    return lite_prefs_resize_29(im);
+                }
+            }
+        }
+    }
+    if (bundleName && *bundleName) {
+        static const char *const kBndFiles[] = { "icon.png", "icon@2x.png", "icon@2x~iphone.png", NULL };
+        for (int s = 0; kBndFiles[s]; s++) {
+            snprintf(pbuf, sizeof(pbuf), "/System/Library/PreferenceBundles/%s.bundle/%s", bundleName, kBndFiles[s]);
+            id im = lite_prefs_try_file(pbuf);
+            if (im) {
+                if (outSource) *outSource = 3;
+                return lite_prefs_resize_29(im);
+            }
+        }
+    }
+    return NULL;
+}
+
+static id lite_prefs_draw_ios7_icon(const char *k1, const char *k2, const char *k3) {
+    if (!lite_ensure_cg_fns()) return NULL;
+    char key[128];
+    snprintf(key, sizeof(key), "%s|%s|%s", k1 ? k1 : "", k2 ? k2 : "", k3 ? k3 : "");
+
+    /* Choose authentic iOS 7.1.2 Settings palette & glyph style */
+    float r = 0.56f, g = 0.56f, b = 0.58f; /* default iOS 7.1.2 gray */
+    int glyph = 0; /* 0=gear/ring, 1=airplane, 2=wifi, 3=bt, 4=notif, 5=cc, 6=dnd, 7=sounds, 8=wallpaper, 9=privacy, 10=cloud, 11=cell, 12=lock */
+
+    if (lite_ci_has(key, "airplane")) {
+        r = 1.00f; g = 0.58f; b = 0.00f; glyph = 1;
+    } else if (lite_ci_has(key, "wifi")) {
+        r = 0.00f; g = 0.48f; b = 1.00f; glyph = 2;
+    } else if (lite_ci_has(key, "bluetooth")) {
+        r = 0.00f; g = 0.46f; b = 0.96f; glyph = 3;
+    } else if (lite_ci_has(key, "cellular") || lite_ci_has(key, "mobile_data") || lite_ci_has(key, "carrier") || lite_ci_has(key, "hotspot") || lite_ci_has(key, "battery")) {
+        r = 0.30f; g = 0.85f; b = 0.39f; glyph = 11;
+    } else if (lite_ci_has(key, "notif")) {
+        r = 1.00f; g = 0.23f; b = 0.19f; glyph = 4;
+    } else if (lite_ci_has(key, "control")) {
+        r = 0.56f; g = 0.56f; b = 0.58f; glyph = 5;
+    } else if (lite_ci_has(key, "dnd") || lite_ci_has(key, "disturb")) {
+        r = 0.35f; g = 0.34f; b = 0.84f; glyph = 6;
+    } else if (lite_ci_has(key, "general")) {
+        r = 0.56f; g = 0.56f; b = 0.58f; glyph = 0;
+    } else if (lite_ci_has(key, "sound")) {
+        r = 1.00f; g = 0.18f; b = 0.33f; glyph = 7;
+    } else if (lite_ci_has(key, "wallpaper") || lite_ci_has(key, "bright") || lite_ci_has(key, "display")) {
+        r = 0.20f; g = 0.67f; b = 0.86f; glyph = 8;
+    } else if (lite_ci_has(key, "privacy")) {
+        r = 0.00f; g = 0.48f; b = 1.00f; glyph = 9;
+    } else if (lite_ci_has(key, "icloud") || lite_ci_has(key, "castle") || lite_ci_has(key, "account")) {
+        r = 0.24f; g = 0.68f; b = 0.98f; glyph = 10;
+    } else if (lite_ci_has(key, "passcode") || lite_ci_has(key, "touchid") || lite_ci_has(key, "security")) {
+        r = 1.00f; g = 0.23f; b = 0.19f; glyph = 12;
+    } else if (lite_ci_has(key, "twitter") || lite_ci_has(key, "facebook") || lite_ci_has(key, "vimeo") || lite_ci_has(key, "flickr")) {
+        r = 0.20f; g = 0.60f; b = 0.95f; glyph = 10;
+    } else if (lite_ci_has(key, "victoria") || lite_ci_has(key, "nike")) {
+        r = 0.95f; g = 0.28f; b = 0.15f; glyph = 11;
+    }
+
+    CGSize sz = { 29.0f, 29.0f };
+    gLiteCG.begin(sz, 0, 1.0f);
+    void *ctx = gLiteCG.get_ctx();
+    if (ctx) {
+        if (gLiteCG.clip) {
+            lite_add_rounded_rect_path(ctx, 0.0f, 0.0f, 29.0f, 29.0f, 6.5f);
+            gLiteCG.clip(ctx);
+        }
+        gLiteCG.set_fill(ctx, r, g, b, 1.0f);
+        CGRect full = { { 0.0f, 0.0f }, { 29.0f, 29.0f } };
+        gLiteCG.fill_rect(ctx, full);
+
+        gLiteCG.set_fill(ctx, 1.0f, 1.0f, 1.0f, 1.0f);
+        if (gLiteCG.set_stroke) gLiteCG.set_stroke(ctx, 1.0f, 1.0f, 1.0f, 1.0f);
+        if (gLiteCG.set_cap) gLiteCG.set_cap(ctx, 1 /* kCGLineCapRound */);
+
+        if (glyph == 1 && gLiteCG.set_lw && gLiteCG.move_to && gLiteCG.line_to && gLiteCG.stroke_path) {
+            /* Airplane */
+            gLiteCG.set_lw(ctx, 2.4f);
+            gLiteCG.begin_path(ctx);
+            gLiteCG.move_to(ctx, 14.5f, 5.5f);  gLiteCG.line_to(ctx, 14.5f, 23.0f);
+            gLiteCG.move_to(ctx, 6.5f, 15.0f);  gLiteCG.line_to(ctx, 22.5f, 15.0f);
+            gLiteCG.move_to(ctx, 10.5f, 21.5f); gLiteCG.line_to(ctx, 18.5f, 21.5f);
+            gLiteCG.stroke_path(ctx);
+        } else if (glyph == 2 && gLiteCG.set_lw && gLiteCG.add_arc && gLiteCG.stroke_path && gLiteCG.fill_ellipse) {
+            /* Wi-Fi arcs + dot */
+            gLiteCG.set_lw(ctx, 2.0f);
+            gLiteCG.begin_path(ctx);
+            gLiteCG.add_arc(ctx, 14.5f, 21.5f, 11.5f, 3.85f, 5.57f, 0);
+            gLiteCG.stroke_path(ctx);
+            gLiteCG.begin_path(ctx);
+            gLiteCG.add_arc(ctx, 14.5f, 21.5f, 7.2f, 3.85f, 5.57f, 0);
+            gLiteCG.stroke_path(ctx);
+            CGRect dot = { { 12.7f, 19.3f }, { 3.6f, 3.6f } };
+            gLiteCG.fill_ellipse(ctx, dot);
+        } else if (glyph == 3 && gLiteCG.set_lw && gLiteCG.move_to && gLiteCG.line_to && gLiteCG.stroke_path) {
+            /* Bluetooth rune */
+            gLiteCG.set_lw(ctx, 1.9f);
+            gLiteCG.begin_path(ctx);
+            gLiteCG.move_to(ctx, 14.5f, 5.5f);  gLiteCG.line_to(ctx, 14.5f, 23.5f);
+            gLiteCG.move_to(ctx, 14.5f, 5.5f);  gLiteCG.line_to(ctx, 19.5f, 10.5f); gLiteCG.line_to(ctx, 10.0f, 18.5f);
+            gLiteCG.move_to(ctx, 10.0f, 10.5f); gLiteCG.line_to(ctx, 19.5f, 18.5f); gLiteCG.line_to(ctx, 14.5f, 23.5f);
+            gLiteCG.stroke_path(ctx);
+        } else if (glyph == 4 && gLiteCG.fill_ellipse) {
+            /* Notification Center badge */
+            CGRect box = { { 6.5f, 8.5f }, { 14.0f, 14.0f } };
+            lite_add_rounded_rect_path(ctx, box.origin.x, box.origin.y, box.size.w, box.size.h, 3.0f);
+            if (gLiteCG.fill_path) gLiteCG.fill_path(ctx);
+            gLiteCG.set_fill(ctx, r, g, b, 1.0f);
+            CGRect cut = { { 16.0f, 5.0f }, { 8.0f, 8.0f } };
+            gLiteCG.fill_ellipse(ctx, cut);
+            gLiteCG.set_fill(ctx, 1.0f, 1.0f, 1.0f, 1.0f);
+            CGRect dot = { { 17.5f, 6.5f }, { 5.0f, 5.0f } };
+            gLiteCG.fill_ellipse(ctx, dot);
+        } else if (glyph == 5 && gLiteCG.set_lw && gLiteCG.move_to && gLiteCG.line_to && gLiteCG.stroke_path && gLiteCG.fill_ellipse) {
+            /* Control Center sliders */
+            gLiteCG.set_lw(ctx, 2.0f);
+            gLiteCG.begin_path(ctx);
+            gLiteCG.move_to(ctx, 6.0f, 10.5f); gLiteCG.line_to(ctx, 23.0f, 10.5f);
+            gLiteCG.move_to(ctx, 6.0f, 18.5f); gLiteCG.line_to(ctx, 23.0f, 18.5f);
+            gLiteCG.stroke_path(ctx);
+            CGRect k1 = { { 15.5f, 7.5f }, { 6.0f, 6.0f } };
+            CGRect k2 = { { 7.5f, 15.5f }, { 6.0f, 6.0f } };
+            gLiteCG.fill_ellipse(ctx, k1);
+            gLiteCG.fill_ellipse(ctx, k2);
+        } else if (glyph == 6 && gLiteCG.fill_ellipse) {
+            /* Do Not Disturb crescent moon */
+            CGRect m1 = { { 7.0f, 7.0f }, { 15.0f, 15.0f } };
+            gLiteCG.fill_ellipse(ctx, m1);
+            gLiteCG.set_fill(ctx, r, g, b, 1.0f);
+            CGRect m2 = { { 11.5f, 5.5f }, { 13.5f, 13.5f } };
+            gLiteCG.fill_ellipse(ctx, m2);
+        } else if (glyph == 7 && gLiteCG.set_lw && gLiteCG.add_arc && gLiteCG.stroke_path) {
+            /* Sounds speaker */
+            CGRect spk = { { 6.5f, 11.5f }, { 5.0f, 6.0f } };
+            gLiteCG.fill_rect(ctx, spk);
+            if (gLiteCG.move_to && gLiteCG.line_to && gLiteCG.fill_path) {
+                gLiteCG.begin_path(ctx);
+                gLiteCG.move_to(ctx, 10.5f, 11.5f); gLiteCG.line_to(ctx, 15.5f, 7.5f);
+                gLiteCG.line_to(ctx, 15.5f, 21.5f); gLiteCG.line_to(ctx, 10.5f, 17.5f);
+                gLiteCG.close_path(ctx);
+                gLiteCG.fill_path(ctx);
+            }
+            gLiteCG.set_lw(ctx, 1.8f);
+            gLiteCG.begin_path(ctx);
+            gLiteCG.add_arc(ctx, 15.5f, 14.5f, 5.5f, -0.7f, 0.7f, 0);
+            gLiteCG.stroke_path(ctx);
+        } else if (glyph == 8 && gLiteCG.fill_ellipse && gLiteCG.set_lw && gLiteCG.stroke_ellipse) {
+            /* Wallpaper & Brightness sun */
+            CGRect c1 = { { 9.5f, 9.5f }, { 10.0f, 10.0f } };
+            gLiteCG.fill_ellipse(ctx, c1);
+            gLiteCG.set_lw(ctx, 1.8f);
+            CGRect c2 = { { 6.0f, 6.0f }, { 17.0f, 17.0f } };
+            gLiteCG.stroke_ellipse(ctx, c2);
+        } else if (glyph == 10 && gLiteCG.fill_ellipse) {
+            /* iCloud */
+            CGRect a = { { 6.0f, 13.0f }, { 8.0f, 8.0f } };
+            CGRect b1 = { { 10.0f, 9.0f }, { 10.0f, 10.0f } };
+            CGRect c = { { 16.0f, 13.0f }, { 7.5f, 8.0f } };
+            CGRect base = { { 9.5f, 15.0f }, { 10.5f, 6.0f } };
+            gLiteCG.fill_ellipse(ctx, a);
+            gLiteCG.fill_ellipse(ctx, b1);
+            gLiteCG.fill_ellipse(ctx, c);
+            gLiteCG.fill_rect(ctx, base);
+        } else if (glyph == 11) {
+            /* Signal / Activity bars */
+            CGRect b1 = { { 6.5f, 18.0f }, { 3.2f, 5.5f } };
+            CGRect b2 = { { 11.0f, 14.0f }, { 3.2f, 9.5f } };
+            CGRect b3 = { { 15.5f, 10.0f }, { 3.2f, 13.5f } };
+            CGRect b4 = { { 20.0f, 6.5f }, { 3.2f, 17.0f } };
+            gLiteCG.fill_rect(ctx, b1); gLiteCG.fill_rect(ctx, b2);
+            gLiteCG.fill_rect(ctx, b3); gLiteCG.fill_rect(ctx, b4);
+        } else if ((glyph == 9 || glyph == 12) && gLiteCG.set_lw && gLiteCG.stroke_ellipse) {
+            /* Privacy / Passcode lock */
+            gLiteCG.set_lw(ctx, 2.0f);
+            CGRect sh = { { 10.5f, 6.5f }, { 8.0f, 8.0f } };
+            gLiteCG.stroke_ellipse(ctx, sh);
+            CGRect bd = { { 8.5f, 12.5f }, { 12.0f, 10.0f } };
+            lite_add_rounded_rect_path(ctx, bd.origin.x, bd.origin.y, bd.size.w, bd.size.h, 2.0f);
+            if (gLiteCG.fill_path) gLiteCG.fill_path(ctx);
+        } else if (gLiteCG.set_lw && gLiteCG.stroke_ellipse) {
+            /* General gear / default ring */
+            gLiteCG.set_lw(ctx, 2.5f);
+            CGRect ring = { { 7.5f, 7.5f }, { 14.0f, 14.0f } };
+            gLiteCG.stroke_ellipse(ctx, ring);
+            if (gLiteCG.fill_ellipse) {
+                CGRect inner = { { 12.0f, 12.0f }, { 5.0f, 5.0f } };
+                gLiteCG.fill_ellipse(ctx, inner);
+            }
+        }
+    }
+    id out = gLiteCG.get_img();
+    gLiteCG.end();
+    return out;
+}
+
+static void lite_prefs_fill_missing_icons(id specs) {
+    if (!specs || !objc_getClass("_UIBackdropView")) return;
+    static int sLoggedOnce = 0;
+
+    SEL sPropForKey = sel_registerName("propertyForKey:");
+    SEL sSetProp    = sel_registerName("setProperty:forKey:");
+    SEL sCellType   = sel_registerName("cellType");
+    SEL sName       = sel_registerName("name");
+    SEL sUTF8       = sel_registerName("UTF8String");
+
+    unsigned int cnt = MSG_UINT(specs, sCount);
+    int nNative = 0, nAppIcon = 0, nCar2x = 0, nPng = 0, nDrawn = 0;
+
+    for (unsigned int i = 0; i < cnt; i++) {
+        id sp = MSG_ID_UINT(specs, sObjAtIdx, i);
+        if (!sp) continue;
+
+        int ctype = ((int (*)(id, SEL))objc_msgSend)(sp, sCellType);
+        if (ctype == 0) continue; /* PSGroupCell */
+
+        id curIcon = MSG_ID1(sp, sPropForKey, nsstr("iconImage"));
+        if (curIcon) {
+            nNative++;
+            continue;
+        }
+
+        id oId   = MSG_ID1(sp, sPropForKey, nsstr("id"));
+        id oIC   = MSG_ID1(sp, sPropForKey, nsstr("iconCache"));
+        id oIcon = MSG_ID1(sp, sPropForKey, nsstr("icon"));
+        id oBnd  = MSG_ID1(sp, sPropForKey, nsstr("bundle"));
+        id oApp  = MSG_ID1(sp, sPropForKey, nsstr("appIDForLazyIcon"));
+        id oNm   = MSG_ID(sp, sName);
+
+        const char *sId   = oId   ? MSG_CSTR(oId,   sUTF8) : NULL;
+        const char *sIC   = oIC   ? MSG_CSTR(oIC,   sUTF8) : NULL;
+        const char *sIcon = oIcon ? MSG_CSTR(oIcon, sUTF8) : NULL;
+        const char *sBnd  = oBnd  ? MSG_CSTR(oBnd,  sUTF8) : NULL;
+        const char *sApp  = oApp  ? MSG_CSTR(oApp,  sUTF8) : NULL;
+        const char *sNm   = oNm   ? MSG_CSTR(oNm,   sUTF8) : NULL;
+
+        int src = 0;
+        id img = lite_prefs_try_real_icon(sIC, sIcon, sId, sBnd, sApp, &src);
+        if (img) {
+            if (src == 1) nAppIcon++;
+            else if (src == 2) nCar2x++;
+            else nPng++;
+        } else {
+            img = lite_prefs_draw_ios7_icon(sIC ? sIC : sId, sBnd, sNm);
+            if (img) {
+                src = 4;
+                nDrawn++;
+            }
+        }
+
+        if (img) {
+            MSG_VOID2(sp, sSetProp, img, nsstr("iconImage"));
+        }
+
+        if (!sLoggedOnce && (nAppIcon + nCar2x + nPng + nDrawn) <= 12) {
+            char rowBuf[224];
+            snprintf(
+                rowBuf, sizeof(rowBuf),
+                "[N31-PREFS] row id=%s iconCache=%s bundle=%s -> src=%d\n",
+                sId ? sId : "-", sIC ? sIC : "-", sBnd ? sBnd : "-", src
+            );
+            lite_prefs_log(rowBuf);
+        }
+    }
+
+    if (!sLoggedOnce) {
+        sLoggedOnce = 1;
+        char sumBuf[200];
+        snprintf(
+            sumBuf, sizeof(sumBuf),
+            "[N31-PREFS] summary (specs=%u): native=%d appIcon=%d car2x=%d png=%d drawn=%d\n",
+            cnt, nNative, nAppIcon, nCar2x, nPng, nDrawn
+        );
+        lite_prefs_log(sumBuf);
+    }
+}
+
 static id hook_prefs_specifiers(id self, SEL _cmd) {
     id specs = gOrigPrefsSpecifiers ? ((id (*)(id, SEL))gOrigPrefsSpecifiers)(self, _cmd) : NULL;
     if (!specs) return specs;
@@ -4661,6 +5207,7 @@ static id hook_prefs_specifiers(id self, SEL _cmd) {
             }
         }
     }
+    lite_prefs_fill_missing_icons(specs);
     return specs;
 }
 
@@ -6932,7 +7479,7 @@ static void n31_install_global_system_hooks(const char *bid) {
             }
         }
     }
-    if (bid && strcmp(bid, "com.apple.VoiceMemos") == 0 && !objc_getClass("SBLockScreenManager")) {
+    if (bid && strcmp(bid, "com.apple.VoiceMemos") == 0 && !objc_getClass("_UIBackdropView") && !objc_getClass("SBLockScreenManager")) {
         /* Voice Memos runs in N31_SCALE_STRETCH mode, so install CALayer.setMask: no-op globally
          * BEFORE n31_ui_setup_once() returns early for scaled-window apps! */
         n31_orig_layer_set_mask = swizzle_inst("CALayer", "setMask:", (IMP)n31_hook_vm_layer_set_mask);
