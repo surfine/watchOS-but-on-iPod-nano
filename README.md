@@ -172,7 +172,7 @@ All contributions are welcome. You do not need an iPod to start: NanoEmu runs ev
 - Get watchOS 3.0 and 4.3.2 to their interface.
 - Play sound through Lightning headphones (USB Audio Class).
 
-Engineering notes, test logs and the history of each fix are in [watchos/HANDOFF.md](watchos/HANDOFF.md) and [watchos/README.md](watchos/README.md).
+The scripts, shims and deployment details are described in [watchos/README.md](watchos/README.md).
 
 ## Technical overview
 
@@ -182,7 +182,7 @@ The nano's GPU has no driver that watchOS can use, so drawing happens on the CPU
 
 Music sync has two parts. On the Mac, [sync_music.py](watchos/tools/sync_music.py) writes songs and playlists into the disk image, and [usbmux_sync.py](watchos/tools/usbmux_sync.py) copies them over USB. For Finder sync, [n31_sync_shim.c](watchos/shims/n31_sync_shim.c) makes the nano answer as an iPod, and [finder_bridge.py](watchos/tools/finder_bridge.py) translates the sync protocol on the Mac.
 
-Both watchOS 1.0 builds are NonUI builds: the factory firmware Apple uses for engineering and production tests. Instead of the watch interface, they open a launcher for test apps. `12S12130e` opens SwitchBoard, the launcher of Apple's NonUI builds. It is built for armv7, not armv7k, which is why it was the first watch system to start on the nano. `12S34501f` opens Sightglass, Apple's diagnostics launcher, which took SwitchBoard's place on the watch. Sightglass lists test apps and scripts, and can restart the device or keep the display on. `12S12130e` does not contain it; `12S34501f` carries both launchers. On the nano, Sightglass runs with [a small stand-in](watchos/shims/sg_avstub.c) for an audio service the nano does not have.
+Both watchOS 1.0 builds are NonUI builds: the factory firmware Apple uses for engineering and production tests. Instead of the watch interface, they open a launcher for test apps. `12S12130e` opens SwitchBoard, the launcher of Apple's NonUI builds. It is built for armv7, not armv7k, which is why it was the first watch system to start on the nano. `12S34501f` opens Sightglass, Apple's diagnostics launcher, whose interface suits a watch screen better than SwitchBoard's. Sightglass lists test apps and scripts, and can restart the device or keep the display on. `12S12130e` does not contain Sightglass; `12S34501f` has both launchers. On the nano, Sightglass runs with [a small stand-in](watchos/shims/sg_avstub.c) for an audio service the nano does not have.
 
 ## Building from source
 

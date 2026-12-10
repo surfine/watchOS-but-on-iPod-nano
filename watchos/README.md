@@ -1,12 +1,9 @@
 # watchOS on the iPod nano 7G
 
-Scripts, shims and engineering notes for running watchOS on the 7th-generation iPod nano.
+Scripts and shims for running watchOS on the 7th-generation iPod nano.
 
 watchOS 2.1 boots on real hardware and draws its app grid on the nano's own screen.
 The [project README](../README.md) has the status table, the install steps and the recording.
-[HANDOFF.md](HANDOFF.md) has the engineering notes.
-
-![watchOS 2.1 App Grid on the nano's screen](screenshots/real-device-appgrid.jpg)
 
 ## What is in here
 
@@ -29,7 +26,6 @@ The [project README](../README.md) has the status table, the install steps and t
 | `patches/` | XNU kernel bringup patches. |
 | `run/` | NanoEmu runner scripts (`run-emu-ctl.sh`, with `-audiodev coreaudio,id=snd0`). |
 | `screenshots/` | Captured frames, real-device photos and the recording used by the README. |
-| `HANDOFF.md` | Engineering notes: every experiment, dead end and measurement. |
 
 ## Deployment facts that decide whether it boots
 
