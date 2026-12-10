@@ -4,7 +4,7 @@ English | [正體中文](README.zh-TW.md)
 
 **The thinnest watchOS device: 5.4 mm.**
 
-watchOS on the iPod nano 7th generation turns the nano into a standalone watch. It runs Apple's own watchOS on the nano's 240×432 screen, with no iPhone to pair. watchOS 2.1, watchOS 1.0 and Apple's internal diagnostics build run on a real nano. watchOS 2.2, 2.2.1 and 2.2.2 run in the [NanoEmu](https://github.com/tenspav/NanoEmu) emulator.
+watchOS on the iPod nano 7th generation turns the nano into a standalone watch. It runs Apple's own watchOS on the nano's 240×432 screen, with no iPhone to pair. watchOS 2.1 and two watchOS 1.0 NonUI builds, Apple's internal factory firmware, run on a real nano. watchOS 2.2, 2.2.1 and 2.2.2 run in the [NanoEmu](https://github.com/tenspav/NanoEmu) emulator.
 
 This project is an independent derivative of [iOSOniPodNano](https://github.com/nfzerox/iOSOniPodNano).
 
@@ -58,7 +58,7 @@ The 2.2 App Grid, 2.2.1 Settings, Stopwatch and Alarm, and 2.2.2 Settings, Gener
 
 Modular, Time-Lapse, Astronomy and Photos. Photos shows its empty state because no iPhone has synced an album.
 
-### watchOS 1.0 and the diagnostics build
+### watchOS 1.0 NonUI builds
 
 <p>
   <img src="watchos/screenshots/watchos1-switchboard.png" width="160" alt="watchOS 1.0 SwitchBoard">
@@ -66,7 +66,7 @@ Modular, Time-Lapse, Astronomy and Photos. Photos shows its empty state because 
   <img src="watchos/screenshots/sightglass-12s34501f.png" width="160" alt="Sightglass on build 12S34501f">
 </p>
 
-The watchOS 1.0 factory SwitchBoard, its Console app, and Sightglass, Apple's factory diagnostics app, on build 12S34501f.
+SwitchBoard and its Console app on 12S12130e, and Sightglass on 12S34501f.
 
 ### Video
 
@@ -79,8 +79,8 @@ The watchOS 1.0 factory SwitchBoard, its Console app, and Sightglass, Apple's fa
 | Build | Real nano 7G | NanoEmu |
 | --- | --- | --- |
 | watchOS 2.1 (13S661) | Works | Works |
-| watchOS 1.0 (12S12130e, factory SwitchBoard) | Works | Works |
-| Diagnostics build 12S34501f (Sightglass) | Works | Works |
+| watchOS 1.0 NonUI 12S12130e (SwitchBoard) | Works | Works |
+| watchOS 1.0 NonUI 12S34501f (Sightglass) | Works | Works |
 | watchOS 2.2 (13V144) | Not tested | Works |
 | watchOS 2.2.1 (13V420) | Not tested | Works |
 | watchOS 2.2.2 (13V604) | Not tested | Works, including watch faces. Starts on the App Grid |
@@ -117,7 +117,7 @@ Then:
 
 The first start takes longer than later ones, because watchOS builds its list of apps.
 
-watchOS 1.0 and Sightglass are installed the same way from their own releases. Their scripts start from your own copy of Apple's factory image (`patch-watchos1.sh`) or of build 12S34501f (`patch-sightglass.sh`), and each release lists the file it expects.
+The two watchOS 1.0 NonUI builds install the same way from their own releases. Their scripts start from your own copy of 12S12130e (`patch-watchos1.sh`) or 12S34501f (`patch-sightglass.sh`), and each release lists the file it expects.
 
 If Auto-Boot does not start watchOS, open the iOS app on the nano and pick the image by hand.
 
@@ -125,7 +125,7 @@ If Auto-Boot does not start watchOS, open the iOS app on the nano and pick the i
 
 ### Which version should I install?
 
-watchOS 2.1. It is the version with the full watch interface that has been tested on a real nano. watchOS 1.0 is Apple's factory test system and only has test apps.
+watchOS 2.1. It is the version with the full watch interface that has been tested on a real nano. The watchOS 1.0 NonUI builds are Apple's factory firmware and only have test apps.
 
 ### Can I keep watchOS 1.0 and 2.1 on the nano at the same time?
 
@@ -182,7 +182,7 @@ The nano's GPU has no driver that watchOS can use, so drawing happens on the CPU
 
 Music sync has two parts. On the Mac, [sync_music.py](watchos/tools/sync_music.py) writes songs and playlists into the disk image, and [usbmux_sync.py](watchos/tools/usbmux_sync.py) copies them over USB. For Finder sync, [n31_sync_shim.c](watchos/shims/n31_sync_shim.c) makes the nano answer as an iPod, and [finder_bridge.py](watchos/tools/finder_bridge.py) translates the sync protocol on the Mac.
 
-watchOS 1.0 is Apple's factory image `12S12130e`, the only complete watchOS 1.0 system that is public. It is built for armv7, not armv7k, which is why it was the first watch system to start on the nano. The diagnostics build `12S34501f` runs Sightglass with [a small stand-in](watchos/shims/sg_avstub.c) for an audio service the nano does not have.
+Both watchOS 1.0 builds are NonUI builds: the factory firmware Apple uses for engineering and production tests. Instead of the watch interface, they open a launcher for test apps. `12S12130e` opens SwitchBoard, the launcher of Apple's NonUI builds. It is built for armv7, not armv7k, which is why it was the first watch system to start on the nano. `12S34501f` opens Sightglass, Apple's diagnostics launcher, which took SwitchBoard's place on the watch. Sightglass lists test apps and scripts, and can restart the device or keep the display on. `12S12130e` does not contain it; `12S34501f` carries both launchers. On the nano, Sightglass runs with [a small stand-in](watchos/shims/sg_avstub.c) for an audio service the nano does not have.
 
 ## Building from source
 

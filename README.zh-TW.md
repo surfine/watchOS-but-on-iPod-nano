@@ -4,7 +4,7 @@
 
 **最薄的 watchOS 裝置：5.4 毫米。**
 
-這個專案讓 iPod nano 第 7 代變成一支獨立的手錶。它在 nano 240×432 的螢幕上跑 Apple 原廠的 watchOS，不需要配對 iPhone。watchOS 2.1、watchOS 1.0 和 Apple 的內部診斷版本都能在真機上跑；watchOS 2.2、2.2.1 和 2.2.2 能在 [NanoEmu](https://github.com/tenspav/NanoEmu) 模擬器裡跑。
+這個專案讓 iPod nano 第 7 代變成一支獨立的手錶。它在 nano 240×432 的螢幕上跑 Apple 原廠的 watchOS，不需要配對 iPhone。watchOS 2.1 和兩個 watchOS 1.0 NonUI 版本（Apple 內部的工廠韌體）都能在真機上跑；watchOS 2.2、2.2.1 和 2.2.2 能在 [NanoEmu](https://github.com/tenspav/NanoEmu) 模擬器裡跑。
 
 本專案是 [iOSOniPodNano](https://github.com/nfzerox/iOSOniPodNano) 的獨立衍生版本。
 
@@ -58,7 +58,7 @@
 
 依序是 Modular、縮時攝影、天文和照片。照片錶面顯示的是空白狀態，因為沒有 iPhone 同步過相簿。
 
-### watchOS 1.0 與診斷版本
+### watchOS 1.0 NonUI 版本
 
 <p>
   <img src="watchos/screenshots/watchos1-switchboard.png" width="160" alt="watchOS 1.0 SwitchBoard">
@@ -66,7 +66,7 @@
   <img src="watchos/screenshots/sightglass-12s34501f.png" width="160" alt="12S34501f 上的 Sightglass">
 </p>
 
-依序是 watchOS 1.0 的工廠 SwitchBoard、它的 Console App，以及版本 12S34501f 上的 Sightglass（Apple 的工廠診斷 App）。
+依序是 12S12130e 的 SwitchBoard 和它的 Console App，以及 12S34501f 的 Sightglass。
 
 ### 影片
 
@@ -79,8 +79,8 @@
 | 版本 | 實體 nano 7G | NanoEmu |
 | --- | --- | --- |
 | watchOS 2.1（13S661） | 可用 | 可用 |
-| watchOS 1.0（12S12130e，工廠 SwitchBoard） | 可用 | 可用 |
-| 診斷版本 12S34501f（Sightglass） | 可用 | 可用 |
+| watchOS 1.0 NonUI 12S12130e（SwitchBoard） | 可用 | 可用 |
+| watchOS 1.0 NonUI 12S34501f（Sightglass） | 可用 | 可用 |
 | watchOS 2.2（13V144） | 還沒測試 | 可用 |
 | watchOS 2.2.1（13V420） | 還沒測試 | 可用 |
 | watchOS 2.2.2（13V604） | 還沒測試 | 可用，錶面也畫得出來。開機停在 App 格狀畫面 |
@@ -117,7 +117,7 @@
 
 第一次開機會比之後久一點，因為 watchOS 要建立 App 清單。
 
-watchOS 1.0 和 Sightglass 也用同樣的方式，從各自的 release 安裝。它們的腳本以你自己的 Apple 工廠映像檔（`patch-watchos1.sh`）或版本 12S34501f（`patch-sightglass.sh`）為起點，各個 release 都寫明需要哪個檔案。
+兩個 watchOS 1.0 NonUI 版本也用同樣的方式，從各自的 release 安裝。它們的腳本以你自己的 12S12130e（`patch-watchos1.sh`）或 12S34501f（`patch-sightglass.sh`）為起點，各個 release 都寫明需要哪個檔案。
 
 如果 Auto-Boot 沒有啟動 watchOS，請打開 nano 上的 iOS App，手動選擇映像檔。
 
@@ -125,7 +125,7 @@ watchOS 1.0 和 Sightglass 也用同樣的方式，從各自的 release 安裝�
 
 ### 該裝哪個版本？
 
-watchOS 2.1。它有完整的手錶介面，也在真機上測試過。watchOS 1.0 是 Apple 的工廠測試系統，裡面只有測試用的 App。
+watchOS 2.1。它有完整的手錶介面，也在真機上測試過。watchOS 1.0 NonUI 版本是 Apple 的工廠韌體，裡面只有測試用的 App。
 
 ### 可以同時在 nano 上放 watchOS 1.0 和 2.1 嗎？
 
@@ -182,7 +182,7 @@ nano 的 GPU 沒有 watchOS 能用的驅動程式，所以畫面由 CPU 繪製�
 
 音樂同步分兩部分。在 Mac 上，[sync_music.py](watchos/tools/sync_music.py) 把歌曲和播放列表寫進磁碟映像檔，[usbmux_sync.py](watchos/tools/usbmux_sync.py) 透過 USB 複製過去。要用 Finder 同步時，[n31_sync_shim.c](watchos/shims/n31_sync_shim.c) 讓 nano 以 iPod 的身分回應，[finder_bridge.py](watchos/tools/finder_bridge.py) 在 Mac 上轉譯同步協定。
 
-watchOS 1.0 用的是 Apple 的工廠映像 `12S12130e`，也是唯一公開、完整的 watchOS 1.0 系統。它是為 armv7 而不是 armv7k 建置的，這也是它成為第一個在 nano 上啟動的手錶系統的原因。診斷版本 `12S34501f` 跑 Sightglass 時，用[一個小替身](watchos/shims/sg_avstub.c)代替 nano 上沒有的音訊服務。
+兩個 watchOS 1.0 版本都是 NonUI 版本，也就是 Apple 做工程測試和產線測試用的工廠韌體。它們不開手錶介面，而是開一個啟動測試 App 的啟動器。`12S12130e` 開的是 SwitchBoard，也就是 Apple NonUI 版本的啟動器。它是為 armv7 而不是 armv7k 建置的，這也是它成為第一個在 nano 上啟動的手錶系統的原因。`12S34501f` 開的是 Sightglass，Apple 的診斷啟動器，在手錶上接替了 SwitchBoard。Sightglass 列出測試 App 和腳本，也能重新開機或讓螢幕保持常亮。`12S12130e` 裡沒有它，`12S34501f` 則兩個啟動器都有。在 nano 上跑 Sightglass 時，用[一個小替身](watchos/shims/sg_avstub.c)代替 nano 上沒有的音訊服務。
 
 ## 從原始碼建置
 
