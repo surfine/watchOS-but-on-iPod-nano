@@ -1,0 +1,45 @@
+Subject: [PATCH] N31: accept iOS 10 MAP_MEM_VM_SHARE on memory entries
+
+WHAT THIS IS
+------------
+Applies after 0007 through 0014. Behaviour for ios_ver >= 10 only.
+
+BEHAVIOUR (ios_ver >= 10)
+  mach_make_memory_entry_64 drops permission bit 0x400000
+  (MAP_MEM_VM_SHARE in the iOS 10 flag slot) before the Darwin-13
+  unknown-flag check. The parent-less path already shares the named
+  object. ios_ver < 10 does not change the permission word.
+
+DIAGNOSTIC
+  N31 mementry drop VM_SHARE perm=...
+  at most 4 times.
+
+--- a/xnu/osfmk/vm/vm_user.c
++++ b/xnu/osfmk/vm/vm_user.c
+@@ -1936,6 +1936,26 @@
+ 
+ 	boolean_t		force_shadow = FALSE;
+ 
++#if defined(BOARD_CONFIG_S5L8740_N31)
++	/*
++	 * BEHAVIOUR, ios_ver >= 10.
++	 * watchOS 4 libdispatch calls mach_make_memory_entry_64 with
++	 * permission 0x00400001: VM_PROT_READ plus MAP_MEM_VM_SHARE in the
++	 * iOS 10 flag slot (0x400000). This kernel rejects that bit and
++	 * returns KERN_INVALID_VALUE, which libdispatch turns into
++	 * "Unable to make memory port". The parent-less path below already
++	 * shares the named object, so drop only that bit. ios_ver < 10
++	 * keeps the original check.
++	 */
++	if (ios7_compat_ios_ver() >= 10 && (permission & 0x400000)) {
++		static int n31_vmshare_logs;
++		if (n31_vmshare_logs < 4) {
++			n31_vmshare_logs++;
++			printf("N31 mementry drop VM_SHARE perm=0x%x\n", permission);
++		}
++		permission &= ~0x400000;
++	}
++#endif
+ 	if (((permission & 0x00FF0000) &
+ 	     ~(MAP_MEM_ONLY |
+ 	       MAP_MEM_NAMED_CREATE |

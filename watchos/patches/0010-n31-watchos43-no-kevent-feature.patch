@@ -1,0 +1,53 @@
+Subject: [PATCH] N31: boot-arg to hide PTHREAD_FEATURE_KEVENT from bsdthread_register
+
+WHAT THIS IS
+------------
+Fourth patch in the watchOS 4.3.2 (15U70) series. Applies after 0007, 0008
+and 0009. Those three do not touch this file, so the hunk is against HEAD.
+
+BEHAVIOUR (gated on ios_ver >= 10 AND n31_no_kevent_feature=1; default off)
+  bsdthread_register returns 0x4000001f instead of 0x4000005f.
+  0x4000005f includes PTHREAD_FEATURE_KEVENT (0x40). 0x4000001f is the mask
+  ios_ver >= 8 already returns. ios_ver < 10 does not enter this branch.
+
+DIAGNOSTIC
+  One printf, only when the override is taken:
+    N31 bsdthread_register features=0x4000001f (n31_no_kevent_feature)
+  It cannot fire on ios_ver=9.
+
+RESULT (w48a, measured; this patch is NOT the spawn fix)
+  With the boot-arg set, launchd gets r0=0x4000001f and then traps:
+  udf at libdispatch, string "BUG IN LIBDISPATCH: Root queue initialization
+  failed". 0 posix_spawn, 0 kevent_id, 0 panic. The 4.3.2 libdispatch binary
+  has no manager-thread fallback: bit 0x40 clear and bit 0x10 set is an
+  unconditional trap. Leave the boot-arg off (default 0x4000005f) unless
+  deliberately repeating w48a. See HANDOFF.md, E5 section.
+
+--- a/xnu/bsd/kern/pthread_synch.c
++++ b/xnu/bsd/kern/pthread_synch.c
+@@ -510,8 +510,23 @@
+ 
+ #if defined(BOARD_CONFIG_S5L8740_N31)
+ 	if (ios7_compat_ios_ver() >= 10) {
+-		/* iOS 10 libdispatch requires PTHREAD_FEATURE_KEVENT (0x40) in addition to iOS 8/9 bits */
+-		*retval = 0x4000005f;
++		/*
++		 * BEHAVIOUR, boot-arg, default off, ios_ver >= 10 only.
++		 * 0x4000005f advertises PTHREAD_FEATURE_KEVENT (0x40). libdispatch
++		 * then takes the kevent-direct workqueue path, which this tree
++		 * cannot deliver. n31_no_kevent_feature=1 reports the ios_ver>=8
++		 * mask (0x4000001f) instead. Absent or 0 keeps 0x4000005f.
++		 * DIAGNOSTIC: the printf fires only when the override is taken.
++		 */
++		int n31_no_kevent = 0;
++		if (PE_parse_boot_argn("n31_no_kevent_feature", &n31_no_kevent,
++		    sizeof(n31_no_kevent)) && n31_no_kevent) {
++			*retval = 0x4000001f;
++			printf("N31 bsdthread_register features=0x4000001f (n31_no_kevent_feature)\n");
++		} else {
++			/* iOS 10 libdispatch requires PTHREAD_FEATURE_KEVENT (0x40) in addition to iOS 8/9 bits */
++			*retval = 0x4000005f;
++		}
+ 	} else if (ios7_compat_ios_ver() >= 8) {
+ 		/* DISPATCHFUNC(1)|FINEPRIO(2)|BSDTHREADCTL(4)|SETSELF(8)|QOS_MAINTENANCE(0x10)|QOS_DEFAULT(0x40000000) */
+ 		*retval = 0x4000001f;

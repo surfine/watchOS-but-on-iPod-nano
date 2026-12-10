@@ -1,0 +1,149 @@
+Subject: [PATCH] N31: watchOS 4.3.2 kevent_id (syscall 375) with the MEASURED armv7k ABI
+
+WHAT THIS IS
+------------
+The bench experiment behind HANDOFF 10.5-10.7: watchOS 4.3.2's libdispatch calls
+syscall 375 (kevent_id) and our Darwin-13 kernel only implements up to 374, so
+libdispatch turns the ENOSYS into a DISPATCH_CLIENT_CRASH -> udf trap and
+launchd dies in a crash loop.
+
+This patch adds syscall 375 to the kernel with the argument layout MEASURED on
+the bench (not guessed): the first argument of kevent_id is a 64-bit id, so it
+occupies the aligned register pair r0:r1 and every following argument shifts by
+one slot:
+
+    374 kevent_qos : fd=r0 changelist=r1 nchanges=r2 eventlist=r3
+                     nevents=r4 data_out=r5 data_available=r6  flags=sp+28
+    375 kevent_id  : id=r0:r1 changelist=r2 nchanges=r3 eventlist=r4
+                     nevents=r5 data_out=r6 data_available=sp+28 flags=sp+32
+
+It also adds the N31-KEV374 / N31-KEV375 / N31-KEVQ debug prints used to take
+those measurements (all of them are diagnostic only).
+
+WHAT IT IS NOT
+--------------
+This is NOT a fix.  Upstream XNU routes kevent_id to the dynamic/workloop
+kqueue named by the id (KEVENT_FLAG_WORKLOOP | KEVENT_FLAG_DYNAMIC_KQUEUE) and
+answers ENOENT when that kqueue does not exist yet.  We do not have that
+machinery (it is XNU 10+ kqworkq/kqworkloop), so this patch approximates it by
+registering on the process workqueue kqueue with the same iskev64==2 path that
+kevent_qos uses.  Measured effect (run w43g): the libdispatch crash count drops
+from 134,406 to 13,985 and the fault moves to a different function, but the
+process still dies, because the real dynamic-kqueue semantics are missing.
+
+STATUS: diagnostic patch, NOT applied to the repo core.  Applying it requires
+user approval and a rerun of the watchOS 2.1 regression.
+--- a/xnu/bsd/dev/arm/unix_syscalls.c
++++ b/xnu/bsd/dev/arm/unix_syscalls.c
+@@ -778,7 +778,71 @@
+                                (int)state->r[first + 2], (user_addr_t)state->r[first + 3],
+                                (int)state->r[first + 4], (user_addr_t)state->r[first + 5],
+                                (user_addr_t)state->r[first + 6], qos_flags,
++                               &uthread->uu_rval[0]);
++        {
++            static unsigned int dbg = 0;
++            if (dbg < 8) {
++                uint32_t st[6];
++                unsigned int k;
++                for (k = 0; k < 6; k++)
++                    (void)copyin((user_addr_t)(state->sp + 16U + 4U * k), &st[k], 4);
++                dbg++;
++                printf("N31-KEV374 r0=%x r1=%x r2=%x r3=%x r4=%x r5=%x r6=%x r7=%x r8=%x r9=%x sp=%x st=%x,%x,%x,%x,%x,%x fl=%x\n",
++                       (unsigned)state->r[0], (unsigned)state->r[1], (unsigned)state->r[2],
++                       (unsigned)state->r[3], (unsigned)state->r[4], (unsigned)state->r[5],
++                       (unsigned)state->r[6], (unsigned)state->r[7], (unsigned)state->r[8],
++                       (unsigned)state->r[9], (unsigned)state->sp, st[0], st[1], st[2],
++                       st[3], st[4], st[5], (unsigned)qos_flags);
++            }
++        }
++    } else if (code == 375 && ios7_compat_vmabi_enabled()) {
++        /* watchOS 4+: kevent_id(uint64_t id, changelist, nchanges, eventlist, nevents,
++         * data_out, data_available, flags).
++         *
++         * MEASURED armv7k watchOS 4.3.2 layout (N31-KEV375 trace, libsystem_kernel
++         * stub at cache 0x1a919c40 does "mov ip,#0x100; orr ip,ip,#0x77; svc #0x80"):
++         *   id            = r0:r1   (64 bit -> aligned register pair, shifts the rest)
++         *   changelist    = r2
++         *   nchanges      = r3
++         *   eventlist     = r4      (stack slot 0)
++         *   nevents       = r5      (stack slot 1)
++         *   data_out      = r6      (stack slot 2)
++         *   data_available= sp+28   (stack slot 3)
++         *   flags         = sp+32   (stack slot 4)
++         * Upstream XNU routes this to the dynamic/workloop kqueue named by id
++         * (KEVENT_FLAG_WORKLOOP|KEVENT_FLAG_DYNAMIC_KQUEUE).  We do not have that
++         * machinery, so (experiment) register on the process workqueue kqueue with
++         * the same iskev64==2 path kevent_qos uses, so that libdispatch stops
++         * seeing an error (libdispatch turns any kevent error into a udf trap). */
++        extern int n31_kevent_qos(proc_t, int, user_addr_t, int, user_addr_t, int,
++                                  user_addr_t, user_addr_t, unsigned int, int32_t *);
++        unsigned int first = shift_args ? 1 : 0;
++        uint32_t qos_flags = 0;
++        uint32_t data_avail_addr = 0;
++        if (!shift_args && !(state->sp & 3U)) {
++            (void)copyin((user_addr_t)(state->sp + 32U), &qos_flags, sizeof(qos_flags));
++            (void)copyin((user_addr_t)(state->sp + 28U), &data_avail_addr, sizeof(data_avail_addr));
++        }
++        error = n31_kevent_qos(p, -1, (user_addr_t)state->r[first + 2],
++                               (int)state->r[first + 3], (user_addr_t)state->r[first + 4],
++                               (int)state->r[first + 5], (user_addr_t)state->r[first + 6],
++                               (user_addr_t)data_avail_addr, qos_flags | 0x20U,
+                                &uthread->uu_rval[0]);
++        {
++            static unsigned int dbg = 0;
++            if (dbg < 8) {
++                uint32_t st[6];
++                unsigned int k;
++                for (k = 0; k < 6; k++)
++                    (void)copyin((user_addr_t)(state->sp + 16U + 4U * k), &st[k], 4);
++                dbg++;
++                printf("N31-KEV375 r0=%x r1=%x r2=%x r3=%x r4=%x r5=%x r6=%x r8=%x sp=%x st=%x,%x,%x,%x,%x,%x fl=%x\n",
++                       (unsigned)state->r[0], (unsigned)state->r[1], (unsigned)state->r[2],
++                       (unsigned)state->r[3], (unsigned)state->r[4], (unsigned)state->r[5],
++                       (unsigned)state->r[6], (unsigned)state->r[8], (unsigned)state->sp,
++                       st[0], st[1], st[2], st[3], st[4], st[5], (unsigned)qos_flags);
++            }
++        }
+     } else if ((code >= 490 && code <= 493) && ios7_compat_vmabi_enabled()) {
+         /* iOS 9+: netagent_trigger(490), stack_snapshot_with_config(491),
+          * microstackshot(492), grab_pgo_data(493) */
+--- a/xnu/bsd/kern/kern_event.c
++++ b/xnu/bsd/kern/kern_event.c
+@@ -1633,6 +1633,14 @@
+ 			printf("N31 kevent_qos: %s(%d) fd=%d nch=%d nev=%d dout=0x%x avail=%u fl=0x%x\n",
+ 			       p->p_comm, p->p_pid, fd, nchanges, nevents,
+ 			       (unsigned)data_out, (unsigned)avail32, flags);
++		}
++	}
++	{
++		static unsigned int ent = 0;
++		if (ent < 16) {
++			ent++;
++			printf("N31-KEVQ enter %s(%d) fd=%d nch=%d nev=%d fl=0x%x\n",
++			       p->p_comm, p->p_pid, fd, nchanges, nevents, (unsigned)flags);
+ 		}
+ 	}
+ 	if (flags & N31_KEVENT_FLAG_WORKQ) {
+@@ -1674,8 +1682,20 @@
+ 	ut->uu_kevent.ss_kevent.qos_data_avail_uptr = data_available;
+ 	ut->uu_kevent.ss_kevent.qos_data_avail = (user_size_t)avail32;
+ 	ut->uu_kevent.ss_kevent.qos_flags = flags;
+-	return kevent_internal(p, 2, changelist, nchanges, ueventlist, nevents,
+-			       fd, USER_ADDR_NULL, flags, retval);
++	{
++		int e2 = kevent_internal(p, 2, changelist, nchanges, ueventlist, nevents,
++		                         fd, USER_ADDR_NULL, flags, retval);
++		{
++			static unsigned int dbg = 0;
++			if (dbg < 12) {
++				dbg++;
++				printf("N31-KEVQ else fd=%d nch=%d nev=%d dout=0x%x davail=0x%x fl=0x%x -> e=%d\n",
++				       fd, nchanges, nevents, (unsigned)data_out,
++				       (unsigned)data_available, (unsigned)flags, e2);
++			}
++		}
++		return e2;
++	}
+ }
+ #endif
+ 

@@ -1,0 +1,38 @@
+Subject: [PATCH] N31: log launchd posix_spawn paths
+
+WHAT THIS IS
+------------
+Diagnostic only. Applies after 0007, 0008, 0009, 0010 and 0011.
+Does not change spawn results.
+
+DIAGNOSTIC (ios_ver >= 10, pid 1, first 32 calls)
+  N31 spawn path '<path>'
+  w48b and w48c each had two posix_spawn returns of error=2 with no path.
+  ios_ver < 10 does not print this.
+
+--- a/xnu/bsd/kern/kern_exec.c
++++ b/xnu/bsd/kern/kern_exec.c
+@@ -1808,7 +1808,23 @@ posix_spawn(proc_t ap, struct posix_spawn_args *uap, int32_t *retval)
+ 	origvap = (struct vnode_attr *) (bufp + sizeof(*imgp) + sizeof(*vap));
+ 
+ 	/* Initialize the common data in the image_params structure */
+ 	imgp->ip_user_fname = uap->path;
++#if defined(BOARD_CONFIG_S5L8740_N31)
++	/*
++	 * DIAGNOSTIC, ios_ver >= 10, pid 1 only, first 32 spawns.
++	 * w48b/w48c had two posix_spawn error=2 whose paths were not printed.
++	 */
++	if (ios7_compat_ios_ver() >= 10 && ap->p_pid == 1) {
++		static unsigned int n31_spawn_path_logs;
++		char n31sp[160];
++		size_t n31sl = 0;
++		if (n31_spawn_path_logs < 32 &&
++		    copyinstr(uap->path, n31sp, sizeof(n31sp), &n31sl) == 0) {
++			n31_spawn_path_logs++;
++			printf("N31 spawn path '%s'\n", n31sp);
++		}
++	}
++#endif
+ 	imgp->ip_user_argv = uap->argv;
+ 	imgp->ip_user_envv = uap->envp;
+ 	imgp->ip_vattr = vap;

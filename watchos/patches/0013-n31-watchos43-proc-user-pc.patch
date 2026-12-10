@@ -1,0 +1,55 @@
+Subject: [PATCH] N31: print user PC of large processes at 30/90/180s
+
+WHAT THIS IS
+------------
+Diagnostic only. Applies after 0007 through 0012. Does not change
+scheduling or exit.
+
+DIAGNOSTIC
+  The existing N31-PROCS line gains, for pid>1, up to three threads:
+    {pc=0x........ <wmesg>}
+  wmesg is "-" when the thread is not sleeping in the kernel.
+  ios_ver is not consulted; the print still only happens on the N31
+  board config, at the same four timestamps as before.
+
+--- a/xnu/osfmk/arm/pcb.c
++++ b/xnu/osfmk/arm/pcb.c
+@@ -413,7 +413,17 @@
+     assert(thread->machine.uss == &thread->machine.user_regs);
+ 
+     return ((void *) thread->machine.uss);
++}
++
++#if defined(BOARD_CONFIG_S5L8740_N31)
++uint32_t
++n31_thread_user_pc(thread_t thread)
++{
++	if (thread == THREAD_NULL || thread->machine.uss == NULL)
++		return 0;
++	return thread->machine.uss->pc;
+ }
++#endif
+ 
+ void *find_vfp_regs(thread_t thread)
+ {
+--- a/xnu/bsd/kern/bsd_init.c
++++ b/xnu/bsd/kern/bsd_init.c
+@@ -1172,6 +1172,18 @@
+ 					uint32_t rkb = (uint32_t)(get_task_resident_size(pp->task) >> 10);
+ 					if (rkb >= 256u) {
+ 						kprintf(" %s(%d)=%uK", pp->p_comm, pp->p_pid, rkb);
++						if (pp->p_pid > 1) {
++							uthread_t uth;
++							int nt = 0;
++							extern uint32_t n31_thread_user_pc(thread_t);
++							TAILQ_FOREACH(uth, &pp->p_uthlist, uu_list) {
++								if (nt++ >= 3)
++									break;
++								kprintf("{pc=0x%x %s}",
++								    n31_thread_user_pc(uth->uu_thread),
++								    uth->uu_wmesg ? uth->uu_wmesg : "-");
++							}
++						}
+ 					}
+ 				}
+ 			}

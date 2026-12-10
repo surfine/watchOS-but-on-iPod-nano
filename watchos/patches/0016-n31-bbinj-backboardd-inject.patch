@@ -1,0 +1,20 @@
+--- a/xnu/bsd/kern/kern_exec.c
++++ b/xnu/bsd/kern/kern_exec.c
+@@ -3147,7 +3147,17 @@
+ 					is_app = TRUE;
+ 					break;
+ 				}
++			}
++		}
++		/* Opt-in (boot-arg n31_bbinj=1): also inject into backboardd (2026-12-10). */
++		if (!is_app && n31_ios_ver >= 6 && imgp->ip_strings) {
++			static int n31_bbinj = -1;
++			if (n31_bbinj < 0) {
++				int v = 0;
++				n31_bbinj = PE_parse_boot_argn("n31_bbinj", &v, sizeof(v)) ? v : 0;
+ 			}
++			if (n31_bbinj && strcmp(imgp->ip_strings, "/usr/libexec/backboardd") == 0)
++				is_app = TRUE;
+ 		}
+ 		if (is_app) {
+ 			boolean_t has_insert = FALSE;

@@ -8,3 +8,14 @@
 *.pyc
 __pycache__/
 .DS_Store
+
+# Third-party checkouts are read as reference, not vendored into this repo.
+# NanoEmu is tracked (see third_party/NanoEmu/.gitignore for its own exclusions),
+# NanoApps is a full upstream clone with its own .git - keep it out of the index.
+/third_party/NanoApps/
+
+# Per-run kernel backups written by the deploy scripts.  The pristine factory
+# kernel watchos/backup/xnu_ios.bin.orig IS tracked on purpose: it is the only
+# copy of the device's original kernel and the way back to a stock nano.
+/backup/
+/watchos/backup/xnu_ios.bin.[0-9]*

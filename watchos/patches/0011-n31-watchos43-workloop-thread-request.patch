@@ -1,0 +1,210 @@
+Subject: [PATCH] N31: deliver kevent_id workloop thread requests to the workq waiter
+
+WHAT THIS IS
+------------
+Applies after 0007, 0008, 0009 and 0010. 0009 already edits kern_event.c and
+unix_syscalls.c, and 0010 edits pthread_synch.c, so these hunks are against
+that tree, not against HEAD. Do not apply this file to a clean xnu/.
+
+BEHAVIOUR (ios_ver >= 10, boot-arg n31_wl_poke, default 1)
+  kevent_id (375) used to print the first kevent_qos_s and return success
+  with zero events. When the change is filter -17 (EVFILT_WORKLOOP) and
+  fflags bit 0 (NOTE_WL_THREAD_REQUEST) is set, the kernel now registers
+  that event on the process workq kqueue and ensures a kevent waiter.
+  The filter fires once and is copied back as a kevent_qos_s.
+  n31_wl_poke=0 keeps the w47i behaviour (drop the request).
+  ios_ver < 10 does not enter the new call and does not widen the filter
+  range past the 0009 memorystatus limit.
+
+DIAGNOSTIC
+  N31 wl poke ident=... fflags=... qos=... err=...
+    fires only when a thread request is registered.
+  N31 wq kevent enter pid=... n=... is_mgr=...
+    at most 16 times, when a workq thread leaves the kevent wait.
+
+--- a/xnu/bsd/kern/kern_event.c
++++ b/xnu/bsd/kern/kern_event.c
+@@ -211,6 +211,24 @@
+         .f_detach = filt_n31_memstatusdetach,
+         .f_event = filt_n31_memstatus,
+         .f_touch = filt_n31_memstatustouch,
++};
++
++/*
++ * EVFILT_WORKLOOP (-17). watchOS 4.3.2 kevent_id passes
++ * NOTE_WL_THREAD_REQUEST (fflags bit 0) here. This filter registers and
++ * fires once so the workq waiter can return that event to libdispatch.
++ * It is not a dynamic kqueue. n31_wl_poke=0 skips the registration.
++ */
++static int      filt_n31_wlattach(struct knote *kn);
++static void     filt_n31_wldetach(struct knote *kn);
++static int      filt_n31_wl(struct knote *kn, long hint);
++static void     filt_n31_wltouch(struct knote *kn, struct kevent64_s *kev, long type);
++static struct filterops n31_workloop_filtops = {
++        .f_isfd = 0,
++        .f_attach = filt_n31_wlattach,
++        .f_detach = filt_n31_wldetach,
++        .f_event = filt_n31_wl,
++        .f_touch = filt_n31_wltouch,
+ };
+ #endif
+ 
+@@ -316,6 +334,9 @@
+ 	&file_filtops,			/* EVFILT_SOCK */
+ #if defined(BOARD_CONFIG_S5L8740_N31)
+ 	&n31_memstatus_filtops,		/* EVFILT_MEMORYSTATUS (-14, iOS 8+) */
++	&bad_filtops,			/* -15 */
++	&bad_filtops,			/* -16 */
++	&n31_workloop_filtops,		/* EVFILT_WORKLOOP (-17) */
+ #endif
+ };
+ 
+@@ -1130,9 +1151,48 @@
+ 
+ static void
+ filt_n31_memstatustouch(__unused struct knote *kn, __unused struct kevent64_s *kev, __unused long type)
++{
++}
++
++#define N31_NOTE_WL_THREAD_REQUEST 0x1
++
++static int
++filt_n31_wlattach(struct knote *kn)
+ {
++	kn->kn_hook = NULL;
++	kn->kn_hookid = (kn->kn_sfflags & N31_NOTE_WL_THREAD_REQUEST) ? 1 : 0;
++	return 0;
+ }
+ 
++static void
++filt_n31_wldetach(__unused struct knote *kn)
++{
++}
++
++static int
++filt_n31_wl(struct knote *kn, __unused long hint)
++{
++	return kn->kn_hookid;
++}
++
++static void
++filt_n31_wltouch(struct knote *kn, struct kevent64_s *kev, long type)
++{
++	if (type == EVENT_REGISTER) {
++		if (kev->fflags & N31_NOTE_WL_THREAD_REQUEST)
++			kn->kn_hookid = 1;
++		kn->kn_sfflags = kev->fflags;
++		kn->kn_sdata = kev->data;
++		return;
++	}
++	if (type == EVENT_PROCESS) {
++		*kev = kn->kn_kevent;
++		kev->fflags = kn->kn_sfflags;
++		kev->data = kn->kn_sdata;
++		kn->kn_hookid = 0;
++		kn->kn_fflags = 0;
++	}
++}
+ #endif
+ 
+ 
+@@ -1605,6 +1665,49 @@
+ 		(void)kevent_register(kq, &kev, p);
+ 		nchanges--;
+ 	}
++	return error;
++}
++
++/*
++ * BEHAVIOUR, ios_ver >= 10, boot-arg n31_wl_poke (default 1).
++ * Turn a kevent_id workloop thread request into one EVFILT_WORKLOOP knote
++ * on the process workq kqueue and make sure a waiter exists. n31_wl_poke=0
++ * leaves the request dropped, which is the w47i behaviour.
++ */
++int
++n31_wl_note_thread_request(struct proc *p, uint64_t ident, uint16_t flags,
++    uint32_t fflags, int32_t qos, uint64_t udata, int64_t data)
++{
++	int poke = 1;
++	struct kqueue *kq;
++	struct kevent64_s kev;
++	uthread_t ut;
++	int error;
++
++	if (ios7_compat_ios_ver() < 10)
++		return 0;
++	if (PE_parse_boot_argn("n31_wl_poke", &poke, sizeof(poke)) && poke == 0)
++		return 0;
++
++	kq = n31_proc_get_wq_kq(p, 1);
++	if (kq == NULL)
++		return ENOMEM;
++
++	ut = (uthread_t)get_bsdthread_info(current_thread());
++	if (ut)
++		ut->uu_kevent.ss_kevent.qos_cur_qos = qos;
++
++	bzero(&kev, sizeof(kev));
++	kev.ident = ident;
++	kev.filter = -17;
++	kev.flags = (uint16_t)((flags | EV_ADD | EV_ENABLE | EV_CLEAR) & ~EV_SYSFLAGS);
++	kev.fflags = fflags;
++	kev.udata = udata;
++	kev.data = data;
++	error = kevent_register(kq, &kev, p);
++	n31_workqueue_ensure_kevent_thread(p);
++	printf("N31 wl poke ident=0x%llx fflags=0x%x qos=%d err=%d\n",
++	    (unsigned long long)ident, fflags, (int)qos, error);
+ 	return error;
+ }
+ 
+@@ -1987,7 +2090,7 @@
+ 		/* iOS 8+ added EVFILT_MEMORYSTATUS (-14) on top of the -1..-13
+ 		 * range this tree knows about. */
+ 		if (ios7_compat_ios_ver() >= 10)
+-			n31_filter_limit = 14;
++			n31_filter_limit = 17; /* through EVFILT_WORKLOOP (-17) */
+ #endif
+ 		if (kev->filter + n31_filter_limit < 0)
+ 			return (EINVAL);
+--- a/xnu/bsd/kern/pthread_synch.c
++++ b/xnu/bsd/kern/pthread_synch.c
+@@ -1781,6 +1781,15 @@
+ 	int is_mgr = 0;
+ 	int n = n31_wq_kevent_wait_loop(p, wq, ev_uaddr, data_uaddr, &is_mgr, 0);
+ 
++	{
++		static int n31_wq_enter_logs = 0;
++		if (n31_wq_enter_logs < 16) {
++			n31_wq_enter_logs++;
++			printf("N31 wq kevent enter pid=%d n=%d is_mgr=%d\n",
++			    p->p_pid, n, is_mgr);
++		}
++	}
++
+ 	if (n > 0) {
+ 		tl->th_kevent_is_mgr = (uint8_t)is_mgr;
+ 		tl->th_kevent_ready_ev = ev_uaddr;
+--- a/xnu/bsd/dev/arm/unix_syscalls.c
++++ b/xnu/bsd/dev/arm/unix_syscalls.c
+@@ -1129,6 +1129,20 @@
+                            (unsigned)udata32, (unsigned)data32,
+                            (unsigned)ext32[0], (unsigned)ext32[1],
+                            (unsigned)ext32[2], (unsigned)ext32[3]);
++                    /*
++                     * BEHAVIOUR, ios_ver >= 10, n31_wl_poke default 1.
++                     * filter -17 + NOTE_WL_THREAD_REQUEST (fflags bit 0) is
++                     * how 4.3.2 libdispatch asks for a workloop servicer.
++                     * The gate used to drop it and return 0 events.
++                     */
++                    if (ios7_compat_ios_ver() >= 10 && filt64 == -17 &&
++                        (fflags64 & 0x1)) {
++                        extern int n31_wl_note_thread_request(struct proc *,
++                            uint64_t, uint16_t, uint32_t, int32_t, uint64_t,
++                            int64_t);
++                        (void)n31_wl_note_thread_request(p, ident64, qflags64,
++                            fflags64, qos64, udata64, (int64_t)data64);
++                    }
+                     n31_sr_user_chain(state);
+                 } else {
+                     printf("N31 375 qos[0] copyin failed chgl=0x%x nch=%d\n",

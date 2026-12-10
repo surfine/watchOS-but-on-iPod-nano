@@ -1,0 +1,535 @@
+Subject: [PATCH] N31: watchOS 4.3.2 — iOS 10 armv7k proc_info(336) argument ABI + abort diagnostics
+
+WHAT THIS IS
+------------
+Two things, both measured on the bench (run w45d / w45e / w45f, kernel
+sha256 94ef50ec5c615a1256a2f67c8b4303357d03f1e057c2d4447454b71a826bcdb9):
+
+ 1) FIX: restore the iOS 10 armv7k proc_info() argument marshaller
+
+    watchOS 4.3.2's launchd dies at startup with
+
+        abort_with_payload(ns=7 /*OS_REASON_LIBXPC*/, code=1,
+                           reason="could not get unique pid")
+
+    Measured chain (w45e): launchd calls
+        _proc_pidinfo(getpid(), flavor=18 /*PROC_PIDT_BSDINFOWITHUNIQID*/,
+                      arg=1, buf, 192)
+    and aborts when the call returns an errno outside {0, 45}.
+
+    The 4.3.2 userland passes proc_info() through the armv7k syscall stub
+    (dyld cache 0x1a917fe4):
+
+        mov ip, sp ; push {r4,r5,r6,r8} ; ldm ip, {r4,r5,r6,r8}
+        mov ip, #0x150 ; svc #0x80
+
+    i.e. the 5th..8th argument words are pushed on the stack and the stub
+    loads them into r4/r5/r6/r8, so the kernel must read
+
+        callnum=r0, pid=r1, flavor=r2, r3=pad, arg=r4:r5,
+        buffer=r6, buffersize=r8
+
+    The generic 32-bit marshaller in unix_syscall() only fills uu_arg[] from
+    r0..r7, and this kernel's struct proc_info_args (uint64_t 4-byte aligned)
+    then reads arg from r3:r4, buffer from r5 and buffersize from r6 - all
+    wrong for this ABI.  Measured in w45e:
+
+        regs: r0=2 r1=1 r2=0x12 r3=0 r4=1 r5=0 r6=0x19b77e58 r7=0x19b77e28
+              r8=0xc0
+        kernel saw: flavor=18 pid=1 arg=0x100000000 buf=0x0 size=192
+                     buffersize=431840856
+
+    so the 192-byte copyout went to user address 0 and the call failed.
+    This patch marshals code 336 explicitly (same shape as the branch that
+    patches/0002 and patches/0003 carried, which never made it into the repo
+    history - "git log -S 'code == 336'" is empty - and were dropped when the
+    4.3.2 core was rebuilt from HEAD).
+
+    Gated on ios_ver >= 10, so watchOS 2.1 (ios_ver=9) is untouched.
+    Verified in w45f: arg 0x100000000->0x1, buf 0x0->0x19b77e58,
+    buffersize 431840856->192, proc_pidinfo error=0, and launchd gets past
+    "could not get unique pid" to the next blocker ("No service cache").
+
+ 2) DIAGNOSTICS: make the next abort readable instead of guessing
+
+    - syscall 521 (__abort_with_payload): print the measured register layout
+      (ns=r0, code=r2:r3, payload=r4, size=r5, reason=r6, flags=r8), the
+      reason string (the old code read it from r5/r4, i.e. size and payload,
+      which is why it was always empty), the first 64 payload bytes and the
+      user-space call chain; then do NOT return to user space - pid 1 panics
+      with the reason string and every other process exits with SIGABRT.
+      That turns the 9,321-deep libsystem_kernel abort-wrapper recursion into
+      a single clean panic (w45d: 1 abort, 221 log lines).
+    - syscall 520 (__terminate_with_payload): same treatment when the target
+      is the caller itself.
+    - syscall 375 (kevent_id): copy in the first kevent_qos_s and print it
+      decoded both as the 64-bit layout (filter@8) and the 32-bit layout
+      (filter@4) plus the raw bytes, so one boot settles which one the
+      4.3.2 userland uses.  Measured: filter = -17 (the iOS 10 EVFILT_WORKQ
+      value; note this kernel still has EVFILT_SYSCOUNT == 13, so that
+      filter is NOT implemented here).
+    - syscall 336 (proc_info): print the raw registers and the kernel-side
+      flavour/size/buffer/error of every proc_pidinfo() call.
+
+    All of the 521/520 behaviour changes are gated on ios_ver >= 10, and the
+    legacy psignal-and-return path is restored for ios_ver < 10, so the
+    watchOS 2.1 behaviour is unchanged (verified: w21b reaches the same
+    blocker as the repo baseline run/logs/w2REPO.serial.log).
+
+HANDOFF
+-------
+Section 11 of src/watchos/HANDOFF.md documents the measurements, the
+reverse-engineering trail and the next blocker ("No service cache", i.e.
+launchd's xpcd cache).
+
+--- a/xnu/bsd/dev/arm/unix_syscalls.c
++++ b/xnu/bsd/dev/arm/unix_syscalls.c
+@@ -437,6 +437,42 @@
+ }
+ #endif
+ 
++#if defined(BOARD_CONFIG_S5L8740_N31)
++/*
++ * Walk the userland call chain of the thread that just made a syscall.
++ *
++ * The watchOS userland runs on ARMv7k Thumb-2 and keeps a frame pointer
++ * chain (r7): [r7] is the caller's frame pointer, [r7+4] is the return
++ * address.  lr still holds the return address into the caller of the
++ * syscall stub, so the chain is: lr, then [r7+4], then [r7+4] of the next
++ * frame, ...
++ *
++ * Diagnostic only: this prints and never changes behaviour.
++ */
++static void
++n31_sr_user_chain(arm_saved_state_t *state)
++{
++	unsigned int fp = state->r[7];
++	int i;
++
++	printf("N31-SR chain lr=%x:", (unsigned)state->lr);
++	if (state->lr)
++		printf(" %x", (unsigned)state->lr);
++	for (i = 0; i < 10 && fp != 0; i++) {
++		unsigned int ret = 0, nfp = 0;
++		if (copyin((user_addr_t)(fp + 4), (caddr_t)&ret, sizeof(ret)) != 0)
++			break;
++		printf(" %x", ret);
++		if (copyin((user_addr_t)fp, (caddr_t)&nfp, sizeof(nfp)) != 0)
++			break;
++		if (nfp <= fp || (nfp - fp) > 0x40000)
++			break;
++		fp = nfp;
++	}
++	printf("\n");
++}
++#endif
++
+ /*
+  * Function:	unix_syscall
+  *
+@@ -532,6 +568,28 @@
+             }
+         }
+     }
++
++#if defined(BOARD_CONFIG_S5L8740_N31)
++    if (code == 336 && ios7_compat_vmabi_enabled() && ios7_compat_ios_ver() >= 10) {
++        /*
++         * Diagnostic only (no behaviour change): the iOS 10 armv7k libsyscall
++         * passes proc_info() with the unified 64-bit-argument layout, so the
++         * 5th..8th argument words are pushed on the stack and the stub loads
++         * them into r4/r5/r6/r8.  The generic marshaller above only fills
++         * uu_arg[0..6] (sy_narg == 6), so uu_arg[7] - which the kernel reads
++         * as buffersize - stays stale.
++         */
++        static int n31_procinfo_printed = 0;
++        if (n31_procinfo_printed < 24) {
++            n31_procinfo_printed++;
++            printf("N31 proc_info regs r0=%x r1=%x r2=%x r3=%x r4=%x r5=%x r6=%x r7=%x r8=%x uu_arg7=%x\n",
++                   (unsigned)state->r[0], (unsigned)state->r[1], (unsigned)state->r[2],
++                   (unsigned)state->r[3], (unsigned)state->r[4], (unsigned)state->r[5],
++                   (unsigned)state->r[6], (unsigned)state->r[7], (unsigned)state->r[8],
++                   (unsigned)uthread->uu_arg[7]);
++        }
++    }
++#endif
+ 
+ #if IOS7_COMPAT_PLATFORM
+     int lab_psynch_argument_error = 0;
+@@ -603,6 +661,32 @@
+         error = ios7lab_guarded_kqueue(p, (user_addr_t)state->r[first],
+                                       state->r[first + 1], &uthread->uu_rval[0]);
+ #if defined(BOARD_CONFIG_S5L8740_N31)
++    } else if (code == 336 && !shift_args && ios7_compat_vmabi_enabled() &&
++               ios7_compat_ios_ver() >= 10) {
++        /*
++         * iOS 10 armv7k/fat libsyscall passes proc_info() with the unified
++         * 64-bit-argument layout: the 5th..8th argument words are pushed on
++         * the stack and the syscall stub loads them into r4/r5/r6/r8, so the
++         * kernel sees
++         *   callnum=r0, pid=r1, flavor=r2, r3=pad, arg=r4:r5,
++         *   buffer=r6, buffersize=r8
++         * The generic 32-bit marshaller only fills uu_arg[] from r0..r7 and
++         * the kernel's struct proc_info_args (uint64_t 4-byte aligned) then
++         * reads arg from r3:r4, buffer from r5 and buffersize from r6 - all
++         * wrong for this ABI.  launchd's proc_pidinfo() with flavor 18
++         * (PROC_PIDT_BSDINFOWITHUNIQID) therefore reached the kernel with
++         * buffer=0 and a garbage size and failed with EFAULT, which made
++         * launchd abort with "could not get unique pid".  Marshal it here.
++         */
++        extern int proc_info_internal(int callnum, int pid, int flavor, uint64_t arg,
++                                      user_addr_t buffer, uint32_t buffersize, int32_t *retval);
++        uint64_t a64 = ((uint64_t)state->r[5] << 32) | (uint64_t)state->r[4];
++        uint32_t bsize = state->r[8];
++        if (bsize == 0 || bsize > 0x10000)
++            bsize = 0x400;
++        error = proc_info_internal((int)state->r[0], (int)state->r[1], (int)state->r[2],
++                                   a64, (user_addr_t)state->r[6], bsize,
++                                   &uthread->uu_rval[0]);
+     } else if ((code == 435 || code == 436) && ios7_compat_vmabi_enabled()) {
+         /* 435 = pid_hibernate, 436 = pid_shutdown_sockets (nosys on non-EMBEDDED) */
+         error = 0;
+@@ -816,6 +900,87 @@
+             }
+         }
+         /*
++         * Copy in the first kevent_qos_s of the change list and print every
++         * field.  The filter tells us which single filter semantics the
++         * missing workloop kqueue has to implement.
++         * Measured layout (watchOS 4.3.2 kevent_id stub): id=r0:r1,
++         * changelist=r2, nchanges=r3, eventlist=r4, nevents=r5,
++         * data_out=r6, data_available=sp+28, flags=sp+32.
++         */
++        {
++            unsigned int first = shift_args ? 1 : 0;
++            user_addr_t chgl = (user_addr_t)state->r[first + 2];
++            int nch = (int)state->r[first + 3];
++            if (chgl && nch > 0) {
++                /*
++                 * The userland kevent_qos_s size is not settled: the armv7k
++                 * (32-bit) struct is 40 bytes, the in-tree 64-bit struct is
++                 * 72 bytes.  Dump the raw bytes once and decode both ways, so
++                 * a single boot decides which layout the 4.3.2 userland uses.
++                 */
++                uint8_t raw[72];
++                int ri;
++                int ok40, ok72;
++                uint64_t ident64 = 0, udata64 = 0, data64 = 0, ext64[4] = {0, 0, 0, 0};
++                int16_t  filt64 = 0;
++                uint16_t qflags64 = 0;
++                int32_t  qos64 = 0;
++                uint32_t fflags64 = 0;
++                uint32_t ident32 = 0, udata32 = 0, data32 = 0, ext32[4] = {0, 0, 0, 0};
++                int16_t  filt32 = 0;
++                uint16_t qflags32 = 0;
++                int32_t  qos32 = 0;
++                uint32_t fflags32 = 0;
++
++                for (ri = 0; ri < 72; ri++)
++                    raw[ri] = 0;
++                ok72 = (copyin(chgl, raw, 72) == 0);
++                ok40 = (copyin(chgl, raw, 40) == 0);
++                printf("N31 375 qos[0] chgl=0x%x nch=%d copyin40=%d copyin72=%d\n",
++                       (unsigned)chgl, nch, ok40, ok72);
++                printf("N31 375 qos[0] raw:");
++                for (ri = 0; ri < 72; ri++)
++                    printf(" %02x", raw[ri]);
++                printf("\n");
++                if (ok40 || ok72) {
++                    /* 64-bit layout: ident@0 filter@8 flags@10 qos@12 udata@16 fflags@24 data@32 ext@40 */
++                    memcpy(&ident64, raw, 8);
++                    memcpy(&filt64, raw + 8, 2);
++                    memcpy(&qflags64, raw + 10, 2);
++                    memcpy(&qos64, raw + 12, 4);
++                    memcpy(&udata64, raw + 16, 8);
++                    memcpy(&fflags64, raw + 24, 4);
++                    memcpy(&data64, raw + 32, 8);
++                    memcpy(ext64, raw + 40, 32);
++                    /* 32-bit layout: ident@0 filter@4 flags@6 qos@8 udata@12 fflags@16 data@20 ext@24 */
++                    memcpy(&ident32, raw, 4);
++                    memcpy(&filt32, raw + 4, 2);
++                    memcpy(&qflags32, raw + 6, 2);
++                    memcpy(&qos32, raw + 8, 4);
++                    memcpy(&udata32, raw + 12, 4);
++                    memcpy(&fflags32, raw + 16, 4);
++                    memcpy(&data32, raw + 20, 4);
++                    memcpy(ext32, raw + 24, 16);
++                    printf("N31 375 qos[0] q64 ident=0x%llx filter=%d flags=0x%x qos=%d fflags=0x%x udata=0x%llx data=0x%llx ext=0x%llx,0x%llx,0x%llx,0x%llx\n",
++                           (unsigned long long)ident64, (int)filt64,
++                           (unsigned)qflags64, (int)qos64, (unsigned)fflags64,
++                           (unsigned long long)udata64, (unsigned long long)data64,
++                           (unsigned long long)ext64[0], (unsigned long long)ext64[1],
++                           (unsigned long long)ext64[2], (unsigned long long)ext64[3]);
++                    printf("N31 375 qos[0] q32 ident=0x%x filter=%d flags=0x%x qos=%d fflags=0x%x udata=0x%x data=0x%x ext=0x%x,0x%x,0x%x,0x%x\n",
++                           (unsigned)ident32, (int)filt32,
++                           (unsigned)qflags32, (int)qos32, (unsigned)fflags32,
++                           (unsigned)udata32, (unsigned)data32,
++                           (unsigned)ext32[0], (unsigned)ext32[1],
++                           (unsigned)ext32[2], (unsigned)ext32[3]);
++                    n31_sr_user_chain(state);
++                } else {
++                    printf("N31 375 qos[0] copyin failed chgl=0x%x nch=%d\n",
++                           (unsigned)chgl, nch);
++                }
++            }
++        }
++        /*
+          * This kernel has no dynamic (workloop) kqueues.  libdispatch
+          * treats any error from kevent_id() as fatal
+          * (DISPATCH_CLIENT_CRASH "Unexpected error from kevent"), and the
+@@ -871,26 +1036,169 @@
+         int tpid = (int)state->r[first];
+         proc_t tp = proc_find(tpid);
+         if (tp) {
+-            psignal(tp, SIGKILL);
+-            proc_rele(tp);
+-            error = 0;
+-            uthread->uu_rval[0] = 0;
++            /*
++             * Terminating ourselves: the same abort path as 521, otherwise
++             * the libsystem_kernel wrapper recurses and overflows the stack.
++             * Measured layout is the same as 521 (see the 521 handler):
++             * ns=r0, code=r2:r3, payload=r4, size=r5, reason=r6.
++             * Only the self-terminate case changes behaviour, and only for
++             * ios_ver >= 10.
++             */
++            if (tpid == p->p_pid && ios7_compat_ios_ver() >= 10) {
++                char tbuf[256];
++                size_t tlen = 0;
++                uint64_t tcode;
++                user_addr_t treason;
++
++                tbuf[0] = '\0';
++                tcode = ((uint64_t)state->r[first + 3] << 32) | (uint64_t)state->r[first + 2];
++                treason = (user_addr_t)state->r[first + 6];
++                if (treason)
++                    (void)copyinstr(treason, tbuf, sizeof(tbuf), &tlen);
++                printf("N31 TWP self pid=%d(%s) ns=%u code=0x%llx reason=0x%x reason=%s\n",
++                       p->p_pid, p->p_comm, (unsigned)state->r[first + 1], tcode,
++                       (unsigned)treason, tbuf);
++                n31_sr_user_chain(state);
++                proc_rele(tp);
++                if (p->p_pid == 1) {
++                    panic("N31 terminate_with_payload: pid=1 ns=%u code=0x%llx reason=%s",
++                          (unsigned)state->r[first + 1], tcode, tbuf);
++                    /* NOTREACHED */
++                } else {
++                    psignal(p, SIGABRT);
++                    exit1(p, W_EXITCODE(0, SIGABRT), &uthread->uu_rval[0]);
++                    /* NOTREACHED */
++                }
++                error = 0;
++                uthread->uu_rval[0] = 0;
++            } else {
++                psignal(tp, SIGKILL);
++                proc_rele(tp);
++                error = 0;
++                uthread->uu_rval[0] = 0;
++            }
+         } else {
+             error = ESRCH;
+         }
++    } else if (code == 521 && ios7_compat_vmabi_enabled() && ios7_compat_ios_ver() >= 10) {
++        /*
++         * iOS 10+: __abort_with_payload(ns, code, payload, sz, reason, flags)
++         *
++         * Measured layout (watchOS 4.3.2 libsystem_kernel, ___abort_with_payload
++         * at cache static 0x1a916d60, ARM mode):
++         *   mov ip, sp ; push {r4,r5,r6,r8} ; ldmia ip!, {r4,r5,r6,r8}
++         *   mov ip, #0x200 ; orr ip, ip, #9   (ip = 0x209 = 521) ; svc #0x80
++         *
++         * The stub copies the caller stack slots 0..3 into r4/r5/r6/r8, so the
++         * kernel sees:
++         *   ns      = r0
++         *   code    = r2:r3      (64-bit; r1 is alignment padding)
++         *   payload = r4         (stack slot 0)
++         *   size    = r5         (stack slot 1)
++         *   reason  = r6         (stack slot 2)
++         *   flags   = sp+28      (stack slot 3; the stub 16-byte push shifts
++         *                         the caller sp down by 16)
++         *
++         * The old code read the reason string from r5/r4, which are size and
++         * payload -- that is why the reason always came out empty.
++         *
++         * Gated on ios_ver >= 10: watchOS 2.1 (ios_ver=9) keeps the old
++         * psignal-and-return behaviour.
++         */
++        unsigned int first = shift_args ? 1 : 0;
++        char rbuf[256];
++        size_t rlen = 0;
++        uint64_t code64;
++        user_addr_t reason_ptr;
++        int ri;
++
++        rbuf[0] = '\0';
++        code64 = ((uint64_t)state->r[first + 3] << 32) | (uint64_t)state->r[first + 2];
++        reason_ptr = (user_addr_t)state->r[first + 6];
++
++        /* Raw state, so the layout can be re-derived from the log alone. */
++        printf("N31 AWP raw pid=%d(%s) ns=%u code=0x%llx payload=0x%x size=0x%x reason=0x%x flags=0x%x lr=0x%x\n",
++               p->p_pid, p->p_comm, (unsigned)state->r[first], code64,
++               (unsigned)state->r[first + 4], (unsigned)state->r[first + 5],
++               (unsigned)reason_ptr, (unsigned)state->r[8], (unsigned)state->lr);
++        printf("N31 AWP regs:");
++        for (ri = 0; ri < 9; ri++)
++            printf(" r%d=0x%x", ri, (unsigned)state->r[ri]);
++        printf("\n");
++        {
++            uint32_t sw[8];
++            int si;
++            for (si = 0; si < 8; si++)
++                sw[si] = 0;
++            (void)copyin((user_addr_t)(state->sp + 16U), sw, sizeof(sw));
++            printf("N31 AWP stack sp+16:");
++            for (si = 0; si < 8; si++)
++                printf(" %08x", sw[si]);
++            printf("\n");
++        }
++
++        /* The reason string, from the measured r6 slot. */
++        if (reason_ptr)
++            (void)copyinstr(reason_ptr, rbuf, sizeof(rbuf), &rlen);
++        if (!rbuf[0]) {
++            /* Fallbacks: report which candidate pointer actually holds a string. */
++            user_addr_t cand[3];
++            int ci;
++            cand[0] = (user_addr_t)state->r[first + 4];
++            cand[1] = (user_addr_t)state->r[first + 5];
++            cand[2] = (user_addr_t)(state->sp + 28U);
++            for (ci = 0; ci < 3; ci++) {
++                char cbuf[128];
++                size_t clen = 0;
++                cbuf[0] = '\0';
++                if (!cand[ci])
++                    continue;
++                if (copyinstr(cand[ci], cbuf, sizeof(cbuf), &clen) == 0 && cbuf[0])
++                    printf("N31 AWP alt reason from %s = %s\n",
++                           ci == 0 ? "r4" : (ci == 1 ? "r5" : "sp+28"), cbuf);
++            }
++        }
++        printf("N31 abort_with_payload pid=%d(%s) ns=%u code=0x%llx reason=%s\n",
++               p->p_pid, p->p_comm, (unsigned)state->r[first], code64, rbuf);
++
++        /* First 64 bytes of the payload, for context. */
++        if (state->r[first + 4]) {
++            uint8_t pb[64];
++            int pi;
++            if (copyin((user_addr_t)state->r[first + 4], pb, sizeof(pb)) == 0) {
++                printf("N31 AWP payload64:");
++                for (pi = 0; pi < 64; pi++)
++                    printf(" %02x", pb[pi]);
++                printf("\n");
++            }
++        }
++
++        n31_sr_user_chain(state);
++
++        /*
++         * Do not return to user space: the libsystem_kernel abort wrapper
++         * re-enters itself forever, which is what produced the 9,321-deep
++         * recursion and the stack overflow.  Terminate here instead.
++         */
++        if (p->p_pid == 1) {
++            /* pid 1 (launchd): panic cleanly, with the reason string. */
++            panic("N31 abort_with_payload: pid=1 ns=%u code=0x%llx reason=%s",
++                  (unsigned)state->r[first], code64, rbuf);
++            /* NOTREACHED */
++        } else {
++            /* Other processes: exit with SIGABRT instead of returning. */
++            psignal(p, SIGABRT);
++            exit1(p, W_EXITCODE(0, SIGABRT), &uthread->uu_rval[0]);
++            /* NOTREACHED */
++        }
++        error = 0;
++        uthread->uu_rval[0] = 0;
+     } else if (code == 521 && ios7_compat_vmabi_enabled()) {
+-        /* iOS 10+: __abort_with_payload(ns, code_lo, code_hi, payload, sz, reason, flags) */
+-        unsigned int first = shift_args ? 1 : 0;
+-        char rbuf[160];
+-        size_t rlen = 0;
+-        rbuf[0] = '\0';
+-        if (state->r[first + 5])
+-            (void)copyinstr((user_addr_t)state->r[first + 5], rbuf, sizeof(rbuf), &rlen);
+-        if (!rbuf[0] && state->r[first + 4])
+-            (void)copyinstr((user_addr_t)state->r[first + 4], rbuf, sizeof(rbuf), &rlen);
+-        printf("N31 abort_with_payload pid=%d(%s) ns=%u code=0x%x/%x r4=0x%x r5=0x%x lr=0x%x reason=%s\n",
+-               p->p_pid, p->p_comm, state->r[first], state->r[first + 1], state->r[first + 2],
+-               state->r[first + 4], state->r[first + 5], state->lr, rbuf);
++        /*
++         * Legacy path (watchOS 2.1, ios_ver < 10): the new terminating
++         * behaviour above must not apply there, so keep HEAD's original
++         * psignal-and-return semantics.
++         */
+         psignal(p, SIGABRT);
+         error = 0;
+         uthread->uu_rval[0] = 0;
+--- a/xnu/bsd/kern/proc_info.c
++++ b/xnu/bsd/kern/proc_info.c
+@@ -961,6 +961,21 @@
+ 	int zombie = 0;
+ 	int thuniqueid = 0;
+ 
++#if defined(BOARD_CONFIG_S5L8740_N31)
++	{
++		static int n31_pi_sizes_printed = 0;
++		if (n31_pi_sizes_printed == 0) {
++			struct proc_bsdinfo tmpb;
++			n31_pi_sizes_printed = 1;
++			printf("N31 proc sizes: proc_bsdinfo=%u off_pbi_start_tvsec=%u proc_bsdinfowithuniqid=%u proc_uniqidentifierinfo=%u\n",
++			       (unsigned)sizeof(struct proc_bsdinfo),
++			       (unsigned)((char *)&tmpb.pbi_start_tvsec - (char *)&tmpb),
++			       (unsigned)sizeof(struct proc_bsdinfowithuniqid),
++			       (unsigned)sizeof(struct proc_uniqidentifierinfo));
++		}
++	}
++#endif
++
+ 	switch (flavor) {
+ 		case PROC_PIDLISTFDS:
+ 			size = PROC_PIDLISTFD_SIZE;
+@@ -1027,8 +1042,26 @@
+ 			return(EINVAL);
+ 	}
+ 
+-	if (buffersize < size) 
++	if (buffersize < size) {
++#if defined(BOARD_CONFIG_S5L8740_N31)
++		printf("N31 proc_pidinfo flavor=%d pid=%d arg=0x%llx buf=0x%x size=%u buffersize=%u -> ENOMEM\n",
++		       flavor, pid, (unsigned long long)arg, (unsigned)buffer,
++		       (unsigned)size, (unsigned)buffersize);
++#endif
+ 		return(ENOMEM);
++	}
++
++#if defined(BOARD_CONFIG_S5L8740_N31)
++	{
++		static int n31_pi_printed = 0;
++		if (n31_pi_printed < 24) {
++			n31_pi_printed++;
++			printf("N31 proc_pidinfo flavor=%d pid=%d arg=0x%llx buf=0x%x size=%u buffersize=%u\n",
++			       flavor, pid, (unsigned long long)arg, (unsigned)buffer,
++			       (unsigned)size, (unsigned)buffersize);
++		}
++	}
++#endif
+ 
+ 	if ((flavor == PROC_PIDPATHINFO) && (buffersize > PROC_PIDPATHINFO_MAXSIZE)) {
+ 		return(EOVERFLOW);
+@@ -1248,6 +1281,17 @@
+ 	}
+ 	
+ out:
++#if defined(BOARD_CONFIG_S5L8740_N31)
++	{
++		static int n31_pi_err_printed = 0;
++		if (n31_pi_err_printed < 32) {
++			n31_pi_err_printed++;
++			printf("N31 proc_pidinfo exit flavor=%d pid=%d buf=0x%x size=%u buffersize=%u error=%d\n",
++			       flavor, pid, (unsigned)buffer, (unsigned)size,
++			       (unsigned)buffersize, error);
++		}
++	}
++#endif
+ 	if (gotref)
+ 		proc_rele(p);
+ 	return(error);

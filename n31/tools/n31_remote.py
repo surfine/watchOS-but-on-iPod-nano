@@ -64,8 +64,16 @@ def tap(d, x, y, hold=0.06):
     print(f"Tapped ({x},{y})")
 
 
+# The kernel log buffer is N31_LOGBUF_MAX = 0x3f000-8 bytes (~248 KiB) and is
+# appended linearly (it does not wrap), so reading less than that silently hides
+# the newest lines - the tail of a running system is exactly what a stability
+# check needs to see.  Read the whole buffer by default; "log <offset>" still
+# lets you pull a specific range.
+LOG_BUF_BYTES = 0x3F000 - 8
+
+
 def dump_log(d, since=0):
-    srv.dump_kernel_log(d, max_bytes=131072, start_off=since)
+    srv.dump_kernel_log(d, max_bytes=LOG_BUF_BYTES, start_off=since)
 
 
 def main():
