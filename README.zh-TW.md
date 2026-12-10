@@ -182,7 +182,7 @@ nano 的 GPU 沒有 watchOS 能用的驅動程式，所以畫面由 CPU 繪製�
 
 音樂同步分兩部分。在 Mac 上，[sync_music.py](watchos/tools/sync_music.py) 把歌曲和播放列表寫進磁碟映像檔，[usbmux_sync.py](watchos/tools/usbmux_sync.py) 透過 USB 複製過去。要用 Finder 同步時，[n31_sync_shim.c](watchos/shims/n31_sync_shim.c) 讓 nano 以 iPod 的身分回應，[finder_bridge.py](watchos/tools/finder_bridge.py) 在 Mac 上轉譯同步協定。
 
-兩個 watchOS 1.0 版本都是 NonUI 版本，也就是 Apple 做工程測試和產線測試用的工廠韌體。它們不開手錶介面，而是開一個啟動測試 App 的啟動器。`12S12130e` 開的是 SwitchBoard，也就是 Apple NonUI 版本的啟動器。它是為 armv7 而不是 armv7k 建置的，這也是它成為第一個在 nano 上啟動的手錶系統的原因。`12S34501f` 開的是 Sightglass，Apple 的診斷啟動器，介面比 SwitchBoard 更適合手錶的螢幕。Sightglass 列出測試 App 和腳本，也能重新開機或讓螢幕保持常亮。`12S12130e` 裡沒有 Sightglass，`12S34501f` 則兩個啟動器都有。在 nano 上跑 Sightglass 時，用[一個小替身](watchos/shims/sg_avstub.c)代替 nano 上沒有的音訊服務。
+兩個 watchOS 1.0 版本都是 NonUI 版本，也就是 Apple 做工程測試和產線測試用的工廠韌體。它們不開手錶介面，而是開一個啟動測試 App 的啟動器。`12S12130e` 開的是 SwitchBoard，也就是 Apple NonUI 版本的啟動器。它是為 armv7 而不是 armv7k 建置的，這也是它成為第一個在 nano 上啟動的手錶系統的原因。`12S34501f` 開的是 Sightglass，Apple 的診斷啟動器，介面比 SwitchBoard 更適合手錶的螢幕。Sightglass 列出測試 App 和腳本，也能重新開機或讓螢幕保持常亮。`12S12130e` 裡沒有 Sightglass，`12S34501f` 則兩個啟動器都有。在 nano 上跑 Sightglass 時，用[一個小替身](watchos/shims/sg_avstub.c)代替 nano 上沒有的音訊服務。根據 [BetaWiki](https://betawiki.net/wiki/WatchOS_1)，`12S12130e` 是已知最早的 watchOS 版本，出現在 2013 年 12 月的 Apple Watch 原型機上；它收錄的 `12S34500n` 照片也顯示同樣的 Sightglass。
 
 ## 從原始碼建置
 
