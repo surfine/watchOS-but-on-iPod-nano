@@ -11,9 +11,6 @@
 #     must not blank, otherwise launchd restarts Carousel under the finger)
 #   * watchos/patches/w2-display-live.patch -> the IOS7LeoDisplay surface rules
 #     (NONBLACK-PICK etc.) that the compositor shim depends on
-#
-# If the working tree has uncommitted changes, apply rebuild/working-tree.patch
-# first (see REBUILD.md step 0).
 set -euo pipefail
 here="$(cd "$(dirname "$0")" && pwd)"
 repo="$(cd "$here/../.." && pwd)"
