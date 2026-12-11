@@ -34,7 +34,9 @@
  *   power testing, NANO7_BATTERY_DRAIN=MIN (run.sh --battery-drain [MIN]):
  *   on battery (0x05 = 0) and the voltage falls linearly from 4100 mV to
  *   3450 mV over MIN minutes of guest time (default 30): the OS's own low
- *   battery warning, then its shutdown.
+ *   battery warning, then its shutdown. NANO7_POWER=battery: unplugged
+ *   with a full battery that does not drain (NANO7_POWER=ac, the default,
+ *   is the USB-powered state above).
  * Real-time clock (Session 20 RE; read 0x0801ed02, set path 0x08010b1c):
  *   0x40..0x43 u32 LE free-running 1 Hz counter (seconds since PMU power-
  *              up, never written by the OS; it polls it at boot)
@@ -444,6 +446,10 @@ void nano7_pmu_attach(Nano7I2CBus *bus, const char *script, const char *rtc)
     s->regs[7] = 0x30;      /* home, power released */
     s->regs[8] = 0x02;      /* play/pause released */
     s->regs[0x05] = 0x48;   /* external power present, charger good */
+    if (getenv("NANO7_POWER") && !strcmp(getenv("NANO7_POWER"), "battery")) {
+        s->regs[0x05] = 0x00;           /* unplugged, battery stays full */
+        fprintf(stderr, "[nano7-pmu] power: battery (no external power)\n");
+    }
     if (getenv("NANO7_BATTERY_DRAIN")) {
         double min = atof(getenv("NANO7_BATTERY_DRAIN"));
 

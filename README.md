@@ -4,20 +4,34 @@ English | [正體中文](README.zh-TW.md)
 
 **The thinnest watchOS device: 5.4 mm.**
 
-watchOS on the iPod nano 7th generation turns the nano into a standalone watch. It runs Apple's own watchOS on the nano's 240×432 screen, with no iPhone to pair. watchOS 2.1 and two watchOS 1.0 NonUI builds, Apple's internal factory firmware, run on a real nano. watchOS 2.2, 2.2.1 and 2.2.2 run in the [NanoEmu](https://github.com/tenspav/NanoEmu) emulator.
+The 7th-generation iPod nano has a 240×432 touch screen, five buttons and 64 MB of RAM. This project runs Apple's own watchOS on it, with no iPhone to pair. It does not have to be worn on a wrist, either: held in the hand, it is a pocket watch. watchOS 2.1 and two watchOS 1.0 NonUI builds, Apple's internal factory firmware, run on a real nano. watchOS 2.2, 2.2.1 and 2.2.2 run in the [NanoEmu](https://github.com/tenspav/NanoEmu) emulator.
 
 This project is an independent derivative of [iOSOniPodNano](https://github.com/nfzerox/iOSOniPodNano).
+
+## What the nano lacks, and what fills the gap
+
+The nano was never meant to run watchOS. It has no Digital Crown, no pressure-sensing screen, no GPU that can run shaders and no paired iPhone. For each gap, this project first looks for a path that watchOS already has, and adds its own code only when there is none. That keeps faces, menus and settings behaving as they do on an Apple Watch.
+
+| The nano lacks | What fills the gap |
+| --- | --- |
+| A Digital Crown | Volume Up and Volume Down send watchOS's own crown scroll events. Holding Volume Up zooms from the App Grid into the watch face, as a long turn of the crown does. |
+| Force Touch | The nano reports that its screen has no Force Touch. watchOS then takes its own long-press path for such screens and opens the face switcher. |
+| A GPU that runs shaders | The OpenGL ES 2.0 that watch faces use runs on the CPU. Shaders can be compiled on the Mac ahead of time. |
+| Enough memory | The kernel compresses memory with LZ4, and each image runs only the daemons the nano can use. |
+| A paired iPhone | Songs sync from a Mac. The system is set up as a standalone watch, and the Music app reads the local library. |
+| An Apple Watch screen shape | Faces and the App Grid are laid out again for the whole 240×432 screen, on watchOS 2.2.2 for now. |
 
 ## What it does
 
 - Runs the watchOS Carousel: watch faces, the App Grid, switching between apps, and Apple's own Settings, Stopwatch, Alarm, Calendar and Music apps.
-- Maps the nano's five buttons to the watch's controls. Home presses the crown, Volume Up and Volume Down turn it, Play/Pause goes back, and Power sleeps and wakes.
+- Uses the nano's five buttons as the watch's controls. Home presses the crown, Volume Up and Volume Down turn it, Play/Pause goes back, and Power sleeps and wakes.
+- On watchOS 2.2.2, tested in NanoEmu so far, a long press changes the watch face. There are 14 faces, including Hermès. A tap wakes the screen, and it stays on for 70 seconds after the last touch.
 - Plays music through the 3.5 mm headphone jack.
 - Syncs music from a Mac with no iPhone. You can copy songs and playlists straight into the disk image, or let Finder sync the nano like an iPod.
 
 ## Screenshots
 
-All screenshots below are from NanoEmu at the nano's native 240×432.
+Every screenshot below was taken from a running NanoEmu at the nano's native 240×432, with no editing.
 
 ### watchOS 2.1
 
@@ -35,6 +49,41 @@ All screenshots below are from NanoEmu at the nano's native 240×432.
 
 App Grid, X-Large face, Settings, Settings scrolled with the crown, General, Stopwatch and Alarm.
 
+### watchOS 2.2.2: every watch face
+
+All 14 faces in the face library come from one start of watchOS 2.2.2 (13V604). Where a face was not captured full screen, the table says so instead of borrowing a screenshot from another version.
+
+| Face | Screenshot | Status |
+| --- | --- | --- |
+| Utility | <img src="watchos/screenshots/watchos222/face-01-utility.png" width="120" alt="Utility"> | Full screen |
+| Modular | <img src="watchos/screenshots/watchos222/face-02-modular.png" width="120" alt="Modular"> | Full screen |
+| Simple | <img src="watchos/screenshots/watchos222/face-03-simple.png" width="120" alt="Simple"> | Full screen |
+| Motion | <img src="watchos/screenshots/watchos222/face-04-motion.png" width="120" alt="Motion"> | Time shows; the moving picture does not play yet |
+| Time-Lapse | <img src="watchos/screenshots/watchos222/face-05-timelapse-switcher.png" width="120" alt="Time-Lapse"> | Face switcher only; the video does not play yet |
+| Astronomy | <img src="watchos/screenshots/watchos222/face-06-astronomy.png" width="120" alt="Astronomy"> | Full screen |
+| Color | <img src="watchos/screenshots/watchos222/face-07-color.png" width="120" alt="Color"> | Full screen |
+| Photo Album and Photos | <img src="watchos/screenshots/watchos222/face-08-09-photos-empty.png" width="120" alt="Photo Album and Photos"> | Empty state: no photos can be added without an iPhone yet |
+| Solar | <img src="watchos/screenshots/watchos222/face-10-solar.png" width="120" alt="Solar"> | Full screen |
+| Chronograph | <img src="watchos/screenshots/watchos222/face-11-chronograph.png" width="120" alt="Chronograph"> | Full screen |
+| Mickey Mouse | <img src="watchos/screenshots/watchos222/face-12-mickey-switcher.png" width="120" alt="Mickey Mouse"> | Face switcher only; the full-screen face was not captured in this run |
+| X-Large | <img src="watchos/screenshots/watchos222/face-13-xlarge.png" width="120" alt="X-Large"> | Full screen |
+| Hermès | <img src="watchos/screenshots/watchos222/face-14-hermes.png" width="120" alt="Hermès"> | Full screen |
+
+### watchOS 2.2.2 apps
+
+<p>
+  <img src="watchos/screenshots/watchos222/app-appgrid.png" width="120" alt="App Grid">
+  <img src="watchos/screenshots/watchos222/app-settings.png" width="120" alt="Settings">
+  <img src="watchos/screenshots/watchos222/app-settings-general.png" width="120" alt="Settings › General">
+  <img src="watchos/screenshots/watchos222/app-settings-reduce-motion.png" width="120" alt="Settings › Reduce Motion">
+  <img src="watchos/screenshots/watchos222/app-settings-nightstand.png" width="120" alt="Settings › Nightstand Mode">
+  <img src="watchos/screenshots/watchos222/app-music.png" width="120" alt="Music">
+</p>
+
+App Grid, Settings, General, Reduce Motion, Nightstand Mode and Music, from other starts of the same build. The songs in Music were synced from a Mac, with no iPhone involved. Not captured yet on this build: Stopwatch, Alarm, Timer, World Clock, Calendar, Activity, Photos, and the screens inside Music. The 2.2.1 Stopwatch and Alarm below show what two of them look like.
+
+Sound cannot be screenshotted, so it was measured. On watchOS 2.2.2 in NanoEmu, the system audio player played a 440 Hz WAV and a 660 Hz AAC file to the headphone route. The emulator's audio output recorded tones measured at about 440 Hz and 665 Hz, at the levels in the files.
+
 ### watchOS 2.2, 2.2.1 and 2.2.2
 
 <p>
@@ -46,17 +95,6 @@ App Grid, X-Large face, Settings, Settings scrolled with the crown, General, Sto
 </p>
 
 The 2.2 App Grid, 2.2.1 Settings, Stopwatch and Alarm, and 2.2.2 Settings, General. Apps that need an iPhone, such as Messages, Mail, Maps and Weather, are left out of these images to save memory.
-
-### watchOS 2.2.2 watch faces
-
-<p>
-  <img src="watchos/screenshots/watchos222-face-modular.png" width="160" alt="watchOS 2.2.2 Modular face">
-  <img src="watchos/screenshots/watchos222-face-timelapse.png" width="160" alt="watchOS 2.2.2 Time-Lapse face">
-  <img src="watchos/screenshots/watchos222-face-astronomy.png" width="160" alt="watchOS 2.2.2 Astronomy face">
-  <img src="watchos/screenshots/watchos222-face-photos.png" width="160" alt="watchOS 2.2.2 Photos face">
-</p>
-
-Modular, Time-Lapse, Astronomy and Photos. Photos shows its empty state because no iPhone has synced an album.
 
 ### watchOS 1.0 NonUI builds
 
@@ -149,36 +187,32 @@ A few minutes. The screen stays dark while Carousel and its services start. An o
 
 ### How do I change watch faces, or use Force Touch?
 
-With a long press. The nano's screen does not sense pressure, so long press takes Force Touch's place everywhere, the way Haptic Touch replaced 3D Touch on the iPhone. The nano tells watchOS that its screen has no Force Touch, and watchOS switches to its own long-press path for the face switcher and app menus. Long press arrives on watchOS 2.2.2 first; until then, watchOS 2.1 stays on the X-Large face.
+With a long press, the way Haptic Touch replaced 3D Touch on the iPhone. For now only watchOS 2.2.2 changes faces this way; watchOS 2.1 stays on the X-Large face.
 
-## Known limits
+## Not done yet
 
-- The face switcher and Force Touch menus, such as Add Alarm, open with long press, which is still being finished.
-- watchOS 2.2.2 starts on the App Grid, not on the clock face.
-- Apps that need an iPhone, such as Messages, Mail and Maps, do not work.
+Each item below is a place to help. You do not need an iPod: NanoEmu runs every build on a Mac.
+
+- watchOS 2.2.2 starts on the App Grid, not on the watch face.
+- Long press opens the face switcher. Force Touch menus inside apps, such as Add Alarm, are not checked yet.
+- The first time the Music app opens, it can take longer than watchOS allows, and then it closes. Playing a song from the Music app is not checked yet.
+- The Photos and Photo Album faces stay on their empty state. Without an iPhone, there is no way yet to add photos.
+- The Motion and Time-Lapse faces do not play their video yet.
+- The dark screen at startup lasts minutes, and frame rate and touch response are not measured yet.
 - A few apps close right after they open.
+- Apps that need an iPhone, such as Messages, Mail and Maps, do not work.
 - watchOS 3.0 and 4.3.2 do not reach their interface.
-- Lightning audio is not supported. Use the 3.5 mm jack.
-
-## Contributing
-
-All contributions are welcome. You do not need an iPod to start: NanoEmu runs every build on a Mac. Good places to start:
-
-- Start watchOS 2.2.2 on the clock face.
-- Finish long press in place of Force Touch, for the face switcher and app menus.
-- Shorten the dark screen at startup.
-- Measure and improve frame rate and touch response.
-- Find out why some apps close right after they open.
-- Get watchOS 3.0 and 4.3.2 to their interface.
-- Play sound through Lightning headphones (USB Audio Class).
+- Lightning headphones are not supported; use the 3.5 mm jack. Supporting them needs USB Audio Class.
 
 The scripts, shims and deployment details are described in [watchos/README.md](watchos/README.md).
 
 ## Technical overview
 
-watchOS on iPod nano uses the [iOSOniPodNano](https://github.com/nfzerox/iOSOniPodNano) kernel, an ARM XNU adapted to the nano's S5L8740 chip, and stretches it to run watchOS. watchOS 2 and later are built for the armv7k ABI, so the kernel converts the system calls whose layout differs on armv7k, behind the `n31_armv7k=1` boot argument. With only 64 MB of RAM, the kernel compresses memory with [LZ4](xnu/osfmk/vm/n31_zpager.c), and each watchOS image runs only the daemons the nano can use.
+watchOS on iPod nano uses the [iOSOniPodNano](https://github.com/nfzerox/iOSOniPodNano) kernel, an ARM XNU adapted to the nano's S5L8740 chip, and stretches it to run watchOS. watchOS 2 and later are built for the armv7k ABI. Behind the `n31_armv7k=1` boot argument, the kernel converts the system calls whose layout differs on armv7k. Memory compression is in [n31_zpager.c](xnu/osfmk/vm/n31_zpager.c).
 
-The nano's GPU has no driver that watchOS can use, so drawing happens on the CPU. A small library that the kernel loads into every app, [caprobe.c](watchos/shims/caprobe.c), draws Carousel and the app in front into one shared surface, and the [display driver](xnu/iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/IOS7LeoDisplay.cpp) shows it. The same library maps the nano's buttons to the crown and the side button, and points the Music app at local songs and the headphone jack. Watch faces that need OpenGL ES 2.0 draw through a [software OpenGL ES 2.0](watchos/nanogles/sw/ngl.c) with its own [GLSL compiler](watchos/nanogles/sw/ngsl.c), which takes the place of Apple's inside Carousel. It fits in the nano's memory because it gives depth and stencil buffers memory only when a draw uses them. Long press uses watchOS's own path for screens without Force Touch: the same library reports that the nano's screen has none.
+The CPU draws the screen. The kernel loads a small library, [caprobe.c](watchos/shims/caprobe.c), into every app. It draws Carousel and the app in front into one shared surface, which the [display driver](xnu/iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/IOS7LeoDisplay.cpp) shows. The button mapping, the Force Touch report and local playback in the Music app are in the same library.
+
+The OpenGL ES 2.0 that watch faces need is [ngl.c](watchos/nanogles/sw/ngl.c), which takes the place of Apple's inside Carousel. Its own [GLSL compiler](watchos/nanogles/sw/ngsl.c) handles shaders, and [ngsl_aotgen.c](watchos/nanogles/tools/ngsl_aotgen.c) can turn them into C code on the Mac ahead of time. Depth and stencil buffers get memory only when a draw uses them, which is how it fits in the nano's memory.
 
 Music sync has two parts. On the Mac, [sync_music.py](watchos/tools/sync_music.py) writes songs and playlists into the disk image, and [usbmux_sync.py](watchos/tools/usbmux_sync.py) copies them over USB. For Finder sync, [n31_sync_shim.c](watchos/shims/n31_sync_shim.c) makes the nano answer as an iPod, and [finder_bridge.py](watchos/tools/finder_bridge.py) translates the sync protocol on the Mac.
 

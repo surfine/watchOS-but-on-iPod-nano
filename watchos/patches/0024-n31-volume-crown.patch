@@ -1,0 +1,106 @@
+--- a/xnu/iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/IOS7LeoHIDTouch.cpp
++++ b/xnu/iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/IOS7LeoHIDTouch.cpp
+@@ -543,6 +543,22 @@
+  publishSnapshot();
+ }
+ #if defined(BOARD_CONFIG_S5L8740_N31)
++/* Volume keys as the Digital Crown (n31_volcrown, patch 0024). dir: +1 Vol+, -1 Vol-, 0 none held. */
++static int n31_volcrown_dir;
++static uint64_t n31_volcrown_down, n31_volcrown_last;
++static int n31_volcrown_step(void)
++{
++    static int step = -1;
++    if (step < 0) { int v = 0; step = PE_parse_boot_argn("n31_volcrown", &v, sizeof(v)) ? v : 0; }
++    return step;
++}
++static bool n31_volcrown_send(IOS7LeoHIDQueue *queue, int dir, uint64_t sender)
++{
++    N31IOS9HIDScrollPacket sp;
++    return n31_make_ios9_scroll_packet(dir * n31_volcrown_step(), mach_absolute_time(), sender, &sp) &&
++           queue->sane() && queue->enqueue(&sp, sizeof(sp));
++}
++
+ static bool n31_enqueue_touch_packet(IOS7LeoHIDQueue *queue, const LeoHIDPacket *pkt)
+ {
+  if (!queue || !pkt || !queue->sane()) return false;
+@@ -647,11 +663,39 @@
+   commitPacket();
+  }
+ #if defined(BOARD_CONFIG_S5L8740_N31)
++ if(opened && !pending && n31_volcrown_dir){   /* volume key held: keep turning the crown */
++  static uint64_t delay_abs, period_abs;
++  if (!delay_abs) { AbsoluteTime at;
++                    clock_interval_to_absolutetime_interval(400, kMillisecondScale, &at); delay_abs = AbsoluteTime_to_scalar(&at);
++                    clock_interval_to_absolutetime_interval(80, kMillisecondScale, &at); period_abs = AbsoluteTime_to_scalar(&at); }
++  uint64_t t = mach_absolute_time();
++  if (t - n31_volcrown_down >= delay_abs && t - n31_volcrown_last >= period_abs) {
++   n31_volcrown_last = t;
++   /* a held key spins 3x faster than a press: one press stays a fine step (Time Travel),
++    * a hold turns fast enough to carry Carousel's launcher zoom past its 0.3 detent (cr18-cr20) */
++   bool rok = n31_volcrown_send(queue, 3 * n31_volcrown_dir, getRegistryEntryID());
++   static unsigned reps; if (++reps <= 8) IOLog("IOS7LEO CROWN repeat dir=%d enqueued=%d\n", 3 * n31_volcrown_dir, rok ? 1 : 0);
++  }
++ }
+  if(opened && !pending){
+   uint16_t bpage=0,busage=0;uint32_t bdown=0;
+   for(unsigned bn=0;bn<4 && (n31_tapwake_poll(&bpage,&busage,&bdown) || n31_pmu_poll_button(&bpage,&busage,&bdown) || n31_mikey_poll_button(&bpage,&busage,&bdown));bn++){
+    bool ok=false;
+    int wmode = n31_hid_wire_mode();
++   /* n31_volcrown=<step>: the nano's volume buttons act as the Digital Crown (watchOS 2).
++    * Vol+ / Vol- press = one crown scroll of +-step (200 = one turn); a crown has no key-up,
++    * so release only ends the hold. After 400 ms, a held key emits triple steps
++    * every 80 ms. Volume itself
++    * is a crown control on the watch (CKNanoVolumeControlView). */
++   if (n31_volcrown_step() > 0 && wmode == 5 && bpage == 0xc && (busage == 0xe9 || busage == 0xea)) {
++    if (bdown) {
++     n31_volcrown_dir = busage == 0xe9 ? 1 : -1;
++     n31_volcrown_down = n31_volcrown_last = mach_absolute_time();
++     ok = n31_volcrown_send(queue, n31_volcrown_dir, getRegistryEntryID());
++     IOLog("IOS7LEO CROWN usage=0x%x dy=%d enqueued=%d\n", (unsigned)busage, (int)(n31_volcrown_dir * n31_volcrown_step()), ok ? 1 : 0);
++    } else n31_volcrown_dir = 0;
++    continue;
++   }
+    if(wmode == 5 && gN31DetectedIOSMajor >= 10U){
+     N31IOS10HIDButtonPacket bkt10;
+     ok=n31_make_ios10_button_packet(bpage,busage,bdown,mach_absolute_time(),getRegistryEntryID(),&bkt10) &&
+--- a/xnu/iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/IOS7LeoTouchWire.h
++++ b/xnu/iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/IOS7LeoTouchWire.h
+@@ -546,6 +546,37 @@
+  return true;
+ }
+-
++
++/* watchOS 2 (IOKit 13V604) scroll event: __IOHIDEventCreate's size table gives type 6 a
++ * 28-byte record, x/y/z stored as IOFixed (IOHIDEventCreateScrollEvent multiplies the float by
++ * 65536).  This is what a Digital Crown sends: PepperUICore's -[UIEvent _puic_crownHIDEvent]
++ * takes any type-6 HID event and -_puic_percentRotationDelta reads the Y field as an integer
++ * divided by 200 (200 = one full turn). */
++struct __attribute__((packed)) N31IOS9HIDScroll {
++ uint32_t size,type,options;
++ uint8_t depth,reserved[3];
++ int32_t x,y,z;
++};
++struct __attribute__((packed)) N31IOS9HIDScrollPacket {
++ LeoHIDHeader header;
++ N31IOS9HIDScroll scroll;
++};
++typedef char N31IOS9HIDScroll28[(sizeof(N31IOS9HIDScroll)==28)?1:-1];
++typedef char N31IOS9HIDScrollPacket56[(sizeof(N31IOS9HIDScrollPacket)==56)?1:-1];
++
++static bool n31_make_ios9_scroll_packet(int32_t dy,uint64_t timestamp,uint64_t sender,N31IOS9HIDScrollPacket *packet)
++{
++ if(!packet || !timestamp || !sender)return false;
++ N31IOS9HIDScrollPacket zero={};*packet=zero;
++ packet->header.timeStamp=timestamp;
++ packet->header.senderID=sender;
++ packet->header.options=1U;
++ packet->header.eventCount=1;
++ packet->scroll.size=sizeof(N31IOS9HIDScroll);
++ packet->scroll.type=6; /* kIOHIDEventTypeScroll */
++ packet->scroll.y=dy*65536; /* IOFixed */
++ return true;
++}
++
+ static void n31_convert_touch_to_ios9(const LeoHIDPacket *src, N31IOS9HIDTouchPacket *dst)
+ {
+  N31IOS9HIDTouchPacket zero={};*dst=zero;

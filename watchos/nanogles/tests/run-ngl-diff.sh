@@ -16,4 +16,4 @@ clang -x objective-c -target arm64-apple-ios17.0-simulator -isysroot "$SDK" \
     -framework OpenGLES -framework Foundation -o "$BUILD/ngl_diff"
 state="$(xcrun simctl list devices | grep "$DEVICE" | grep -o '(Booted)\|(Shutdown)' | tr -d '()' || true)"
 if [ "$state" != "Booted" ]; then xcrun simctl boot "$DEVICE" >/dev/null 2>&1 || true; xcrun simctl bootstatus "$DEVICE" -b >/dev/null 2>&1 || true; fi
-SIMCTL_CHILD_NGL_DIFF_OUT="$out" xcrun simctl spawn "$DEVICE" "$BUILD/ngl_diff" "$@"
+SIMCTL_CHILD_NGL_BENCH="${NGL_BENCH:-0}" SIMCTL_CHILD_NGL_DIFF_OUT="$out" xcrun simctl spawn "$DEVICE" "$BUILD/ngl_diff" "$@"

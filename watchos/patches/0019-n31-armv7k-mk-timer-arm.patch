@@ -1,0 +1,85 @@
+--- a/xnu/bsd/sys/proc_internal.h
++++ b/xnu/bsd/sys/proc_internal.h
+@@ -389,6 +389,11 @@
+ 	struct timeval	vm_pressure_last_notify_tstamp;
+ #endif
+ 	int		p_dirty;			/* dirty state */ 
++#if defined(BOARD_CONFIG_S5L8740_N31)
++	/* Main image is armv7k (watchOS, AAPCS16): a 64-bit trap argument after a
++	 * 32-bit one arrives in the even pair r2:r3, not r1:r2 as for armv7. */
++	int		p_n31_armv7k;
++#endif
+ };
+ 
+ #define PGRPID_DEAD 0xdeaddead
+--- a/xnu/bsd/kern/kern_exec.c
++++ b/xnu/bsd/kern/kern_exec.c
+@@ -884,6 +884,10 @@
+ 		error = load_return_to_errno(lret);
+ 		goto badtoolate;
+ 	}
++#if defined(BOARD_CONFIG_S5L8740_N31)
++	p->p_n31_armv7k = (imgp->ip_origcputype == CPU_TYPE_ARM &&
++	    (imgp->ip_origcpusubtype & ~CPU_SUBTYPE_MASK) == CPU_SUBTYPE_ARM_V7K);
++#endif
+ 
+ #if defined(BOARD_CONFIG_S5L8740_N31)
+ 	{
+--- a/xnu/bsd/kern/kern_fork.c
++++ b/xnu/bsd/kern/kern_fork.c
+@@ -1210,6 +1210,9 @@
+ 	 */
+ 	bcopy(&parent_proc->p_startcopy, &child_proc->p_startcopy,
+ 	    (unsigned) ((caddr_t)&child_proc->p_endcopy - (caddr_t)&child_proc->p_startcopy));
++#if defined(BOARD_CONFIG_S5L8740_N31)
++	child_proc->p_n31_armv7k = parent_proc->p_n31_armv7k;
++#endif
+ 
+ 	/*
+ 	 * Some flags are inherited from the parent.
+--- a/xnu/bsd/kern/kern_proc.c
++++ b/xnu/bsd/kern/kern_proc.c
+@@ -3099,4 +3099,14 @@
+ 			break;
+ 		}
+ 	}
++}
++
++#if defined(BOARD_CONFIG_S5L8740_N31)
++/* osfmk side cannot see struct proc: is the calling process an armv7k (watchOS) image? */
++int
++n31_current_proc_armv7k(void)
++{
++	proc_t p = current_proc();
++	return (p != PROC_NULL && p->p_n31_armv7k) ? 1 : 0;
+ }
++#endif
+--- a/xnu/osfmk/kern/mk_timer.c
++++ b/xnu/osfmk/kern/mk_timer.c
+@@ -241,6 +241,9 @@
+  *                !0                      Not success           
+  *
+  */
++#if defined(BOARD_CONFIG_S5L8740_N31)
++extern int n31_current_proc_armv7k(void);
++#endif
+ kern_return_t
+ mk_timer_arm_trap(
+ 	struct mk_timer_arm_trap_args *args)
+@@ -248,6 +251,16 @@
+ 	mach_port_name_t	name = args->name;
+ 	uint64_t			expire_time = args->expire_time;
+ 	mk_timer_t			timer;
++#if defined(BOARD_CONFIG_S5L8740_N31)
++	/* args is the saved r0..r3. armv7 passes (name, expire) as r0, r1:r2; armv7k
++	 * (watchOS) aligns the 64-bit value to r2:r3 and r1 is padding. Reading r1:r2
++	 * for a watchOS caller makes the deadline (lo << 32 | junk), which never comes,
++	 * so every CFRunLoop timer / NSTimer stayed silent. */
++	if (n31_current_proc_armv7k()) {
++		const uint32_t *regs = (const uint32_t *)args;
++		expire_time = ((uint64_t)regs[3] << 32) | (uint64_t)regs[2];
++	}
++#endif
+ 	ipc_space_t			myspace = current_space();
+ 	ipc_port_t			port;
+ 	kern_return_t		result;

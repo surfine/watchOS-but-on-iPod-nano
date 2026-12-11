@@ -1,0 +1,43 @@
+#!/usr/bin/env bash
+# Build the default watchOS 2.2.2 kernel bundle run/xnu_w221_all.bin:
+#   build/2.1-kernel (the source of the kernel in service; HEAD src/xnu does not compile, ledger D4)
+#   + patches 0016 (bbinj) 0017 (memory pressure / jetsam) 0018 (oslock thread_switch) 0019 (armv7k mk_timer_arm)
+#     0020 (getattrlistbulk: CoreFoundation URL directory listing)
+#     0021 (tap to wake: a touch on the dark screen becomes HID System Wake Up)
+#     0022 (user crash backtrace: the r7 frame chain of a faulting user thread)
+#     0023 (tccd gets libn31bb.dylib, like backboardd: tccnosync, D-015)
+#     0024 (volume buttons act as the Digital Crown: type-6 scroll events, n31_volcrown=<step>)
+#
+#   bash rebuild/21-build-kernel-all.sh
+#
+# The object tree records /private/tmp/b21/src, so the scratch copy is linked there.
+set -euo pipefail
+here="$(cd "$(dirname "$0")" && pwd)"
+repo="$(cd "$here/../.." && pwd)"
+root="$(cd "$repo/.." && pwd)"
+work=/private/tmp/n31all
+BOOTARGS="rd=disk0 serial=3 debug=0x144 ios4=0 ios_ver=9 fips_mode=0 n31_native=1 n31_wq_p80=0 n31_board=N27AAP/Watch1,1 n31_armv7k=1 n31_cpusubtype=12 n31_shim_sctl=1 n31_cpu_mhz=684 n31_bbinj=1 n31_volcrown=10"
+
+rm -rf "$work"; mkdir -p "$work"
+cp -c -R "$root/build/2.1-kernel" "$work/k"
+mkdir -p /private/tmp/b21; ln -sfn "$work/k" /private/tmp/b21/src
+mkdir -p "$work/k/build"
+ln -sfn "$repo/build/cctools-port" "$work/k/build/cctools-port"
+ln -sfn "$repo/build/ld64" "$work/k/build/ld64"
+ln -sfn ../xnu-obj "$work/k/build/xnu-obj"
+cd "$work/k"
+for p in 0016-n31-bbinj-backboardd-inject 0017-n31-memorystatus-pressure \
+         0018-n31-thread-switch-oslock 0019-n31-armv7k-mk-timer-arm 0020-n31-getattrlistbulk 0021-n31-tap-to-wake 0022-n31-user-crash-backtrace 0023-n31-tccd-inject 0024-n31-volume-crown; do
+    patch -p1 --forward --no-backup-if-mismatch < "$repo/watchos/patches/$p.patch" > /dev/null
+done
+# N31_EXTRA_PATCHES: more patch files on top, absolute paths separated by ':', for an A/B kernel;
+# N31_KOUT: where that kernel goes (the default bundle is left alone)
+IFS=: read -r -a extra <<< "${N31_EXTRA_PATCHES:-}"
+for p in ${extra[@]+"${extra[@]}"}; do
+    patch -p1 --forward --no-backup-if-mismatch < "$p"
+done
+make -C n31 kernel -j"$(sysctl -n hw.ncpu)" > "$work/build.log" 2>&1 || { tail -20 "$work/build.log"; exit 1; }
+python3 -I "$repo/n31/xboot/pack_bundle.py" \
+    --kernel "$work/k/build/xnu-obj/DEVELOPMENT_ARM_S5L8740_N31/mach_kernel" \
+    --bootargs "$BOOTARGS" --out "${N31_KOUT:-$root/run/xnu_w221_all.bin}"
+md5 -q "${N31_KOUT:-$root/run/xnu_w221_all.bin}"

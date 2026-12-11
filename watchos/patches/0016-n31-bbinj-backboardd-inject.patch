@@ -1,20 +1,42 @@
 --- a/xnu/bsd/kern/kern_exec.c
 +++ b/xnu/bsd/kern/kern_exec.c
-@@ -3147,7 +3147,17 @@
- 					is_app = TRUE;
- 					break;
+@@ -3165,7 +3165,7 @@
+ 			/* n31_noui=1: userland without /usr/lib/libn31ui.dylib (e.g. watchOS). */
+ 			n31_no_ui = PE_parse_boot_argn("n31_noui", &v, sizeof(v)) ? v : 0;
+ 		}
+-		boolean_t is_app = FALSE;
++		boolean_t is_app = FALSE, n31_bb = FALSE;
+ 		if (n31_ios_ver >= 6 && imgp->ip_strings && !n31_no_ui) {
+ 			const char *p = imgp->ip_strings;
+ 			for (int k = 0; k < 512 && p[k]; k++) {
+@@ -3175,6 +3175,20 @@
  				}
-+			}
-+		}
-+		/* Opt-in (boot-arg n31_bbinj=1): also inject into backboardd (2026-12-10). */
+ 			}
+ 		}
++		/* Opt-in (boot-arg n31_bbinj=1): backboardd gets its own small library,
++		 * /usr/lib/libn31bb.dylib (device orientation, ng_orient.c).  The whole
++		 * libn31ui shim there cost the boot its watch face (nightG, 2026-12-11). */
 +		if (!is_app && n31_ios_ver >= 6 && imgp->ip_strings) {
 +			static int n31_bbinj = -1;
 +			if (n31_bbinj < 0) {
 +				int v = 0;
 +				n31_bbinj = PE_parse_boot_argn("n31_bbinj", &v, sizeof(v)) ? v : 0;
- 			}
-+			if (n31_bbinj && strcmp(imgp->ip_strings, "/usr/libexec/backboardd") == 0)
++			}
++			if (n31_bbinj && strcmp(imgp->ip_strings, "/usr/libexec/backboardd") == 0) {
 +				is_app = TRUE;
- 		}
++				n31_bb = TRUE;
++			}
++		}
  		if (is_app) {
  			boolean_t has_insert = FALSE;
+ 			const char *ep = imgp->ip_endargv;
+@@ -3189,7 +3203,8 @@
+ 			}
+ 			if (!has_insert && imgp->ip_argspace >= new_ptr_size) {
+ 				static const char n31_ui_env[] = "DYLD_INSERT_LIBRARIES=/usr/lib/libn31ui.dylib";
+-				if (exec_add_user_string(imgp, CAST_USER_ADDR_T(n31_ui_env), UIO_SYSSPACE, TRUE) == 0) {
++				static const char n31_bb_env[] = "DYLD_INSERT_LIBRARIES=/usr/lib/libn31bb.dylib";
++				if (exec_add_user_string(imgp, CAST_USER_ADDR_T(n31_bb ? n31_bb_env : n31_ui_env), UIO_SYSSPACE, TRUE) == 0) {
+ 					imgp->ip_argspace -= new_ptr_size;
+ 					imgp->ip_envc++;
+ 				}

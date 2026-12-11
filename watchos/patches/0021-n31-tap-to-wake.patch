@@ -1,0 +1,101 @@
+--- a/xnu/iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/IOS7LeoHIDTouch.cpp	2026-12-11 19:09:50
++++ b/xnu/iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/IOS7LeoHIDTouch.cpp	2026-12-11 19:53:04
+@@ -33,6 +33,30 @@
+ struct N31InjTouch { uint16_t x, y; uint32_t down; };
+ static volatile struct N31InjTouch gN31InjRing[32];
+ static volatile uint32_t gN31InjHead = 0, gN31InjTail = 0;
++/* Tap to wake.  Apple Watch delivers a tap on the dark screen as a HID button, Generic Desktop
++ * (page 0x01) usage 0x83 System Wake Up; Carousel's -[CSLUIHIDHandler buttonEvent:buttonAction:]
++ * maps it to button mask 0x100000 and lights the screen (13V604 Carousel button table at 0x200898).
++ * The tap itself is consumed, as on the watch.  n31_tapwake=0 turns it off. */
++static volatile uint32_t gN31TapWakePending = 0; /* 2 = send down, 1 = send up */
++static int n31_tapwake_enabled(void)
++{
++    static int cached = -1;
++    if (cached < 0) { int v = 1; if (!PE_parse_boot_argn("n31_tapwake", &v, sizeof(v))) v = 1; cached = v ? 1 : 0; }
++    return cached;
++}
++extern "C" int n31_backlight_is_lit(void);
++static bool gN31TapWakeSwallow = false; /* the waking finger is not delivered, down to its lift */
++static void n31_tapwake_request(void)
++{
++    if (n31_tapwake_enabled() && gN31TapWakePending == 0) gN31TapWakePending = 2;
++}
++static int n31_tapwake_poll(uint16_t *page, uint16_t *usage, uint32_t *down)
++{
++    if (gN31TapWakePending == 0) return 0;
++    *page = 0x01; *usage = 0x83; *down = (gN31TapWakePending == 2) ? 1u : 0u;
++    gN31TapWakePending--;
++    return 1;
++}
+ void n31_touch_inject(uint16_t x, uint16_t y, uint32_t down)
+ {
+     uint32_t next = (gN31InjTail + 1u) & 31u;
+@@ -625,7 +649,7 @@
+ #if defined(BOARD_CONFIG_S5L8740_N31)
+  if(opened && !pending){
+   uint16_t bpage=0,busage=0;uint32_t bdown=0;
+-  for(unsigned bn=0;bn<4 && (n31_pmu_poll_button(&bpage,&busage,&bdown) || n31_mikey_poll_button(&bpage,&busage,&bdown));bn++){
++  for(unsigned bn=0;bn<4 && (n31_tapwake_poll(&bpage,&busage,&bdown) || n31_pmu_poll_button(&bpage,&busage,&bdown) || n31_mikey_poll_button(&bpage,&busage,&bdown));bn++){
+    bool ok=false;
+    int wmode = n31_hid_wire_mode();
+    if(wmode == 5 && gN31DetectedIOSMajor >= 10U){
+@@ -653,8 +677,15 @@
+     IOLog("IOS7LEO BTN enqueued page=0x%x usage=0x%x down=%u\n",(unsigned)bpage,(unsigned)busage,(unsigned)bdown);
+    }
+   }
+-  if (!n31_display_is_on()) {
++  if (!n31_display_is_on() || !n31_backlight_is_lit() || gN31TapWakeSwallow) {
++   /* Screen dark: a touch-down is a wake tap, not a touch; the rest of that finger is dropped. */
++   bool tapped = false;
++   for (uint32_t h = gN31InjHead; h != gN31InjTail; h = (h + 1u) & 31u) {
++    if (gN31InjRing[h].down) { if (!gN31TapWakeSwallow) tapped = true; gN31TapWakeSwallow = true; }
++    else gN31TapWakeSwallow = false;
++   }
+    gN31InjHead = gN31InjTail;
++   if (tapped) { n31_tapwake_request(); IOLog("IOS7LEO TAPWAKE injected tap on dark screen\n"); }
+   }
+   while (gN31InjHead != gN31InjTail && !pending) {
+    uint16_t ix = gN31InjRing[gN31InjHead].x;
+@@ -680,6 +711,13 @@
+ #endif
+ #if defined(BOARD_CONFIG_S5L8740_N31)
+  if (!n31_display_is_on()) {
++  /* Real touch controller while dark: only with n31_tapwake_hw=1 (not yet measured on a nano 7). */
++  static int hwtw = -1;
++  if (hwtw < 0) { int v = 0; if (!PE_parse_boot_argn("n31_tapwake_hw", &v, sizeof(v))) v = 0; hwtw = v ? 1 : 0; }
++  if (hwtw && opened && n31_is_real_hw()) {
++   LeoTouchReport twr;
++   if (leo_touch_transport_poll(&state, &twr) > 0 && twr.down) { n31_tapwake_request(); IOLog("IOS7LEO TAPWAKE hardware tap on dark screen\n"); }
++  }
+   if (opened && !pending && previousDown) {
+    if (leo_touch_make_hid_packet(lastContactX, lastContactY, 0, true,
+        mach_absolute_time(), getRegistryEntryID(), &pendingPacket)) {
+@@ -731,6 +769,11 @@
+     report.raw[0],report.raw[1],report.raw[2],report.raw[3],report.raw[4],report.raw[5],report.raw[6],report.raw[7],report.raw[8]);
+   }
+   if(!opened){previousDown=false;lastContactNs=0;gN31LastContactInjected=false;continue;}
++  if(!previousDown && (gN31TapWakeSwallow || !n31_backlight_is_lit())){
++   if(report.down && !gN31TapWakeSwallow){ n31_tapwake_request(); IOLog("IOS7LEO TAPWAKE hardware tap with backlight off\n"); }
++   gN31TapWakeSwallow = report.down ? true : false;
++   continue;
++  }
+   if(!report.down && !previousDown){lastContactNs=0;gN31LastContactInjected=false;continue;}
+   /* If the touch controller switched finger ID or signaled a fresh DOWN (raw[1]==3) while previousDown
+    * was still true (missed UP during CPU load), emit UP for the previous contact first. */
+--- a/xnu/iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/N31PMU.cpp	2026-12-11 19:53:04
++++ b/xnu/iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/N31PMU.cpp	2026-12-11 19:53:04
+@@ -571,8 +571,13 @@
+     return 0;
+ }
+ 
++/* Screen lit as the user sees it.  watchOS "screen off" is brightness 0 while display power stays
++ * on, so touch code asks this rather than n31_display_is_on() (tap to wake, patch 0021). */
++static volatile int gN31BacklightLit = 1;
++extern "C" int n31_backlight_is_lit(void) { return gN31BacklightLit; }
+ extern "C" void n31_pmu_set_backlight(int on)
+ {
++    gN31BacklightLit = on ? 1 : 0;
+     if (!gPmuReady || !gPmuLock || !gI2c1Regs)
+         return;
+     IOLockLock(gPmuLock);

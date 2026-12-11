@@ -41,6 +41,7 @@ typedef struct ngsl_var {
 
 #define NGSL_MAX_IFACE 64
 
+struct ngsl_env;
 typedef struct ngsl_shader {
     int stage;
     int ok;
@@ -49,13 +50,19 @@ typedef struct ngsl_shader {
     int ncode;
     float *init;               /* nregs floats; constants pre-filled */
     int nregs;
-    ngsl_var attribs[NGSL_MAX_IFACE];  int nattribs;   /* VS inputs           */
-    ngsl_var uniforms[NGSL_MAX_IFACE]; int nuniforms;
-    ngsl_var varyings[NGSL_MAX_IFACE]; int nvaryings;  /* VS out / FS in      */
+    /* P4: exact-size heap arrays (at most NGSL_MAX_IFACE each). Fixed in-struct
+     * arrays cost 16.9 KB per shader; 92 Jet/NTK shaders held 1.5 MB that way. */
+    ngsl_var *attribs;  int nattribs;   /* VS inputs           */
+    ngsl_var *uniforms; int nuniforms;
+    ngsl_var *varyings; int nvaryings;  /* VS out / FS in      */
     int pos_off, psize_off;                          /* VS builtins          */
     int fragcolor_off, fragdata_off, fragcoord_off, frontfacing_off, pointcoord_off;
     int writes_fragdata;
     int uses_discard;
+    uint8_t *xop;              /* pre-decoded fast opcodes, one per instruction, or NULL */
+    int entry;                 /* first instruction the fast loop runs (JMP chain at 0 resolved) */
+    uint64_t phash;            /* ngsl_program_hash() of the final code, 0 if not specialized */
+    int (*aot)(float *R, const struct ngsl_env *env);   /* Mac-built native code, or NULL */
 } ngsl_shader;
 
 /* Texture sampling callback, supplied by the GL layer. kind: 0 = 2D (coord s,t),
@@ -67,6 +74,10 @@ typedef struct ngsl_env {
                    float lod_bias, float lod, float out[4]);
 } ngsl_env;
 
+/* Optional observer, called with every source ngsl_compile receives (guest shader
+ * harvest for the AOT build). NULL by default. */
+extern void (*ngsl_compile_hook)(int stage, const char *src);
+
 /* Compile. Always returns a shader object (check ->ok and ->log). */
 ngsl_shader *ngsl_compile(int stage, const char *src);
 void ngsl_free(ngsl_shader *s);
@@ -75,6 +86,23 @@ void ngsl_free(ngsl_shader *s);
  * init + uniforms once per draw, inputs per invocation). Returns 0, or 1 when the
  * fragment executed `discard`, or -1 on a VM fault (bad jump/stack). */
 int ngsl_exec(const ngsl_shader *s, float *R, const ngsl_env *env);
+
+/* ---- ahead-of-time code (tools/ngsl_aotgen.c). The generator compiles a shader on
+ * the Mac with this same file, then writes C that does exactly what ngsl_exec does for
+ * that program (same operations in the same order; rare ops call ngsl_exec_ins). At
+ * compile time a shader whose program hash is in ngsl_aot_table gets s->aot, and
+ * ngsl_exec calls it. The table is weak and empty unless a generated file is linked. */
+typedef struct ngsl_aot_entry { uint64_t hash; int (*fn)(float *R, const struct ngsl_env *env); } ngsl_aot_entry;
+extern const ngsl_aot_entry ngsl_aot_table[];
+extern const int ngsl_aot_count;
+extern int ngsl_aot_disable;          /* nonzero: ignore the table (A/B and tests) */
+/* In-target self-check: while ngsl_aot_check > 0, each AOT invocation also runs the
+ * interpreter on a copy of R and compares every register and the return value; each
+ * check decrements the counter. ngsl_aot_report (optional) hears every result. */
+extern int ngsl_aot_check;
+extern void (*ngsl_aot_report)(uint64_t hash, int same);
+uint64_t ngsl_program_hash(const ngsl_shader *s);
+int ngsl_exec_ins(const ngsl_ins *I, float *R, const struct ngsl_env *env);
 
 /* Size of one GL type in floats (GL_FLOAT_MAT3 = 9). 0 for unknown. */
 int ngsl_gltype_size(uint32_t gltype);

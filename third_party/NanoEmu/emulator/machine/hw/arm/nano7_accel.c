@@ -31,6 +31,11 @@
  * samples and their PMU events (the chip then answers but never has data,
  * as the old plain register file did). NANO7_ACCEL_TRACE=1 logs
  * the register traffic and the OS's sample once a second.
+ * Free orientation (watchOS Nightstand tests): NANO7_GRAVITY="x,y,z" sets the
+ * gravity vector in the chip's own axes, in g, instead of the steering-wheel
+ * model; NANO7_GRAVITY_FILE=<path> is re-read twice a second and its first
+ * line "x y z" (or "off") changes it while the guest runs, as if the player
+ * put the device down another way.
  *
  * SPDX-License-Identifier: GPL-2.0-or-later
  */
@@ -61,8 +66,11 @@ typedef struct Nano7AccelState {
     int keys;                   /* bit 0 left, bit 1 right */
     bool fixed, trace;
     bool irq_off;               /* NANO7_ACCEL=0: no samples, no events */
-    unsigned ticks;
+    unsigned ticks, ticks_grav;
     uint8_t fifo;               /* unread samples */
+    bool grav_on;               /* NANO7_GRAVITY / _FILE: free orientation */
+    double grav[3];             /* chip axes, g */
+    const char *grav_file;
 } Nano7AccelState;
 
 static Nano7AccelState *acc;
@@ -74,8 +82,17 @@ static void acc_update_out(Nano7AccelState *s)
     double g[3] = { -sin(p), sin(t) * cos(p), -cos(t) * cos(p) };
     int i;
 
+    if (s->grav_on) {
+        memcpy(g, s->grav, sizeof g);
+    }
+
     for (i = 0; i < 3; i++) {
-        int16_t v = (int16_t)MAX(-32768, MIN(32767, lrint(g[i] * 8192)));
+        /* CTRL4 FS (bits 5:4): +-2 / 4 / 8 / 16 g -> 1 g = 16384 / 8192 /
+         * 4096 / ~1365 in the left-justified output, as on the chip.  The OS
+         * sets +-4 g (0x10); the N31 kernel sets +-2 g (0x80). */
+        static const double per_g[4] = { 16384, 8192, 4096, 1365.3 };
+        int16_t v = (int16_t)MAX(-32768, MIN(32767,
+                        lrint(g[i] * per_g[(s->regs[0x23] >> 4) & 3])));
 
         s->regs[0x28 + 2 * i] = v & 0xff;
         s->regs[0x29 + 2 * i] = (uint16_t)v >> 8;
@@ -90,9 +107,56 @@ static void acc_fifo_src(Nano7AccelState *s)
                     (s->fifo == ACC_FIFO ? 0x40 : 0) | (s->fifo ? 0 : 0x20);
 }
 
+static bool acc_parse_grav(Nano7AccelState *s, const char *v)
+{
+    double g[3];
+
+    if (!v || !*v) {
+        return false;
+    }
+    if (!strncmp(v, "off", 3)) {
+        s->grav_on = false;
+        return true;
+    }
+    if (sscanf(v, "%lf%*[ ,]%lf%*[ ,]%lf", &g[0], &g[1], &g[2]) != 3) {
+        return false;
+    }
+    memcpy(s->grav, g, sizeof g);
+    s->grav_on = true;
+    return true;
+}
+
+static void acc_poll_grav_file(Nano7AccelState *s)
+{
+    char line[96];
+    FILE *f = fopen(s->grav_file, "r");
+    bool was = s->grav_on;
+    double old[3];
+
+    if (!f) {
+        return;
+    }
+    memcpy(old, s->grav, sizeof old);
+    if (fgets(line, sizeof line, f) && acc_parse_grav(s, line) &&
+        (was != s->grav_on || memcmp(old, s->grav, sizeof old))) {
+        if (s->grav_on) {
+            fprintf(stderr, "[nano7-accel] gravity (%.2f %.2f %.2f) g\n",
+                    s->grav[0], s->grav[1], s->grav[2]);
+        } else {
+            fprintf(stderr, "[nano7-accel] gravity off (steering model)\n");
+        }
+        acc_update_out(s);
+    }
+    fclose(f);
+}
+
 static void acc_tick(void *opaque)
 {
     Nano7AccelState *s = opaque;
+
+    if (s->grav_file && s->ticks_grav++ % 50 == 0) {
+        acc_poll_grav_file(s);
+    }
     int target = (s->keys & 1 ? -1 : 0) + (s->keys & 2 ? 1 : 0);
     int32_t want = target * (int32_t)(ACC_MAX_DEG * 1000);
     int32_t step = ACC_RAMP_DEG * 1000;
@@ -151,6 +215,9 @@ static bool acc_write(void *opaque, uint8_t v)
         }
         if (s->ptr != 0x0f && (s->ptr < 0x27 || s->ptr > 0x2d)) {
             s->regs[s->ptr] = v;        /* read-only registers keep */
+        }
+        if (s->ptr == 0x23) {
+            acc_update_out(s);          /* full scale changed */
         }
         if (s->autoinc) {
             s->ptr = (s->ptr + 1) & 0x7f;
@@ -237,6 +304,11 @@ void nano7_accel_attach(Nano7I2CBus *bus)
     if (t && *t) {
         s->fixed = true;
         s->tilt_mdeg = lrint(g_ascii_strtod(t, NULL) * 1000);
+    }
+    acc_parse_grav(s, getenv("NANO7_GRAVITY"));
+    s->grav_file = getenv("NANO7_GRAVITY_FILE");
+    if (s->grav_file && !*s->grav_file) {
+        s->grav_file = NULL;
     }
     acc_update_out(s);
     s->timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, acc_tick, s);

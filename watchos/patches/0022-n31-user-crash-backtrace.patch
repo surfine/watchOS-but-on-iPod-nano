@@ -1,0 +1,36 @@
+--- a/xnu/osfmk/arm/trap.c	2026-12-11 21:33:11
++++ b/xnu/osfmk/arm/trap.c	2026-12-11 21:33:11
+@@ -943,6 +943,33 @@
+                         }
+                     }
+ #endif
++#if defined(BOARD_CONFIG_S5L8740_N31)
++                    /* User crash backtrace (patch 0022): walk the faulting thread's r7 frame chain
++                     * on its own stack and print the return addresses, so a crash names its
++                     * callers.  Read-only copyin; stops at the first bad link; 16 crashes a boot. */
++                    {
++                        static unsigned int n31_user_bt;
++                        if (n31_user_bt < 16) {
++                            uint32_t frame = arm_ctx->r[7];
++                            ++n31_user_bt;
++                            printf("N31 user crash bt %s[%d] pc=%08x lr=%08x:",
++                                   proc_name_address(thread->task->bsd_info),
++                                   proc_pid(thread->task->bsd_info), arm_ctx->pc, arm_ctx->lr);
++                            for (unsigned int depth = 0; depth < 24; ++depth) {
++                                uint32_t link[2];
++                                if ((frame & 3U) || frame < arm_ctx->sp ||
++                                    frame - arm_ctx->sp > 1048576U ||
++                                    copyin((user_addr_t)frame, link, sizeof(link)))
++                                    break;
++                                printf(" %x", link[1]);
++                                if (link[0] <= frame)
++                                    break;
++                                frame = link[0];
++                            }
++                            printf("\n");
++                        }
++                    }
++#endif
+                     exception_type = EXC_BAD_ACCESS;
+                     exception_subcode = 0;
+ 

@@ -669,6 +669,19 @@ static void sc_queries(const glt *g, shot *s) {
     fb_free(g, &f);
 }
 
+/* NGL_BENCH=K: re-run every ngl scene K more times, time only ngl's draw calls,
+ * and print an FNV-1a hash of ngl's own pixels per scene. The hashes are the
+ * bit-exactness oracle for interpreter/rasterizer speed-ups (ngl vs old ngl). */
+#include <mach/mach_time.h>
+static int g_bench;
+static double g_draw_ns;
+static void (*g_ngl_da)(GLenum, GLint, GLsizei);
+static void (*g_ngl_de)(GLenum, GLsizei, GLenum, const void *);
+static double now_ns(void) { static mach_timebase_info_data_t tb; if (!tb.denom) mach_timebase_info(&tb); return (double)mach_absolute_time() * tb.numer / tb.denom; }
+static void timed_da(GLenum m, GLint f, GLsizei c) { double t = now_ns(); g_ngl_da(m, f, c); g_draw_ns += now_ns() - t; }
+static void timed_de(GLenum m, GLsizei c, GLenum t2, const void *i) { double t = now_ns(); g_ngl_de(m, c, t2, i); g_draw_ns += now_ns() - t; }
+static unsigned fnv(const uint8_t *p, size_t n) { unsigned h = 2166136261u; for (size_t i = 0; i < n; i++) { h ^= p[i]; h *= 16777619u; } return h; }
+
 typedef void (*scene_fn)(const glt *, shot *);
 static void run_scene(const char *name, scene_fn fn, int tol, int maxbad, int informational, EAGLContext *ectx, ngl_ctx *nctx) {
     static shot a, b;
@@ -680,6 +693,10 @@ static void run_scene(const char *name, scene_fn fn, int tol, int maxbad, int in
     while (ngl_glGetError()) {}
     fn(&NG, &b);
     compare(name, &a, &b, tol, maxbad, informational);
+    if (g_bench) {
+        printf("ngl-hash %08x %s\n", fnv(b.px, sizeof b.px), name);
+        for (int k = 0; k < g_bench; k++) fn(&NG, &b);
+    }
 }
 
 /* ------------------------------------------------------------- corpus */
@@ -860,6 +877,9 @@ int main(int argc, char **argv) {
         printf("oracle: %s | %s | %s\n", glGetString(GL_VENDOR), glGetString(GL_RENDERER), glGetString(GL_VERSION));
         { GLint sb = 0; glGetIntegerv(GL_SUBPIXEL_BITS, &sb); printf("oracle SUBPIXEL_BITS=%d\n", sb); }
         ngl_ctx *nctx = ngl_create(NULL);
+        { const char *e = getenv("NGL_BENCH"); g_bench = e ? atoi(e) : 0; }
+        g_ngl_da = (void (*)(GLenum, GLint, GLsizei))NG.glDrawArrays; g_ngl_de = (void (*)(GLenum, GLsizei, GLenum, const void *))NG.glDrawElements;
+        NG.glDrawArrays = (__typeof__(NG.glDrawArrays))timed_da; NG.glDrawElements = (__typeof__(NG.glDrawElements))timed_de;
         ngl_set_log(log_line);
         struct { const char *n; scene_fn f; int tol, maxbad, info; } sc[] = {
             { "clear+scissor+mask", sc_clear, 1, 0, 0 },
@@ -888,6 +908,7 @@ int main(int argc, char **argv) {
         ngl_stats st = ngl_get_stats(nctx);
         printf("ngl stats: draws=%u tris=%u frags=%u discarded=%u compiles=%u compile_fail=%u links=%u link_fail=%u\n",
                st.draws, st.triangles, st.fragments, st.discarded, st.compiles, st.compile_fail, st.links, st.link_fail);
+        if (g_bench) printf("ngl-bench K=%d draw_ms=%.1f frags=%u\n", g_bench, g_draw_ns / 1e6, st.fragments);
         printf("RESULT %s: %d pass, %d fail, %d informational\n", g_fail ? "FAIL" : "PASS", g_pass, g_fail, g_info);
         ngl_destroy(nctx);
         return g_fail ? 1 : 0;

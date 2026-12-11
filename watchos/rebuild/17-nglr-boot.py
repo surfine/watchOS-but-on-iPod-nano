@@ -96,7 +96,10 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--tag", required=True)
     ap.add_argument("--image", required=True)
-    ap.add_argument("--bundle", default=os.path.join(ROOT, "run", "xnu_w221.bin"))
+    # xnu_w221_all.bin = build/2.1-kernel + patches 0016-0019 (bbinj, memory pressure, oslock
+    # thread_switch, armv7k mk_timer_arm), bootargs of xnu_w221.bin + n31_bbinj=1. Without 0019 no
+    # CFRunLoop timer / NSTimer ever fires in a watchOS process (F-021).
+    ap.add_argument("--bundle", default=os.path.join(ROOT, "run", "xnu_w221_all.bin"))
     ap.add_argument("--out", default=os.path.join(ROOT, "run", "faces"))
     ap.add_argument("--seconds", type=int, default=600)
     ap.add_argument("--hold", default="", help="T:X:Y[:MS] - press and hold the screen at X,Y "
@@ -116,6 +119,11 @@ def main():
     open(ctl, "w").write("")
 
     env = dict(os.environ, KEEP_IMG="1")
+    # Product default (charging-alert plan step 3): the watch runs unplugged and held upright, the
+    # way a nano 7 is used. NANO7_POWER=ac simulates plugging in (charging alert, Nightstand).
+    env.setdefault("NANO7_POWER", "battery")
+    if "NANO7_GRAVITY_FILE" not in env:
+        env.setdefault("NANO7_GRAVITY", "0,-1,0")   # device frame -y = portrait (UIDevice 1)
     proc = subprocess.Popen([os.path.join(ROOT, "run", "run-emu-ctl.sh"), args.tag, args.bundle,
                              args.image, "%d:quit" % (args.seconds - 5)], cwd=ROOT, env=env)
     t0 = time.time()
@@ -126,13 +134,27 @@ def main():
     seen_bytes, last_press, printed = 0, 0.0, 0
     deadline = t0 + args.seconds
     done_at = None
-    hold = None
-    if args.hold:
-        hs = args.hold.split(":")
-        hp = [int(v) for v in hs[1:]]
-        # T is seconds after start, or "<ready-step>+<s>" = s seconds after "[MF] ready <ready-step>"
+    # --hold takes one or more comma-separated presses, done in order; each one arms only after the
+    # previous one is released. Shots are hold+NN for a single press, holdK+NN for press K of several.
+    holds = []
+    for k, spec in enumerate(filter(None, args.hold.split(","))):
+        hs = spec.split(":")
+        # "T:btn:0xNN[:MS]" presses a hardware button instead, held MS ms (default 150; 0x40 = home / crown press)
+        # "T:swipe:X1:Y1:X2:Y2[:MS]" drags the finger from X1,Y1 to X2,Y2 over MS ms (default 400)
+        swipe = hs[1] == "swipe"
+        if swipe:
+            sv = [int(v) for v in hs[2:]]
+            hp = [sv[0], sv[1], sv[4] if len(sv) > 4 else 400]
+        else:
+            hp = [0, 0, int(hs[3]) if len(hs) > 3 else 150] if hs[1] == "btn" else [int(v) for v in hs[1:]]
+        # T is seconds after start, or "<ready-step>+<s>" = s seconds after "[MF] ready <ready-step>",
+        # or "logo+<s>" = s seconds after the glance manager releases the boot logo
         after, t = (hs[0].split("+")[0], int(hs[0].split("+")[1])) if "+" in hs[0] else (None, int(hs[0]))
-        hold = {"t": t, "after": after, "x": hp[0], "y": hp[1], "ms": hp[2] if len(hp) > 2 else 1500, "stage": 0}
+        holds.append({"t": t, "after": after, "x": hp[0], "y": hp[1], "ms": hp[2] if len(hp) > 2 else 1500,
+                      "stage": 0, "name": "hold" if args.hold.count(",") == 0 else "hold%d" % (k + 1),
+                      "btn": int(hs[2], 0) if hs[1] == "btn" else None,
+                      "to": (sv[2], sv[3]) if swipe else None})
+    hold = holds[0] if holds else None
 
     while time.time() < deadline and proc.poll() is None:
         now = time.time()
@@ -171,29 +193,55 @@ def main():
                 else:
                     print("  shot %s FAILED" % name, flush=True)
                 pending.remove(item)
-        if hold and hold["after"] and "base" not in hold and ("[MF] ready " + hold["after"]) in raw:
+        # "logo+<s>": s seconds after Carousel's glance manager releases the boot-logo handle
+        # (F-018: before that, every touch goes to the logo window).
+        # "chgoff+<s>": s seconds after the boot logo is released AND the native charging alert has
+        # gone away by itself (needs the chglog flag; the alert takes every touch while it is up).
+        logo_m = 'logo handle -1 CSLUILogoHandle: "CSLGlanceManager"'
+        markers = ([logo_m] if hold and hold["after"] == "logo"
+                   else [logo_m, "CSLChargingAlertProvider chargingAlertDidDisappear:"] if hold and hold["after"] == "chgoff"
+                   else ["[MF] ready " + hold["after"]] if hold and hold["after"] else [])
+        if hold and hold["after"] and "base" not in hold and all(m in raw for m in markers):
             hold["base"] = now - t0
             print("%5.0fs hold armed: %s seen, press in %d s" % (now - t0, hold["after"], hold["t"]), flush=True)
         if hold and hold["stage"] == 0 and (not hold["after"] or "base" in hold) and now - t0 >= hold["t"] + hold.get("base", 0):
             with open(ctl, "a") as fh:
-                fh.write("TCH %d %d 1\n" % (hold["x"], hold["y"]))
+                fh.write("BTN 0x%x 1\n" % hold["btn"] if hold["btn"] is not None else
+                         "TCH %d %d 1\n" % (hold["x"], hold["y"]))
             hold["stage"], hold["down"] = 1, now
-            print("%5.0fs hold DOWN at %d,%d" % (now - t0, hold["x"], hold["y"]), flush=True)
-        if hold and hold["stage"] == 1 and now - hold["down"] >= hold["ms"] / 1000.0:
+            print("%5.0fs hold DOWN %s" % (now - t0, "BTN 0x%x" % hold["btn"] if hold["btn"] is not None
+                                           else "at %d,%d" % (hold["x"], hold["y"])), flush=True)
+        if hold and hold["stage"] == 1 and hold["to"] and now - hold["down"] < hold["ms"] / 1000.0:
+            f = (now - hold["down"]) / (hold["ms"] / 1000.0)      # finger still down: move it
             with open(ctl, "a") as fh:
-                fh.write("TCH %d %d 0\n" % (hold["x"], hold["y"]))
+                fh.write("TCH %d %d 1\n" % (hold["x"] + (hold["to"][0] - hold["x"]) * f,
+                                             hold["y"] + (hold["to"][1] - hold["y"]) * f))
+        if hold and hold["stage"] == 1 and now - hold["down"] >= hold["ms"] / 1000.0:
+            ux, uy = hold["to"] if hold["to"] else (hold["x"], hold["y"])
+            with open(ctl, "a") as fh:
+                if hold["to"]:
+                    fh.write("TCH %d %d 1\n" % (ux, uy))
+                fh.write("BTN 0x%x 0\n" % hold["btn"] if hold["btn"] is not None else
+                         "TCH %d %d 0\n" % (ux, uy))
             hold["stage"] = 2
             print("%5.0fs hold UP after %d ms" % (now - t0, int((now - hold["down"]) * 1000)), flush=True)
-            pending += [(now + d, "hold+%02d" % d) for d in (1, 3, 8, 20)]
+            pending += [(now + d, "%s+%02d" % (hold["name"], d)) for d in (1, 3, 8, 20)]
+            nxt = holds.index(hold) + 1
+            if nxt < len(holds):
+                hold = holds[nxt]
+                # a later press counts its T (anchor ignored) from the previous release
+                hold["base"], hold["after"] = now - t0, None
         if hold and hold["stage"] < 2:
             pass
-        elif done_at and not pending and now - done_at > 35:
+        elif done_at and not pending and now - done_at > 35 and not os.environ.get("NGLR_STAY"):
             break
-        if now - last_press > 2.0 and "enter_clock" not in raw:
+        # Legacy CAP harness: press home every 2 s until caprobe reports enter_clock. NGLR_NOBTN=1
+        # leaves the buttons alone so Carousel boots to the face the native way.
+        if now - last_press > 2.0 and "enter_clock" not in raw and not os.environ.get("NGLR_NOBTN"):
             last_press = now
             with open(ctl, "a") as fh:
                 fh.write("BTN 0x40 1\nBTN 0x40 0\n")
-        time.sleep(0.1 if hold and hold["stage"] == 1 else 0.5)
+        time.sleep((0.04 if hold["to"] else 0.1) if hold and hold["stage"] == 1 else 0.5)
 
     subprocess.run(["python3", "-I", os.path.join(ROOT, "run", "qmp.py"), args.tag, "quit"],
                    cwd=ROOT, capture_output=True)

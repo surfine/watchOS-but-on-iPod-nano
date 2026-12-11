@@ -1,0 +1,304 @@
+N31: getattrlistbulk(2) (syscall 461) for watchOS 2 userland on the xnu 13 kernel.
+CoreFoundation enumerates directory URLs only through it; ENOTSUP gave empty listings
+(NanoTimeKit numeral atlases empty -> Utility/Simple/Chronograph red X). Applies after 0019.
+
+diff -ru a/xnu/bsd/dev/arm/unix_syscalls.c b/xnu/bsd/dev/arm/unix_syscalls.c
+--- a/xnu/bsd/dev/arm/unix_syscalls.c	2026-12-11 15:56:04
++++ b/xnu/bsd/dev/arm/unix_syscalls.c	2026-12-11 15:56:04
+@@ -879,8 +879,12 @@
+         /* necp_match_policy */
+         error = ENOENT;
+     } else if (code == 461 && ios7_compat_vmabi_enabled()) {
+-        /* getattrlistbulk */
+-        error = ENOTSUP;
++        /* getattrlistbulk(dirfd, alist, buf, bufsize, uint64 options): options low word in r4 */
++        extern int n31_getattrlistbulk(proc_t, int, user_addr_t, user_addr_t, size_t, uint64_t, int32_t *);
++        unsigned int first = shift_args ? 1 : 0;
++        error = n31_getattrlistbulk(p, (int)state->r[first], (user_addr_t)state->r[first + 1],
++                                    (user_addr_t)state->r[first + 2], (size_t)state->r[first + 3],
++                                    (uint64_t)state->r[first + 4], &uthread->uu_rval[0]);
+     } else if ((code == 463 || code == 464) && ios7_compat_vmabi_enabled()) {
+         /* openat(fd, path, flags, mode) / openat_nocancel */
+         extern int n31_openat(proc_t, int, user_addr_t, int, int, int32_t *);
+diff -ru a/xnu/bsd/vfs/vfs_attrlist.c b/xnu/bsd/vfs/vfs_attrlist.c
+--- a/xnu/bsd/vfs/vfs_attrlist.c	2026-12-11 15:56:04
++++ b/xnu/bsd/vfs/vfs_attrlist.c	2026-12-11 15:56:04
+@@ -48,6 +48,8 @@
+ #include <sys/sysproto.h>
+ #include <sys/xattr.h>
+ #include <sys/fsevents.h>
++#include <sys/file_internal.h>
++#include <sys/dirent.h>
+ #include <kern/kalloc.h>
+ #include <miscfs/specfs/specdev.h>
+ #include <hfs/hfs.h>
+@@ -1200,8 +1202,21 @@
+  */
+ 
+ static int
++getattrlist_internal_k(vnode_t vp, struct getattrlist_args *uap, proc_t p, vfs_context_t ctx,
++    const struct attrlist *kal);
++
++static int
+ getattrlist_internal(vnode_t vp, struct getattrlist_args *uap, proc_t p, vfs_context_t ctx)
+ {
++	return getattrlist_internal_k(vp, uap, p, ctx, NULL);
++}
++
++/* kal != NULL: use this kernel copy of the request instead of copying uap->alist in
++ * (n31_getattrlistbulk strips the bulk-only ATTR_CMN_ERROR bit before calling). */
++static int
++getattrlist_internal_k(vnode_t vp, struct getattrlist_args *uap, proc_t p, vfs_context_t ctx,
++    const struct attrlist *kal)
++{
+ 	struct attrlist	al;
+ 	struct vnode_attr va;
+ 	struct _attrlist_buf ab;
+@@ -1231,7 +1246,9 @@
+ 	/*
+ 	 * Fetch the attribute request.
+ 	 */
+-	if ((error = copyin(uap->alist, &al, sizeof(al))) != 0)
++	if (kal != NULL)
++		al = *kal;
++	else if ((error = copyin(uap->alist, &al, sizeof(al))) != 0)
+ 		goto out;
+ 	if (al.bitmapcount != ATTR_BIT_MAP_COUNT) {
+ 		error = EINVAL;
+@@ -2526,3 +2543,236 @@
+ 	return error;
+ }
+ 
++
++
++/*
++ * N31: getattrlistbulk(2) (syscall 461) for watchOS 2 userland on this xnu 13 kernel.
++ * CoreFoundation's URL directory enumeration (-[NSFileManager contentsOfDirectoryAtURL:...],
++ * CFURLEnumerator) uses only this call and returned an empty listing when it answered ENOTSUP;
++ * NanoTimeKit's numeral atlases were then built empty (Utility/Simple/Chronograph red X).
++ *
++ * Emulated the way later xnu does for file systems without VNOP_GETATTRLISTBULK: read the
++ * directory with VNOP_READDIR from the descriptor's offset, and for each entry (not . or ..)
++ * pack the getattrlist(2) result for that entry.  Entries are padded to 8 bytes and the length
++ * word covers the padding.  ATTR_CMN_RETURNED_ATTRS is required.  ATTR_CMN_ERROR is packed right
++ * after the returned-attributes set; an entry whose attributes cannot be read is returned with
++ * only its name and the error when ATTR_CMN_ERROR was asked for, and skipped otherwise.
++ * When the next entry does not fit, the descriptor offset is set back to that entry.
++ */
++#define N31_ATTR_CMN_ERROR	0x20000000
++#define N31_BULK_DBUF		4096
++
++static int n31_bulk_log = 8;
++
++/* Pack name + error only (ATTR_CMN_ERROR case).  Returns bytes used, 0 if it does not fit. */
++static size_t
++n31_bulk_error_entry(user_addr_t dst, size_t room, const char *name, size_t namelen, int err)
++{
++	char kb[4 + sizeof(attribute_set_t) + 4 + sizeof(attrreference_t) + 256 + 8];
++	size_t fixed = 4 + sizeof(attribute_set_t) + 4 + sizeof(attrreference_t);
++	size_t tot = fixed + namelen + 1, padded = (tot + 7) & ~(size_t)7;
++	attribute_set_t rs;
++	attrreference_t ar;
++	uint32_t len = (uint32_t)padded, e = (uint32_t)err;
++
++	if (padded > room || padded > sizeof(kb))
++		return 0;
++	bzero(kb, sizeof(kb));
++	bzero(&rs, sizeof(rs));
++	rs.commonattr = ATTR_CMN_RETURNED_ATTRS | ATTR_CMN_NAME | N31_ATTR_CMN_ERROR;
++	ar.attr_dataoffset = (int32_t)(fixed - (4 + sizeof(attribute_set_t) + 4));
++	ar.attr_length = (uint32_t)(namelen + 1);
++	bcopy(&len, kb, 4);
++	bcopy(&rs, kb + 4, sizeof(rs));
++	bcopy(&e, kb + 4 + sizeof(rs), 4);
++	bcopy(&ar, kb + 8 + sizeof(rs), sizeof(ar));
++	bcopy(name, kb + fixed, namelen);
++	return copyout(kb, dst, padded) ? 0 : padded;
++}
++
++/* Pack one entry at dst.  Returns bytes used, 0 if it does not fit, (size_t)-1 if skipped. */
++static size_t
++n31_bulk_entry(proc_t p, vfs_context_t ctx, const char *dirpath, const struct dirent *de,
++    const struct attrlist *al, int want_err, uint64_t options, user_addr_t dst, size_t room)
++{
++	struct nameidata nd;
++	struct getattrlist_args ga;
++	char *path;
++	size_t extra = want_err ? 4 : 0, hdr = 4 + sizeof(attribute_set_t);
++	uint32_t need = 0;
++	int error;
++
++	if (room < hdr + extra)
++		return 0;
++	MALLOC_ZONE(path, char *, MAXPATHLEN, M_NAMEI, M_WAITOK);
++	if (path == NULL)
++		return 0;
++	strlcpy(path, dirpath, MAXPATHLEN);
++	if (path[0] == '\0' || path[strlen(path) - 1] != '/')
++		strlcat(path, "/", MAXPATHLEN);
++	if (strlcat(path, de->d_name, MAXPATHLEN) >= MAXPATHLEN) {
++		error = ENAMETOOLONG;
++	} else {
++		NDINIT(&nd, LOOKUP, OP_GETATTR, NOTRIGGER, UIO_SYSSPACE, CAST_USER_ADDR_T(path), ctx);
++		error = namei(&nd);
++		if (error == 0) {
++			vnode_t vp = nd.ni_vp;
++			nameidone(&nd);
++			ga.path = 0;
++			ga.alist = 0;
++			ga.attributeBuffer = dst + extra;
++			ga.bufferSize = room - extra;
++			ga.options = (u_long)((options & (FSOPT_PACK_INVAL_ATTRS | FSOPT_ATTR_CMN_EXTENDED)) |
++			    FSOPT_NOFOLLOW | FSOPT_REPORT_FULLSIZE);
++			error = getattrlist_internal_k(vp, &ga, p, ctx, al);
++			vnode_put(vp);
++			if (error == 0)
++				error = copyin(dst + extra, &need, sizeof(need));
++		}
++	}
++	FREE_ZONE(path, MAXPATHLEN, M_NAMEI);
++	if (error) {
++		if (!want_err)
++			return (size_t)-1;
++		return n31_bulk_error_entry(dst, room, de->d_name, de->d_namlen, error);
++	}
++	{
++		size_t tot = need + extra, padded = (tot + 7) & ~(size_t)7;
++		uint32_t len = (uint32_t)padded;
++		if (padded > room)
++			return 0;
++		if (want_err) {
++			char h[4 + sizeof(attribute_set_t) + 4];
++			attribute_set_t rs;
++			uint32_t zero = 0;
++			if (copyin(dst + extra + 4, &rs, sizeof(rs)))
++				return 0;
++			rs.commonattr |= N31_ATTR_CMN_ERROR;
++			bcopy(&len, h, 4);
++			bcopy(&rs, h + 4, sizeof(rs));
++			bcopy(&zero, h + 4 + sizeof(rs), 4);
++			if (copyout(h, dst, sizeof(h)))
++				return 0;
++		} else if (copyout(&len, dst, 4)) {
++			return 0;
++		}
++		return padded;
++	}
++}
++
++int
++n31_getattrlistbulk(proc_t p, int dirfd, user_addr_t ualist, user_addr_t ubuf, size_t bufsize,
++    uint64_t options, int32_t *retval)
++{
++	vfs_context_t ctx = vfs_context_current();
++	struct fileproc *fp;
++	struct attrlist al;
++	vnode_t dvp;
++	char *dbuf = NULL, *dirpath = NULL;
++	char uio_buf[UIO_SIZEOF(1)];
++	size_t used = 0;
++	int error, want_err, count = 0, full = 0, dirlen;
++
++	*retval = 0;
++	if ((error = copyin(ualist, &al, sizeof(al))) != 0)
++		return error;
++	if (al.bitmapcount != ATTR_BIT_MAP_COUNT || al.volattr ||
++	    (al.commonattr & ATTR_CMN_RETURNED_ATTRS) == 0)
++		return EINVAL;
++	want_err = (al.commonattr & N31_ATTR_CMN_ERROR) != 0;
++	al.commonattr &= ~N31_ATTR_CMN_ERROR;
++
++	if ((error = fp_getfvp(p, dirfd, &fp, &dvp)) != 0)
++		return error;
++	if ((fp->f_fglob->fg_flag & FREAD) == 0) {
++		file_drop(dirfd);
++		return EBADF;
++	}
++	if ((error = vnode_getwithref(dvp)) != 0) {
++		file_drop(dirfd);
++		return error;
++	}
++	if (dvp->v_type != VDIR) {
++		error = ENOTDIR;
++		goto out;
++	}
++	MALLOC_ZONE(dirpath, char *, MAXPATHLEN, M_NAMEI, M_WAITOK);
++	dbuf = kalloc(N31_BULK_DBUF);
++	if (dirpath == NULL || dbuf == NULL) {
++		error = ENOMEM;
++		goto out;
++	}
++	dirlen = MAXPATHLEN;
++	if ((error = vn_getpath(dvp, dirpath, &dirlen)) != 0)
++		goto out;
++
++	while (!full) {
++		off_t start = fp->f_fglob->fg_offset, endoff;
++		int eofflag = 0, numdirent = 0;
++		size_t got, pos = 0, consumed = 0;
++		uio_t auio = uio_createwithbuffer(1, start, UIO_SYSSPACE, UIO_READ, &uio_buf[0], sizeof(uio_buf));
++
++		uio_addiov(auio, CAST_USER_ADDR_T(dbuf), N31_BULK_DBUF);
++		if ((error = VNOP_READDIR(dvp, auio, 0, &eofflag, &numdirent, ctx)) != 0)
++			break;
++		got = N31_BULK_DBUF - (size_t)uio_resid(auio);
++		endoff = uio_offset(auio);
++		if (got == 0)
++			break;
++		while (pos + offsetof(struct dirent, d_name) <= got) {
++			const struct dirent *de = (const struct dirent *)(dbuf + pos);
++			size_t n;
++			if (de->d_reclen == 0 || pos + de->d_reclen > got)
++				break;
++			if (de->d_ino != 0 &&
++			    !(de->d_namlen == 1 && de->d_name[0] == '.') &&
++			    !(de->d_namlen == 2 && de->d_name[0] == '.' && de->d_name[1] == '.')) {
++				n = n31_bulk_entry(p, ctx, dirpath, de, &al, want_err, options,
++				    ubuf + used, bufsize - used);
++				if (n == 0) {
++					full = 1;
++					break;
++				}
++				if (n != (size_t)-1) {
++					used += n;
++					count++;
++				}
++			}
++			pos += de->d_reclen;
++			consumed = pos;
++		}
++		if (full) {
++			/* put the descriptor back at the entry that did not fit */
++			fp->f_fglob->fg_offset = start;
++			if (consumed > 0) {
++				int eof2 = 0, nd2 = 0;
++				auio = uio_createwithbuffer(1, start, UIO_SYSSPACE, UIO_READ, &uio_buf[0], sizeof(uio_buf));
++				uio_addiov(auio, CAST_USER_ADDR_T(dbuf), consumed);
++				if (VNOP_READDIR(dvp, auio, 0, &eof2, &nd2, ctx) == 0 && uio_resid(auio) == 0)
++					fp->f_fglob->fg_offset = uio_offset(auio);
++			}
++			if (count == 0)
++				error = ERANGE;
++			break;
++		}
++		fp->f_fglob->fg_offset = endoff;
++		if (eofflag)
++			break;
++	}
++	if (error == 0)
++		*retval = count;
++	if (n31_bulk_log > 0) {
++		n31_bulk_log--;
++		printf("N31BULK pid=%d %s common=%08x dir=%08x file=%08x opt=%llx -> %d entries, %lu bytes, err %d\n",
++		    p->p_pid, dirpath, al.commonattr | (want_err ? N31_ATTR_CMN_ERROR : 0), al.dirattr,
++		    al.fileattr, (unsigned long long)options, count, (unsigned long)used, error);
++	}
++out:
++	if (dbuf)
++		kfree(dbuf, N31_BULK_DBUF);
++	if (dirpath)
++		FREE_ZONE(dirpath, MAXPATHLEN, M_NAMEI);
++	vnode_put(dvp);
++	file_drop(dirfd);
++	return error;
++}

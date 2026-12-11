@@ -1,0 +1,23 @@
+--- a/xnu/osfmk/kern/syscall_subr.c
++++ b/xnu/osfmk/kern/syscall_subr.c
+@@ -230,6 +230,20 @@
+     /*
+      *	Process option.
+      */
++#if defined(BOARD_CONFIG_S5L8740_N31)
++    /* xnu-3248 (iOS 9 / watchOS 2) added SWITCH_OPTION_OSLOCK_DEPRESS (4) and
++     * SWITCH_OPTION_OSLOCK_WAIT (5).  libplatform's _os_lock_handoff_lock_slow
++     * calls thread_switch(owner, 4, 1) and, after 100 tries, (owner, 5, 1).  This
++     * kernel rejected both with KERN_INVALID_ARGUMENT before yielding, so the
++     * waiter kept its priority and spun while the lock owner never ran (nightA,
++     * nglr51: Carousel 100% in sidetable_clearDeallocating -> os_lock_handoff).
++     * Same scheduling semantics as the plain DEPRESS / WAIT options: hand off to
++     * the owner when it is runnable, otherwise depress or wait for option_time. */
++    if (option == 4)
++	option = SWITCH_OPTION_DEPRESS;
++    else if (option == 5)
++	option = SWITCH_OPTION_WAIT;
++#endif
+     switch (option) {
+ 
+ 	case SWITCH_OPTION_NONE:

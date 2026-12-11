@@ -1,0 +1,608 @@
+--- a/xnu/bsd/dev/arm/unix_syscalls.c
++++ b/xnu/bsd/dev/arm/unix_syscalls.c
+@@ -809,7 +809,20 @@
+         error = 0;
+         uthread->uu_rval[0] = 0;
+     } else if (code == 440 && ios7_compat_vmabi_enabled()) {
+-        /* memorystatus_control */
++        /* memorystatus_control(cmd, pid, flags, buffer, size): still a no-op (MEMORY-PLAN P1b).
++         * Log what launchd asks for, so P1b can be built from measured calls. */
++        unsigned int first = shift_args ? 1 : 0;
++        static unsigned int n31_msc_logged;
++        if (n31_msc_logged < 200u) {
++            int32_t prio = 0;
++            uint32_t cmd = state->r[first];
++            if (cmd == 2u && state->r[first + 3] && state->r[first + 4] >= 4u)
++                (void)copyin((user_addr_t)state->r[first + 3], &prio, sizeof(prio));
++            n31_msc_logged++;
++            printf("[N31-MSC] #%u caller=%s(%d) cmd=%u pid=%d flags=%#x buf=%#x size=%u prio=%d\n",
++                   n31_msc_logged, p->p_comm, p->p_pid, cmd, (int)state->r[first + 1],
++                   state->r[first + 2], state->r[first + 3], state->r[first + 4], prio);
++        }
+         error = 0;
+         uthread->uu_rval[0] = 0;
+     } else if (code == 441 && ios7_compat_vmabi_enabled()) {
+@@ -833,7 +846,8 @@
+     } else if (code == 453 && ios7_compat_vmabi_enabled()) {
+         /* memorystatus_get_level(int *level) */
+         unsigned int first = shift_args ? 1 : 0;
+-        int lvl = 100;
++        extern int n31_mp_level_pct;	/* kern_memorystatus.c, MEMORY-PLAN P1a */
++        int lvl = n31_mp_level_pct;
+         error = copyout(&lvl, (user_addr_t)state->r[first], sizeof(lvl));
+         uthread->uu_rval[0] = 0;
+     } else if (code == 451 && ios7_compat_vmabi_enabled()) {
+--- a/xnu/bsd/kern/kern_event.c
++++ b/xnu/bsd/kern/kern_event.c
+@@ -206,9 +206,11 @@
+ };
+ #endif /* VM_PRESSURE_EVENTS */
+ 
+-/* Memory-pressure filter (EVFILT_MEMORYSTATUS): registration must succeed so that
+- * libdispatch/libsystem can set up their pressure sources; events are not generated
+- * by this kernel, which is enough for clients that only need the kevent to register. */
++/* Memory-pressure filter (EVFILT_MEMORYSTATUS), xnu-3248 semantics.  Until 2026-12-11 this
++ * only registered and never fired; now the knote joins the klist in kern_memorystatus.c
++ * (n31_mp_*) and receives NOTE_MEMORYSTATUS_PRESSURE_* hints (MEMORY-PLAN P1a). */
++extern int n31_mp_knote_register(struct knote *kn);
++extern void n31_mp_knote_unregister(struct knote *kn);
+ static int	filt_msattach(struct knote *kn);
+ static void	filt_msdetach(struct knote *kn);
+ static int	filt_ms(struct knote *kn, long hint);
+@@ -222,23 +224,27 @@
+ filt_msattach(struct knote *kn)
+ {
+ 	kn->kn_flags |= EV_CLEAR;
+-	return 0;
++	return n31_mp_knote_register(kn);
+ }
+ 
+ static void
+ filt_msdetach(struct knote *kn)
+ {
+-	(void)kn;
++	n31_mp_knote_unregister(kn);
+ }
+ 
+ static int
+ filt_ms(struct knote *kn, long hint)
+ {
+-	(void)kn;
+-	(void)hint;
+-	return 0;
++	if (hint != 0) {
++		uint32_t note = (uint32_t)hint;
++		if (kn->kn_sfflags & note)
++			kn->kn_fflags = note;
++	}
++	return (kn->kn_fflags != 0);
+ }
+ 
++
+ extern struct filterops fs_filtops;
+ 
+ extern struct filterops sig_filtops;
+--- a/xnu/bsd/kern/kern_exec.c
++++ b/xnu/bsd/kern/kern_exec.c
+@@ -1871,6 +1871,22 @@
+ 			}
+ 
+ 			imgp->ip_px_sa = &px_sa;
++#if defined(BOARD_CONFIG_S5L8740_N31)
++			/* MEMORY-PLAN P1b: the iOS 8+ _posix_spawnattr (xnu-3248) keeps the jetsam fields at
++			 * offset 64 on 32-bit: short flags, short pad, int priority (band), int memlimit_active,
++			 * int memlimit_inactive (MB).  The iOS 6 struct above has them elsewhere, so read them
++			 * from user memory and carry them in the native fields. */
++			if (ios7_compat_ios_ver() >= 8 && px_args.attr_size >= 80) {
++				struct { int16_t flags, pad; int32_t prio, lim_act, lim_inact; } j;
++				if (copyin(px_args.attrp + 64, &j, sizeof(j)) == 0) {
++					px_sa.psa_jetsam_flags = j.flags;
++					px_sa.psa_priority = j.prio;
++					px_sa.psa_high_water_mark = j.lim_act;
++				} else {
++					px_sa.psa_jetsam_flags = 0;
++				}
++			}
++#endif
+ 		}
+ 		if (px_args.file_actions_size != 0) {
+ 			/* Limit file_actions to allowed number of open files */
+@@ -2196,6 +2212,16 @@
+ 		}
+ 		exec_resettextvp(p, imgp);
+ 		
++#if defined(BOARD_CONFIG_S5L8740_N31)
++		if (imgp->ip_px_sa != NULL) {
++			extern void n31_js_note_spawn(int pid, int flags, int band, int limit_mb);
++			static unsigned int n31_spj_logged;
++			if (n31_spj_logged++ < 120u)
++				printf("[N31-SPJ] %s(%d) jetsam_flags=%#x band=%d limit=%dMB\n", p->p_comm, p->p_pid,
++				    (unsigned)(uint16_t)px_sa.psa_jetsam_flags, px_sa.psa_priority, px_sa.psa_high_water_mark);
++			n31_js_note_spawn(p->p_pid, (uint16_t)px_sa.psa_jetsam_flags, px_sa.psa_priority, px_sa.psa_high_water_mark);
++		}
++#endif
+ #if CONFIG_EMBEDDED
+ 		/* Has jetsam attributes? */
+ 		if (imgp->ip_px_sa != NULL) {
+--- a/xnu/bsd/kern/kern_memorystatus.c
++++ b/xnu/bsd/kern/kern_memorystatus.c
+@@ -455,6 +455,12 @@
+ #endif
+ 
+ 	nanoseconds_to_absolutetime((uint64_t)IDLE_EXIT_TIME_SECS * NSEC_PER_SEC, &memorystatus_idle_delay_time);
++#if defined(BOARD_CONFIG_S5L8740_N31)
++	{
++		extern void n31_mp_init(lck_grp_t *grp, lck_attr_t *attr);
++		n31_mp_init(memorystatus_lck_grp, memorystatus_lck_attr);
++	}
++#endif
+ 
+ 	result = kernel_thread_start(memorystatus_thread, NULL, &thread);
+ 	if (result == KERN_SUCCESS) {
+@@ -1980,3 +1986,347 @@
+ SYSCTL_PROC(_kern, OID_AUTO, memorystatus_snapshot, CTLTYPE_OPAQUE|CTLFLAG_RD, 0, 0, sysctl_handle_memorystatus_snapshot, "S,memorystatus_snapshot", "");
+ 
+ #endif /* CONFIG_JETSAM */
++
++#if defined(BOARD_CONFIG_S5L8740_N31)
++/*
++ * MEMORY-PLAN P1a (2026-12-11): real memory-pressure levels for the iOS 8+ userland.
++ *
++ * The stock iOS 6 level ("available" = active+inactive+free pages) never drops on N31:
++ * the in-RAM LZ4 pager (n31_zpager) turns anonymous pages into slab pages, so the count
++ * stays at 8-10k pages while the system thrashes.  The level is therefore taken from the
++ * pager itself: how full it is, and how fast compressed pages are being faulted back in
++ * (refaults are the thrash signal, as in Linux PSI / Android lmkd).
++ *
++ * Delivery follows xnu-3248: EVFILT_MEMORYSTATUS knotes get NOTE_MEMORYSTATUS_PRESSURE_*
++ * on every level change, and again every 5 s while the level is not NORMAL (Apple re-notifies
++ * too).  memorystatus_get_level (syscall 453) returns n31_mp_level_pct.
++ * Thresholds are first guesses, to be calibrated against the P0 baseline.
++ */
++#include <sys/event.h>
++#include <sys/eventvar.h>
++
++struct n31_mp_zstats { uint32_t enabled, stored, zero, comp, slabs, ext_slabs, cbytes, po, pi, incomp, objs; };
++extern void n31_zpager_get_stats(void *out);
++extern boolean_t n31_zpager_can_compress(void);
++#define N31_MP_ZENTRY_MAX	12286u	/* n31_zpager.c ZENTRY_MAX */
++#define N31_MP_TICK_MS		500u
++#define N31_MP_WARN_USED	50u	/* % of pager entries */
++#define N31_MP_CRIT_USED	75u
++#define N31_MP_WARN_PI		50u	/* refaults per tick (100/s) */
++#define N31_MP_CRIT_PI		150u	/* refaults per tick (300/s) */
++#define N31_MP_CALM_TICKS	10u	/* 5 s below a level before stepping down */
++#define N31_MP_REPOST_TICKS	10u	/* re-notify every 5 s while under pressure */
++
++static struct klist n31_mp_klist;
++static lck_mtx_t *n31_mp_lock;
++static uint32_t n31_mp_note = NOTE_MEMORYSTATUS_PRESSURE_NORMAL;
++int n31_mp_level_pct = 100;
++static uint32_t n31_mp_attaches;
++
++static void n31_mp_thread(void *param __unused, wait_result_t wr __unused);
++static void n31_js_tick(uint32_t used, uint32_t stored);
++static void n31_stk_dump(void);
++
++/*
++ * MEMORY-PLAN P1b: a minimal jetsam on the bands launchd gives at spawn (xnu-3248
++ * JETSAM_PRIORITY_*: 0 idle ... 10 foreground ... 16 home ... 18 default).  The iOS 6
++ * list in this file has no band information for iOS 8+ processes and its trigger counts
++ * active+inactive pages, which stay high while the pager is full (nglr47 livelocked at
++ * free=95 with ~7,000 "available").  So the victim choice and the trigger live here.
++ */
++#define N31_JS_MAX		96
++#define N31_JS_BAND_UNKNOWN	3	/* JETSAM_PRIORITY_BACKGROUND */
++#define N31_JS_BAND_KEEP	10	/* JETSAM_PRIORITY_FOREGROUND and above are never killed */
++#define N31_JS_TRIGGER_TICKS	4	/* 2 s of exhausted memory before a kill */
++#define N31_JS_COOLDOWN_TICKS	8	/* 4 s to see the effect of a kill */
++static struct { int pid; int band; int limit_mb; } n31_js_tab[N31_JS_MAX];
++static uint32_t n31_js_kills;
++/* Recently killed names: launchd respawns KeepAlive / on-demand daemons at once (nglr48 killed
++ * lsd 3 times in 20 s), so a name killed in the last 60 s is skipped.  Same idea as lmkd not
++ * re-killing a restarted service in a loop. */
++#define N31_JS_RECENT		8
++#define N31_JS_RECENT_SECS	60
++static struct { char comm[MAXCOMLEN + 1]; uint64_t at; } n31_js_recent[N31_JS_RECENT];
++
++static boolean_t
++n31_js_recently_killed(const char *comm)
++{
++	uint64_t now = mach_absolute_time(), win;
++	int i;
++	nanoseconds_to_absolutetime((uint64_t)N31_JS_RECENT_SECS * NSEC_PER_SEC, &win);
++	for (i = 0; i < N31_JS_RECENT; i++)
++		if (n31_js_recent[i].at && now - n31_js_recent[i].at < win &&
++		    strncmp(n31_js_recent[i].comm, comm, MAXCOMLEN) == 0)
++			return TRUE;
++	return FALSE;
++}
++
++void
++n31_js_note_spawn(int pid, int flags, int band, int limit_mb)
++{
++	int i, slot = -1;
++
++	if (!(flags & 0x8000))		/* POSIX_SPAWN_JETSAM_SET */
++		return;
++	for (i = 0; i < N31_JS_MAX; i++) {
++		if (n31_js_tab[i].pid == pid) { slot = i; break; }
++		if (slot < 0 && n31_js_tab[i].pid == 0) slot = i;
++	}
++	if (slot < 0) {
++		for (i = 0; i < N31_JS_MAX; i++) {	/* reuse a dead pid's slot */
++			proc_t q = proc_find(n31_js_tab[i].pid);
++			if (q == PROC_NULL) { slot = i; break; }
++			proc_rele(q);
++		}
++	}
++	if (slot < 0)
++		return;
++	n31_js_tab[slot].pid = pid;
++	n31_js_tab[slot].band = band;
++	n31_js_tab[slot].limit_mb = limit_mb;
++}
++
++static int
++n31_js_band(int pid)
++{
++	int i;
++	for (i = 0; i < N31_JS_MAX; i++)
++		if (n31_js_tab[i].pid == pid)
++			return n31_js_tab[i].band;
++	return N31_JS_BAND_UNKNOWN;
++}
++
++static boolean_t
++n31_js_protected(proc_t p)
++{
++	/* nglr49: killing assertiond restarted Carousel twice. */
++	static const char *keep[] = { "launchd", "kernel_task", "backboardd", "Carousel",
++	    "mediaserverd", "notifyd", "configd", "assertiond", "cfprefsd", "lsd",
++	    "containermanager", "keybagd", "powerd", NULL };
++	int i;
++	if (p->p_pid <= 1)
++		return TRUE;
++	for (i = 0; keep[i]; i++)
++		if (strncmp(p->p_comm, keep[i], MAXCOMLEN) == 0)
++			return TRUE;
++	return FALSE;
++}
++
++extern volatile int gN31StkPid, gN31StkReady;
++extern volatile uint32_t gN31StkRegs[4];
++
++static void
++n31_stk_dump(void)
++{
++	static uint32_t dumps;
++	uint32_t pc, lr, fp, frame[2], i;
++	proc_t p;
++	char line[200];
++	int n;
++
++	if (!gN31StkReady)
++		return;
++	pc = gN31StkRegs[0]; lr = gN31StkRegs[1]; fp = gN31StkRegs[2];
++	p = proc_find(gN31StkPid);
++	if (p != PROC_NULL && dumps < 40u) {
++		dumps++;
++		n = snprintf(line, sizeof(line), "[N31-STK] %s(%d) pc=%#x lr=%#x", p->p_comm, p->p_pid, pc, lr);
++		for (i = 0; i < 10u && fp && !(fp & 3u) && n < (int)sizeof(line) - 12; i++) {
++			if (vm_map_read_user(get_task_map(p->task), (vm_map_address_t)fp, frame, sizeof(frame)) != KERN_SUCCESS)
++				break;
++			n += snprintf(line + n, sizeof(line) - n, " %#x", frame[1]);
++			if (frame[0] <= fp)
++				break;
++			fp = frame[0];
++		}
++		printf("%s\n", line);
++	}
++	if (p != PROC_NULL)
++		proc_rele(p);
++	gN31StkPid = 0;
++	gN31StkReady = 0;
++}
++
++struct n31_js_pick { int pid; int band; uint32_t pages; char comm[MAXCOMLEN + 1]; };
++
++static int
++n31_js_pick_cb(proc_t p, void *arg)
++{
++	struct n31_js_pick *best = arg;
++	int band;
++	uint32_t pages;
++
++	if (n31_js_protected(p) || (p->p_lflag & P_LEXIT) || p->task == TASK_NULL ||
++	    n31_js_recently_killed(p->p_comm))
++		return PROC_RETURNED;
++	band = n31_js_band(p->p_pid);
++	if (band >= N31_JS_BAND_KEEP)
++		return PROC_RETURNED;
++	/* launchd gives every daemon band 3, so the band does not say what is expendable
++	 * (nglr49).  As on iOS, only a process that opted in to idle exit through dirty
++	 * tracking and is clean now may be killed: launchd relaunches it on demand. */
++	if ((p->p_dirty & (P_DIRTY_TRACK | P_DIRTY_ALLOW_IDLE_EXIT)) != (P_DIRTY_TRACK | P_DIRTY_ALLOW_IDLE_EXIT) ||
++	    (p->p_dirty & (P_DIRTY | P_DIRTY_SHUTDOWN)))
++		return PROC_RETURNED;
++	pages = memorystatus_task_page_count(p->task);
++	if (best->pid == 0 || band < best->band || (band == best->band && pages > best->pages)) {
++		best->pid = p->p_pid;
++		best->band = band;
++		best->pages = pages;
++		strlcpy(best->comm, p->p_comm, sizeof(best->comm));
++	}
++	return PROC_RETURNED;
++}
++
++static void
++n31_js_tick(uint32_t used, uint32_t stored)
++{
++	static uint32_t hot, cool;
++	struct n31_js_pick best;
++	proc_t p;
++	boolean_t exhausted;
++
++	if (cool) {
++		cool--;
++		return;
++	}
++	exhausted = (used >= N31_MP_CRIT_USED) ||
++	    (vm_page_free_count <= 150u && !n31_zpager_can_compress());
++	hot = exhausted ? hot + 1 : 0;
++	if (hot < N31_JS_TRIGGER_TICKS)
++		return;
++	hot = 0;
++	bzero(&best, sizeof(best));
++	proc_iterate(PROC_ALLPROCLIST, n31_js_pick_cb, &best, NULL, NULL);
++	if (best.pid == 0) {
++		printf("[N31-JS] exhausted (used=%u%% stored=%u free=%u) but no killable process\n",
++		    used, stored, vm_page_free_count);
++		cool = N31_JS_COOLDOWN_TICKS;
++		return;
++	}
++	p = proc_find(best.pid);
++	if (p != PROC_NULL) {
++		n31_js_kills++;
++		printf("[N31-JS] kill #%u pid=%d %s band=%d resident=%uK (used=%u%% stored=%u free=%u)\n",
++		    n31_js_kills, best.pid, best.comm, best.band, best.pages * 4u, used, stored, vm_page_free_count);
++		psignal(p, SIGKILL);
++		proc_rele(p);
++		strlcpy(n31_js_recent[n31_js_kills % N31_JS_RECENT].comm, best.comm, MAXCOMLEN + 1);
++		n31_js_recent[n31_js_kills % N31_JS_RECENT].at = mach_absolute_time();
++	}
++	cool = N31_JS_COOLDOWN_TICKS;
++}
++
++void
++n31_mp_init(lck_grp_t *grp, lck_attr_t *attr)
++{
++	thread_t thread = THREAD_NULL;
++
++	n31_mp_lock = lck_mtx_alloc_init(grp, attr);
++	SLIST_INIT(&n31_mp_klist);
++	if (kernel_thread_start(n31_mp_thread, NULL, &thread) == KERN_SUCCESS)
++		thread_deallocate(thread);
++	else
++		printf("[N31-MP] could not start pressure thread\n");
++}
++
++int
++n31_mp_knote_register(struct knote *kn)
++{
++	proc_t p;
++
++	if (ios7_compat_ios_ver() < 8)
++		return (ENOTSUP);	/* pre-iOS 8 userland never used filter -14 */
++	if (n31_mp_lock == NULL)
++		return (ENOTSUP);
++	lck_mtx_lock(n31_mp_lock);
++	KNOTE_ATTACH(&n31_mp_klist, kn);
++	n31_mp_attaches++;
++	lck_mtx_unlock(n31_mp_lock);
++	p = kn->kn_kq ? kn->kn_kq->kq_p : NULL;
++	if (n31_mp_attaches <= 60)
++		printf("[N31-MP] attach #%u pid=%d comm=%s sfflags=%#x\n", n31_mp_attaches,
++		    p ? p->p_pid : -1, p ? p->p_comm : "?", kn->kn_sfflags);
++	return (0);
++}
++
++void
++n31_mp_knote_unregister(struct knote *kn)
++{
++	lck_mtx_lock(n31_mp_lock);
++	KNOTE_DETACH(&n31_mp_klist, kn);
++	lck_mtx_unlock(n31_mp_lock);
++}
++
++static const char *
++n31_mp_name(uint32_t note)
++{
++	return note == NOTE_MEMORYSTATUS_PRESSURE_CRITICAL ? "CRITICAL" :
++	    note == NOTE_MEMORYSTATUS_PRESSURE_WARN ? "WARN" : "NORMAL";
++}
++
++static void
++n31_mp_thread(void *param __unused, wait_result_t wr __unused)
++{
++	struct n31_mp_zstats z;
++	uint32_t last_pi = 0, calm = 0, since_post = 0, hot_crit = 0, hot_warn = 0;
++	boolean_t first = TRUE;
++
++	for (;;) {
++		uint32_t used, pi, want, n = 0;
++		struct knote *kn;
++
++		assert_wait_timeout((event_t)&n31_mp_klist, THREAD_UNINT, N31_MP_TICK_MS, 1000 * NSEC_PER_USEC);
++		(void)thread_block(THREAD_CONTINUE_NULL);
++
++		bzero(&z, sizeof(z));
++		n31_zpager_get_stats(&z);
++		pi = first ? 0 : (z.pi - last_pi);
++		last_pi = z.pi;
++		first = FALSE;
++		used = (z.stored * 100u) / N31_MP_ZENTRY_MAX;
++		if (used > 100u)
++			used = 100u;
++		n31_mp_level_pct = (int)(100u - used);
++
++		/* Refaults count only once the pager holds a real share (boot-time refaults are normal,
++		 * nglr47 flapped 20 times in 100 s without this) and only after 4 ticks (2 s). */
++		hot_crit = (pi >= N31_MP_CRIT_PI && used >= 40u) ? hot_crit + 1 : 0;
++		hot_warn = (pi >= N31_MP_WARN_PI && used >= 25u) ? hot_warn + 1 : 0;
++		n31_js_tick(used, z.stored);
++		n31_stk_dump();
++		if (used >= N31_MP_CRIT_USED || hot_crit >= 4)
++			want = NOTE_MEMORYSTATUS_PRESSURE_CRITICAL;
++		else if (used >= N31_MP_WARN_USED || hot_warn >= 4)
++			want = NOTE_MEMORYSTATUS_PRESSURE_WARN;
++		else
++			want = NOTE_MEMORYSTATUS_PRESSURE_NORMAL;
++
++		/* Step up at once, step down only after N31_MP_CALM_TICKS calm ticks. */
++		if (want < n31_mp_note) {
++			if (++calm < N31_MP_CALM_TICKS)
++				want = n31_mp_note;
++			else
++				calm = 0;
++		} else {
++			calm = 0;
++		}
++
++		since_post++;
++		if (want == n31_mp_note &&
++		    (want == NOTE_MEMORYSTATUS_PRESSURE_NORMAL || since_post < N31_MP_REPOST_TICKS))
++			continue;
++
++		lck_mtx_lock(n31_mp_lock);
++		SLIST_FOREACH(kn, &n31_mp_klist, kn_selnext)
++			n++;
++		KNOTE(&n31_mp_klist, want);
++		lck_mtx_unlock(n31_mp_lock);
++		if (want != n31_mp_note)
++			printf("[N31-MP] level %s -> %s used=%u%% stored=%u slabs=%u refault/s=%u knotes=%u\n",
++			    n31_mp_name(n31_mp_note), n31_mp_name(want), used, z.stored, z.slabs, pi * 2u, n);
++		n31_mp_note = want;
++		since_post = 0;
++	}
++}
++#endif /* BOARD_CONFIG_S5L8740_N31 */
+--- a/xnu/bsd/kern/proc_info.c
++++ b/xnu/bsd/kern/proc_info.c
+@@ -2018,6 +2018,15 @@
+ 	}
+ 
+ out:
++#if defined(BOARD_CONFIG_S5L8740_N31)
++	{	/* MEMORY-PLAN P1b: who uses idle-exit dirty tracking on this OS */
++		static unsigned int n31_dc_logged;
++		if (flavor != PROC_DIRTYCONTROL_GET && n31_dc_logged++ < 200u)
++			printf("[N31-DC] %s(%d) -> %s(%d) flavor=%d arg=%#x err=%d p_dirty=%#x\n",
++			    current_proc()->p_comm, selfpid, target_p->p_comm, pid, flavor, pcontrol, error,
++			    (unsigned)target_p->p_dirty);
++	}
++#endif
+ 	proc_rele(target_p);
+     kauth_cred_unref(&target_cred);
+ 	
+--- a/xnu/bsd/sys/event.h
++++ b/xnu/bsd/sys/event.h
+@@ -277,6 +277,13 @@
+ #define NOTE_VM_ERROR				0x10000000              /* there was an error */
+ 
+ /*
++ * data/hint fflags for EVFILT_MEMORYSTATUS, shared with userspace (xnu-3248 values).
++ */
++#define NOTE_MEMORYSTATUS_PRESSURE_NORMAL	0x00000001	/* system memory pressure has returned to normal */
++#define NOTE_MEMORYSTATUS_PRESSURE_WARN		0x00000002	/* system memory pressure has changed to the warning state */
++#define NOTE_MEMORYSTATUS_PRESSURE_CRITICAL	0x00000004	/* system memory pressure has changed to the critical state */
++
++/*
+  * data/hint fflags for EVFILT_TIMER, shared with userspace.
+  * The default is a (repeating) interval timer with the data
+  * specifying the timeout interval in milliseconds.
+--- a/xnu/osfmk/vm/vm_pageout.c
++++ b/xnu/osfmk/vm/vm_pageout.c
+@@ -107,6 +107,17 @@
+ #include <vm/vm_shared_region.h>
+ #if defined(BOARD_CONFIG_S5L8740_N31)
+ #include <vm/n31_zpager.h>
++/* MEMORY-PLAN P1c (nglr54): when the compressed pool has no room, a dirty anonymous
++ * page sent to the zpager is compressed and then refused, comes back dirty and is
++ * picked again: kernel_task at 100% with free=100 and the pool frozen.  As xnu's
++ * compressor does when it is low on space, treat the internal pageout queue as
++ * throttled: dirty internal pages are skipped instead of compressed again, and the
++ * scan's flow control (FCS_DELAYED / deadlock relief) prefers clean file pages and
++ * waits.  nglr55: gating the anonymous grab itself instead ended in
++ * panic("vm_pageout: no victim"), so that grab is left as it was. */
++#define N31_IQ_FULL(q)	(VM_PAGE_Q_THROTTLED(q) || !n31_zpager_can_compress())
++#else
++#define N31_IQ_FULL(q)	VM_PAGE_Q_THROTTLED(q)
+ #endif
+ /*
+  * ENCRYPTED SWAP:
+@@ -1607,7 +1618,7 @@
+ 			exceeded_burst_throttle = TRUE;
+ 			goto vm_pageout_scan_delay;
+ 
+-		} else if (VM_PAGE_Q_THROTTLED(iq) && 
++		} else if (N31_IQ_FULL(iq) && 
+ 				  VM_DYNAMIC_PAGING_ENABLED(memory_manager_default)) {
+ 			clock_sec_t sec;
+ 			clock_nsec_t nsec;
+@@ -2391,7 +2402,7 @@
+ 
+ 		if (m->dirty || m->precious) {
+ 		        if (object->internal) {
+-				if (VM_PAGE_Q_THROTTLED(iq))
++				if (N31_IQ_FULL(iq))
+ 				        inactive_throttled = TRUE;
+ 			} else if (VM_PAGE_Q_THROTTLED(eq)) {
+ 				inactive_throttled = TRUE;
+@@ -2606,7 +2617,7 @@
+ 		 * disconnected here, we can make one final check.
+ 		 */
+ 		if (object->internal) {
+-			if (VM_PAGE_Q_THROTTLED(iq))
++			if (N31_IQ_FULL(iq))
+ 				inactive_throttled = TRUE;
+ 		} else if (VM_PAGE_Q_THROTTLED(eq)) {
+ 			inactive_throttled = TRUE;
+--- a/xnu/pexpert/arm/pe_s5l8740_n31.c
++++ b/xnu/pexpert/arm/pe_s5l8740_n31.c
+@@ -1469,6 +1469,13 @@
+ static uint32_t gN31ProfUsrTicks  = 0;
+ static uint32_t gN31ProfKrnTicks  = 0;
+ 
++/* MEMORY-PLAN / F-017: user-stack sample of a process that holds the CPU.  The IRQ only
++ * copies registers; a kernel thread (n31_mp_thread) walks the r7 chain with
++ * vm_map_read_user, which may fault. */
++volatile int gN31StkPid = 0;
++volatile int gN31StkReady = 0;
++volatile uint32_t gN31StkRegs[4];	/* pc, lr, r7, sp */
++
+ static void n31_prof_record_tick(const arm_saved_state_t *st)
+ {
+     extern void *get_bsdtask_info(task_t);
+@@ -1489,6 +1496,11 @@
+     }
+     if (is_user) gN31ProfUsrTicks++;
+     else         gN31ProfKrnTicks++;
++    if (is_user && gN31StkPid != 0 && pid == gN31StkPid && !gN31StkReady) {
++        gN31StkRegs[0] = st->pc; gN31StkRegs[1] = st->lr;
++        gN31StkRegs[2] = st->r[7]; gN31StkRegs[3] = st->sp;
++        gN31StkReady = 1;
++    }
+ 
+     for (unsigned i = 0; i < 16u; i++) {
+         if (gN31ProfProcs[i].ticks > 0 && gN31ProfProcs[i].pid == pid) {
+@@ -1590,6 +1602,9 @@
+                     top_idx[1] >= 0 ? (gN31ProfProcs[top_idx[1]].ticks * 100u) / tot : 0u,
+                     top_idx[2] >= 0 ? gN31ProfProcs[top_idx[2]].name : "-",
+                     top_idx[2] >= 0 ? (gN31ProfProcs[top_idx[2]].ticks * 100u) / tot : 0u);
++            if (top_idx[0] >= 0 && gN31ProfProcs[top_idx[0]].pid > 1 &&
++                gN31ProfProcs[top_idx[0]].ticks * 100u / tot >= 70u && !gN31StkReady)
++                gN31StkPid = gN31ProfProcs[top_idx[0]].pid;
+             gN31ProfIdleTicks = gN31ProfUsrTicks = gN31ProfKrnTicks = 0;
+             gN31ProfFaults = gN31ProfExecs = gN31ProfBlkRd = gN31ProfBlkWr = gN31ProfBlkKb = gN31ProfBlkUs = 0;
+             gN31ProfMbxKicks = gN31ProfMbxUs = gN31ProfDispFrames = gN31ProfDispCleanUs = 0;

@@ -24,7 +24,7 @@ import time
 import urllib.parse
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parent.parent
+ROOT = Path(__file__).resolve().parents[3]   # tools -> watchos -> src -> repo root (w2/, run/)
 DEFAULT_BASE = ROOT / "w2" / "wos2.1-ca-npd.hfs"
 CSSTORE = ROOT / "w2" / "LaunchServices-134.csstore"
 LIBN31UI = ROOT / "run" / "re" / "libn31ui_w2.dylib"

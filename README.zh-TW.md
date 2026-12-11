@@ -4,20 +4,34 @@
 
 **最薄的 watchOS 裝置：5.4 毫米。**
 
-這個專案讓 iPod nano 第 7 代變成一支獨立的手錶。它在 nano 240×432 的螢幕上跑 Apple 原廠的 watchOS，不需要配對 iPhone。watchOS 2.1 和兩個 watchOS 1.0 NonUI 版本（Apple 內部的工廠韌體）都能在真機上跑；watchOS 2.2、2.2.1 和 2.2.2 能在 [NanoEmu](https://github.com/tenspav/NanoEmu) 模擬器裡跑。
+iPod nano 第 7 代有一塊 240×432 的觸控螢幕、五顆實體按鍵和 64 MB 記憶體。本專案讓它跑 Apple 原廠的 watchOS，不需要配對 iPhone。它也不必戴在手腕上：拿在手裡看時間，就是一只懷錶。watchOS 2.1 和兩個 watchOS 1.0 NonUI 版本（Apple 內部的工廠韌體）能在真機上跑；watchOS 2.2、2.2.1 和 2.2.2 能在 [NanoEmu](https://github.com/tenspav/NanoEmu) 模擬器裡跑。
 
 本專案是 [iOSOniPodNano](https://github.com/nfzerox/iOSOniPodNano) 的獨立衍生版本。
+
+## nano 缺的硬體，用 watchOS 自己的辦法補
+
+nano 不是為 watchOS 設計的，它少了數位錶冠、壓力感應和能跑著色器的 GPU，也沒有配對的 iPhone。每一項缺口，本專案都先找 watchOS 本來就有的替代路徑，找不到才自己補。這樣錶面、選單和設定的行為，盡量保持跟 Apple Watch 上一樣。
+
+| nano 缺的 | 補法 |
+| --- | --- |
+| 數位錶冠 | 音量加和音量減送出 watchOS 的錶冠捲動事件。按住音量加，會從 App 格狀畫面一路放大進入錶面，跟連續轉動錶冠一樣。 |
+| 壓力感應（Force Touch） | nano 回報自己的螢幕沒有 Force Touch。watchOS 就改走它為這種螢幕準備的長按路徑，叫出錶面切換器。 |
+| 能跑著色器的 GPU | 錶面用的 OpenGL ES 2.0 在 CPU 上執行，著色器可以先在 Mac 上編譯好。 |
+| 足夠的記憶體 | 核心用 LZ4 壓縮記憶體，每個映像檔只跑 nano 用得到的 daemon。 |
+| 配對的 iPhone | 歌曲從 Mac 同步進來。系統設成獨立模式，「音樂」App 直接讀本機的曲庫。 |
+| Apple Watch 的螢幕比例 | 錶面和 App 格狀畫面重新排到 240×432 的整個螢幕上（目前在 watchOS 2.2.2）。 |
 
 ## 能做什麼
 
 - 跑 watchOS 的 Carousel：錶面、App 格狀畫面、在 App 之間切換，以及 Apple 原廠的設定、碼錶、鬧鐘、行事曆和音樂 App。
-- 把 nano 的五顆按鍵對應到手錶的操作。Home 是按下數位錶冠，音量加和音量減是轉動錶冠，播放／暫停是返回，電源鍵負責睡眠和喚醒。
+- 用 nano 的五顆按鍵操作手錶。Home 是按下數位錶冠，音量加和音量減是轉動錶冠，播放／暫停是返回，電源鍵負責睡眠和喚醒。
+- 在 watchOS 2.2.2 上（目前只在 NanoEmu 測過），長按換錶面，共 14 個，包括 Hermès。輕點螢幕會喚醒它，最後一次觸控後亮 70 秒。
 - 透過 3.5 mm 耳機孔播放音樂。
 - 不用 iPhone，從 Mac 同步音樂。你可以把歌曲和播放列表直接放進磁碟映像檔，也可以讓 Finder 像同步 iPod 一樣同步 nano。
 
 ## 截圖
 
-以下截圖都來自 NanoEmu，解析度是 nano 原生的 240×432。
+以下截圖都是 NanoEmu 實際開機時截下的畫面，解析度是 nano 原生的 240×432，沒有修圖。
 
 ### watchOS 2.1
 
@@ -35,6 +49,41 @@
 
 依序是 App 格狀畫面、X-Large 錶面、設定、用數位錶冠捲動後的設定、一般、碼錶和鬧鐘。
 
+### watchOS 2.2.2：每一個錶面
+
+錶面庫裡的 14 個錶面都來自 watchOS 2.2.2（13V604）的同一次開機。沒截到全螢幕的，表格照實寫出來，不拿別的版本頂替。
+
+| 錶面 | 截圖 | 狀態 |
+| --- | --- | --- |
+| 實用 | <img src="watchos/screenshots/watchos222/face-01-utility.png" width="120" alt="實用"> | 全螢幕 |
+| 模組化 | <img src="watchos/screenshots/watchos222/face-02-modular.png" width="120" alt="模組化"> | 全螢幕 |
+| 簡約 | <img src="watchos/screenshots/watchos222/face-03-simple.png" width="120" alt="簡約"> | 全螢幕 |
+| 動態 | <img src="watchos/screenshots/watchos222/face-04-motion.png" width="120" alt="動態"> | 時間正常；動態畫面還不會播放 |
+| 縮時攝影 | <img src="watchos/screenshots/watchos222/face-05-timelapse-switcher.png" width="120" alt="縮時攝影"> | 只截到錶面切換器；影片還不會播放 |
+| 天文 | <img src="watchos/screenshots/watchos222/face-06-astronomy.png" width="120" alt="天文"> | 全螢幕 |
+| 色彩 | <img src="watchos/screenshots/watchos222/face-07-color.png" width="120" alt="色彩"> | 全螢幕 |
+| 相簿與照片 | <img src="watchos/screenshots/watchos222/face-08-09-photos-empty.png" width="120" alt="相簿與照片"> | 空白狀態：目前沒有 iPhone 就無法加入照片 |
+| 太陽 | <img src="watchos/screenshots/watchos222/face-10-solar.png" width="120" alt="太陽"> | 全螢幕 |
+| 計時碼錶 | <img src="watchos/screenshots/watchos222/face-11-chronograph.png" width="120" alt="計時碼錶"> | 全螢幕 |
+| 米奇 | <img src="watchos/screenshots/watchos222/face-12-mickey-switcher.png" width="120" alt="米奇"> | 只截到錶面切換器；這次沒截到全螢幕 |
+| 特大 | <img src="watchos/screenshots/watchos222/face-13-xlarge.png" width="120" alt="特大"> | 全螢幕 |
+| Hermès | <img src="watchos/screenshots/watchos222/face-14-hermes.png" width="120" alt="Hermès"> | 全螢幕 |
+
+### watchOS 2.2.2 的 App
+
+<p>
+  <img src="watchos/screenshots/watchos222/app-appgrid.png" width="120" alt="App 格狀畫面">
+  <img src="watchos/screenshots/watchos222/app-settings.png" width="120" alt="設定">
+  <img src="watchos/screenshots/watchos222/app-settings-general.png" width="120" alt="設定 › 一般">
+  <img src="watchos/screenshots/watchos222/app-settings-reduce-motion.png" width="120" alt="設定 › 減少動態效果">
+  <img src="watchos/screenshots/watchos222/app-settings-nightstand.png" width="120" alt="設定 › 床頭鐘模式">
+  <img src="watchos/screenshots/watchos222/app-music.png" width="120" alt="音樂">
+</p>
+
+依序是 App 格狀畫面、設定、一般、減少動態效果、床頭鐘模式和音樂。這些來自同一版本的其他幾次開機。音樂 App 裡的歌曲是從 Mac 同步的，沒有經過 iPhone。這個版本還沒截到碼錶、鬧鐘、計時器、世界時鐘、行事曆、活動和照片，也還沒截到音樂 App 裡面的畫面。下面 2.2.1 的碼錶和鬧鐘可以先當參考。
+
+聲音截不了圖，所以用量測代替。在 NanoEmu 的 watchOS 2.2.2 上，系統的音訊播放器把一個 440 Hz 的 WAV 和一個 660 Hz 的 AAC 檔播到耳機路徑。模擬器的音訊輸出錄到的音高約為 440 Hz 和 665 Hz，音量與檔案一致。
+
 ### watchOS 2.2、2.2.1 與 2.2.2
 
 <p>
@@ -46,17 +95,6 @@
 </p>
 
 依序是 2.2 的 App 格狀畫面，2.2.1 的設定、碼錶和鬧鐘，以及 2.2.2 的設定 › 一般。需要 iPhone 的 App（例如訊息、郵件、地圖、天氣）沒有放進這些映像檔，以節省記憶體。
-
-### watchOS 2.2.2 錶面
-
-<p>
-  <img src="watchos/screenshots/watchos222-face-modular.png" width="160" alt="watchOS 2.2.2 Modular 錶面">
-  <img src="watchos/screenshots/watchos222-face-timelapse.png" width="160" alt="watchOS 2.2.2 縮時攝影錶面">
-  <img src="watchos/screenshots/watchos222-face-astronomy.png" width="160" alt="watchOS 2.2.2 天文錶面">
-  <img src="watchos/screenshots/watchos222-face-photos.png" width="160" alt="watchOS 2.2.2 照片錶面">
-</p>
-
-依序是 Modular、縮時攝影、天文和照片。照片錶面顯示的是空白狀態，因為沒有 iPhone 同步過相簿。
 
 ### watchOS 1.0 NonUI 版本
 
@@ -149,40 +187,36 @@ watchOS 2.1。它有完整的手錶介面，也在真機上測試過。watchOS 1
 
 ### 怎麼換錶面，或使用 Force Touch？
 
-用長按。nano 的螢幕量不到按壓力道，所以整個系統都用長按代替 Force Touch，就像 iPhone 用 Haptic Touch 取代 3D Touch 那樣。nano 會告訴 watchOS 它的螢幕沒有 Force Touch，watchOS 就改走自己內建的長按路徑，叫出錶面切換器和 App 選單。長按會先在 watchOS 2.2.2 上線；在那之前，watchOS 2.1 固定用 X-Large 錶面。
+用長按，就像 iPhone 用 Haptic Touch 取代 3D Touch 那樣。目前只有 watchOS 2.2.2 能這樣換錶面；watchOS 2.1 固定用 X-Large 錶面。
 
-## 已知限制
+## 還沒做到的事
 
-- 錶面切換器和「新增鬧鐘」這類 Force Touch 選單要用長按打開，長按還在收尾。
-- watchOS 2.2.2 開機停在 App 格狀畫面，不是時鐘錶面。
-- 需要 iPhone 的 App（例如訊息、郵件、地圖）不能用。
+下面每一項都是可以動手的地方。你不需要有 iPod：NanoEmu 能在 Mac 上跑每一個版本。
+
+- watchOS 2.2.2 開機停在 App 格狀畫面，還沒有直接進到錶面。
+- 長按已經能打開錶面切換器。App 裡的 Force Touch 選單（例如「新增鬧鐘」）還沒檢查。
+- 音樂 App 第一次打開時，可能超過 watchOS 允許的啟動時間，然後被關掉。從音樂 App 點歌播放還沒檢查。
+- 照片和相簿錶面停在空白狀態。沒有 iPhone，目前還沒辦法把照片放進去。
+- 動態和縮時攝影錶面的影片還不會播放。
+- 開機時的黑畫面要好幾分鐘，幀率和觸控反應也還沒量過。
 - 少數 App 一打開就關掉。
+- 需要 iPhone 的 App（例如訊息、郵件、地圖）不能用。
 - watchOS 3.0 和 4.3.2 還進不到介面。
-- 不支援 Lightning 音訊，請用 3.5 mm 耳機孔。
-
-## 參與貢獻
-
-歡迎任何貢獻。你不需要有 iPod 也能開始：NanoEmu 能在 Mac 上跑每一個版本。適合入手的方向：
-
-- 讓 watchOS 2.2.2 開機直接進到時鐘錶面。
-- 完成長按代替 Force Touch，用在錶面切換器和 App 選單上。
-- 縮短開機時的黑畫面。
-- 測量並改善幀率和觸控反應。
-- 查出為什麼有些 App 一打開就關掉。
-- 讓 watchOS 3.0 和 4.3.2 進到介面。
-- 透過 Lightning 耳機出聲（USB Audio Class）。
+- 不支援 Lightning 耳機，請用 3.5 mm 耳機孔。這一項要實作 USB Audio Class。
 
 腳本、shim 和部署細節的說明在 [watchos/README.md](watchos/README.md)。
 
 ## 技術概覽
 
-本專案使用 [iOSOniPodNano](https://github.com/nfzerox/iOSOniPodNano) 的核心，也就是移植到 nano S5L8740 晶片上的 ARM XNU，再把它延伸到能跑 watchOS。watchOS 2 以後是為 armv7k ABI 建置的，所以核心會在 `n31_armv7k=1` 開機參數下，轉換那些在 armv7k 上排列不同的系統呼叫。nano 只有 64 MB 記憶體，所以核心用 [LZ4](xnu/osfmk/vm/n31_zpager.c) 壓縮記憶體，每個 watchOS 映像檔也只跑 nano 用得到的 daemon。
+本專案使用 [iOSOniPodNano](https://github.com/nfzerox/iOSOniPodNano) 的核心，也就是移植到 nano S5L8740 晶片上的 ARM XNU，再把它延伸到能跑 watchOS。watchOS 2 以後的版本是為 armv7k ABI 建置的。在 `n31_armv7k=1` 開機參數下，核心會轉換那些在 armv7k 上排列不同的系統呼叫。記憶體壓縮在 [n31_zpager.c](xnu/osfmk/vm/n31_zpager.c)。
 
-nano 的 GPU 沒有 watchOS 能用的驅動程式，所以畫面由 CPU 繪製。核心會把一個小函式庫 [caprobe.c](watchos/shims/caprobe.c) 載入到每個 App 裡，由它把 Carousel 和前景 App 畫進同一塊共享畫面，再由[顯示驅動程式](xnu/iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/IOS7LeoDisplay.cpp)顯示出來。同一個函式庫也負責把 nano 的按鍵對應到數位錶冠和側邊按鈕，並讓「音樂」App 播放本機歌曲、從耳機孔出聲。需要 OpenGL ES 2.0 的錶面，透過一套[軟體 OpenGL ES 2.0](watchos/nanogles/sw/ngl.c) 和它自己的 [GLSL 編譯器](watchos/nanogles/sw/ngsl.c) 繪製，在 Carousel 裡取代 Apple 的實作。它放得進 nano 的記憶體，是因為深度和模板緩衝區只在有繪製用到時才配置記憶體。長按走的是 watchOS 自己為沒有 Force Touch 的螢幕準備的路徑：同一個函式庫會回報 nano 的螢幕沒有 Force Touch。
+畫面由 CPU 繪製。核心把一個小函式庫 [caprobe.c](watchos/shims/caprobe.c) 載入到每個 App 裡。它把 Carousel 和前景 App 畫進同一塊共享畫面，再交給[顯示驅動程式](xnu/iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/IOS7LeoDisplay.cpp)。按鍵對應、Force Touch 的回報和「音樂」App 的本機播放，也都在這個函式庫裡。
+
+錶面需要的 OpenGL ES 2.0 由 [ngl.c](watchos/nanogles/sw/ngl.c) 實作，在 Carousel 裡取代 Apple 的版本。著色器由它自己的 [GLSL 編譯器](watchos/nanogles/sw/ngsl.c) 處理；[ngsl_aotgen.c](watchos/nanogles/tools/ngsl_aotgen.c) 能在 Mac 上把著色器先編成 C 程式碼。深度和模板緩衝區只在有繪製用到時才配置，這是它放得進 nano 記憶體的原因。
 
 音樂同步分兩部分。在 Mac 上，[sync_music.py](watchos/tools/sync_music.py) 把歌曲和播放列表寫進磁碟映像檔，[usbmux_sync.py](watchos/tools/usbmux_sync.py) 透過 USB 複製過去。要用 Finder 同步時，[n31_sync_shim.c](watchos/shims/n31_sync_shim.c) 讓 nano 以 iPod 的身分回應，[finder_bridge.py](watchos/tools/finder_bridge.py) 在 Mac 上轉譯同步協定。
 
-兩個 watchOS 1.0 版本都是 NonUI 版本，也就是 Apple 做工程測試和產線測試用的工廠韌體。它們不開手錶介面，而是開一個啟動測試 App 的啟動器。`12S12130e` 開的是 SwitchBoard，也就是 Apple NonUI 版本的啟動器。它是為 armv7 而不是 armv7k 建置的，這也是它成為第一個在 nano 上啟動的手錶系統的原因。`12S34501f` 開的是 Sightglass，Apple 的診斷啟動器，介面比 SwitchBoard 更適合手錶的螢幕。Sightglass 列出測試 App 和腳本，也能重新開機或讓螢幕保持常亮。`12S12130e` 裡沒有 Sightglass，`12S34501f` 則兩個啟動器都有。在 nano 上跑 Sightglass 時，用[一個小替身](watchos/shims/sg_avstub.c)代替 nano 上沒有的音訊服務。根據 [BetaWiki](https://betawiki.net/wiki/WatchOS_1)，`12S12130e` 是已知最早的 watchOS 版本，出現在 2013 年 12 月的 Apple Watch 原型機上；它收錄的 `12S34500n` 照片也顯示同樣的 Sightglass。
+兩個 watchOS 1.0 版本都是 NonUI 版本，也就是 Apple 做工程測試和產線測試用的工廠韌體。它們開機後沒有手錶介面，只有一個啟動測試 App 的啟動器。`12S12130e` 開的是 SwitchBoard，也就是 Apple NonUI 版本的啟動器。它為 armv7 建置，不是 armv7k，這是它成為第一個在 nano 上啟動的手錶系統的原因。`12S34501f` 開的是 Sightglass，Apple 的診斷啟動器，介面比 SwitchBoard 更適合手錶的螢幕。Sightglass 列出測試 App 和腳本，也能重新開機或讓螢幕保持常亮。`12S12130e` 裡沒有 Sightglass，`12S34501f` 則兩個啟動器都有。在 nano 上跑 Sightglass 時，用[一個小替身](watchos/shims/sg_avstub.c)代替 nano 上沒有的音訊服務。根據 [BetaWiki](https://betawiki.net/wiki/WatchOS_1)，`12S12130e` 是已知最早的 watchOS 版本，出現在 2013 年 12 月的 Apple Watch 原型機上；它收錄的 `12S34500n` 照片也顯示同樣的 Sightglass。
 
 ## 從原始碼建置
 

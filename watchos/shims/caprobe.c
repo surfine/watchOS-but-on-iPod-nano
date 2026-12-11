@@ -855,7 +855,11 @@ static void populate_icons(void *lvc, void *lview, int verbose)
                     }
                     img = g_circ_icons[slot];
                 }
-                if (img) {
+                /* Fallback only: on 2.2.2 Carousel's own icon generator has already set the full
+                 * 80 px icon; the 44 px hand-made circle (30 px disc) drew icons at 70 % of
+                 * their honeycomb frame (F-027 tail).  Fill in only a view that has no icon. */
+                void *icl0 = p_objc_msgSend(ic, p_sel_registerName("layer"));
+                if (img && !(icl0 && p_objc_msgSend(icl0, p_sel_registerName("contents")))) {
                     p_objc_msgSend(ic, p_sel_registerName("setIcon:"), img);
                     pop_cnt++;
                 }
@@ -3994,7 +3998,14 @@ static void try_hid_hooks(void)
  * Our emulated 684MHz CPU is far slower than real hardware, so a budget that
  * is generous on a watch is fatal here. Scale the interval; do not touch the
  * timeout bookkeeping itself. */
-static double (*orig_wd_interval)(void *, void *, void *, void *);
+/* The second argument is not a pointer: it is FrontBoard's watchdog event context, a struct
+ * {int event; FBSSceneSettings *settings; FBSSceneTransitionContext *transitionContext} passed
+ * BY VALUE (AAPCS: event in r3, the two pointers on the stack).  Declaring it as one pointer
+ * forwarded only r3, so the original read the settings and context out of this hook's own stack
+ * frame: garbage.  Event 1 (launch) never reads them; event 3 (resume a backgrounded app after
+ * the screen wakes) sends -isBackgrounded to that garbage and Carousel crashed (F-025). */
+typedef struct { int event; void *settings; void *transitionContext; } n31_wd_ctx;
+static double (*orig_wd_interval)(void *, void *, void *, n31_wd_ctx);
 /* watchOS 2.1 does not have FBProcessManager, so the class that produces the
  * launch budget has to be found among the candidates. Every candidate keeps
  * its own original implementation: one shared IMP would call the wrong method
@@ -4013,14 +4024,14 @@ static void *g_wd_imp[N31_WD_MAX];
 static int g_wd_n = 0;
 static double g_wd_last_value = 20.0;
 
-static double hook_wd_interval(void *self, void *sel, void *proc, void *ctx)
+static double hook_wd_interval(void *self, void *sel, void *proc, n31_wd_ctx ctx)
 {
     double v = g_wd_last_value;
     const char *sn = (self && p_object_getClassName) ? p_object_getClassName(self) : 0;
     if (sn) {
         for (int i = 0; i < g_wd_n; i++) {
             if (g_wd_name[i] && streq(g_wd_name[i], sn)) {
-                v = ((double (*)(void *, void *, void *, void *))g_wd_imp[i])(self, sel, proc, ctx);
+                v = ((double (*)(void *, void *, void *, n31_wd_ctx))g_wd_imp[i])(self, sel, proc, ctx);
                 break;
             }
         }
@@ -4123,6 +4134,45 @@ static void try_watchdog_hooks(void)
 }
 
 
+/* 1 when the probe file selects the NanoGLES route (watchOS 2.2.2).  There Carousel handles
+ * the Home key (crown press) itself and the volume keys arrive as crown scroll events
+ * (kernel patch 0024), so the 2.1-era crown emulation below must not act a second time. */
+/* any word of /var/mobile/n31_probe (the whole file, unlike the 32-byte n31_nglr_mode read) */
+static int n31_probe_has(const char *w)
+{
+    const char *paths[2] = { "/var/mobile/n31_probe", "/private/var/mobile/n31_probe" };
+    for (int i = 0; i < 2; i++) {
+        int fd = p_open(paths[i], O_RDONLY, 0);
+        if (fd < 0) continue;
+        char buf[512];
+        long n = p_read(fd, buf, (size_t)(sizeof(buf) - 1));
+        p_close(fd);
+        if (n <= 0) continue;
+        buf[n] = 0;
+        return has_sub(buf, w) ? 1 : 0;
+    }
+    return 0;
+}
+static int n31_nglr_mode(void)
+{
+    static int cached = -1;
+    if (cached >= 0) return cached;
+    cached = 0;
+    const char *paths[2] = { "/var/mobile/n31_probe", "/private/var/mobile/n31_probe" };
+    for (int i = 0; i < 2; i++) {
+        int fd = p_open(paths[i], O_RDONLY, 0);
+        if (fd < 0) continue;
+        char buf[32];
+        long n = p_read(fd, buf, (size_t)(sizeof(buf) - 1));
+        p_close(fd);
+        if (n <= 0) continue;
+        buf[n] = 0;
+        cached = has_sub(buf, "nglr") ? 1 : 0;
+        break;
+    }
+    return cached;
+}
+
 static unsigned int hook_handleHID(void *self, void *cmd, void *ev)
 {
     static int hid_log = 0;
@@ -4137,7 +4187,7 @@ static unsigned int hook_handleHID(void *self, void *cmd, void *ev)
             long usage = p_IOHIDEventGetIntegerValue(ev, 0x30001);
             if (down != 0) {
                 log2("[CAP] HID KEY DOWN usage=", (unsigned int)usage);
-                if (p_dispatch_async_f && p_main_q) {
+                if (p_dispatch_async_f && p_main_q && !n31_nglr_mode()) {
                     if (usage == 0x40) {
                         p_dispatch_async_f(p_main_q, 0, on_crown_press);
                     } else if (usage == 0xe9) {
@@ -5748,7 +5798,10 @@ __attribute__((constructor)) static void caprobe_init(void)
         const char *cbid = bid ? (const char *)p_objc_msgSend(bid, p_sel_registerName("UTF8String")) : 0;
         log_s("[CAP] non-Carousel app=", cbid);
         if (cbid && !streq(cbid, "com.apple.nanobuddy") && !streq(cbid, "com.apple.Setup") && !streq(cbid, "com.apple.PreBoard")) {
-            if (streq(cbid, "com.apple.NanoMusic")) {
+            /* probe word "nmnative": leave NanoMusic's playback-source and routing gates alone
+             * (these three forced returns predate the measured wired-headphone route) */
+            if (streq(cbid, "com.apple.NanoMusic") && n31_probe_has("nmnative")) log1("[CAP] NanoMusic: nmnative, no gate hooks");
+            else if (streq(cbid, "com.apple.NanoMusic")) {
                 dlopen("/System/Library/PrivateFrameworks/NanoMusicCore.framework/NanoMusicCore", 2);
                 void *armCls = p_objc_getClass("NMCAudioRoutingManager");
                 void *psmCls = p_objc_getClass("NMCPlaybackSourceManager");

@@ -18,7 +18,10 @@ here="$(cd "$(dirname "$0")" && pwd)"
 repo="$(cd "$here/../.." && pwd)"
 root="$(cd "$repo/.." && pwd)"
 LD="${N31_LD_BIN:-$repo/build/ld64/bin/arm-apple-darwin11-ld}"
-mask="${CAP_HOOKS:-0x8F28007f}"
+# Bit 0x02 (CAP's UIApplication sendEvent: hook) is off: it predates native touch delivery (F-018)
+# and turned touches into synthetic honeycomb icon taps even while the face switcher was up, so a
+# swipe there launched Stopwatch (sw3). Native touches now reach Carousel's windows on their own.
+mask="${CAP_HOOKS:-0x8F28007d}"
 out="${NGLR_OUT:-$root/run/re/libn31ui_nglr.dylib}"
 work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT
@@ -70,6 +73,10 @@ int open(const char *p, int f, ...) { return -1; }
 long read(int fd, void *b, unsigned long n) { return -1; }
 long write(int fd, const void *b, unsigned long n) { return -1; }
 int close(int fd) { return 0; }
+int mkdir(const char *p, unsigned short m) { return -1; }
+int *__error(void) { return 0; }
+int fsync(int fd) { return 0; }
+unsigned long long mach_absolute_time(void) { return 0; }
 int fstat(int fd, void *st) { return -1; }
 long time(long *t) { return 0; }
 void *gmtime_r(const long *t, void *tm) { return 0; }
@@ -103,6 +110,8 @@ char *strncpy(char *d, const char *s, unsigned long n) { return d; }
 char *__strcpy_chk(char *d, const char *s, unsigned long n) { return d; }
 char *__strcat_chk(char *d, const char *s, unsigned long n) { return d; }
 void __assert_rtn(const char *a, const char *b, int c, const char *d) { for(;;){} }
+int bootstrap_look_up(unsigned bp, const char *n, unsigned *sp) { return 0; }
+void *xpc_connection_create_mach_service(const char *n, void *q, unsigned long long f) { return 0; }
 STUB
 
 
@@ -117,6 +126,14 @@ echo "== compiling (CAP_HOOKS=$mask)"
 clang $CF -DCAP_HOOKS="$mask" -c "$repo/watchos/shims/caprobe.c" -o "$work/caprobe.o"
 clang $CF -I "$ng/sw" -c "$ng/sw/ngl.c" -o "$work/ngl.o"
 clang $CF -I "$ng/sw" -c "$ng/sw/ngsl.c" -o "$work/ngsl.o"
+# Shader AOT (tools/ngsl_aotgen.c): link the generated file when present. It is built
+# from Apple-derived shader sources, so it lives under run/ (local only), never in git.
+aot_src="${NGSL_AOT_SRC:-$repo/../run/re/ngsl_aot_gen.c}"; aot_obj=""
+if [ -f "$aot_src" ]; then
+    clang $CF -I "$ng/sw" -c "$aot_src" -o "$work/ngsl_aot.o"
+    aot_obj="$work/ngsl_aot.o"
+    echo "== shader AOT: $aot_src ($(grep -c '^static int aot_' "$aot_src") programs)"
+fi
 # objc_msgSend is called through an exact typed signature per call site.
 clang $CF -Wno-cast-function-type-mismatch -I "$ng/sw" -c "$ng/guest/ng_route.c" -o "$work/ng_route.o"
 
@@ -125,7 +142,7 @@ echo "== linking $out"
 set +e
 "$LD" -arch armv7k -dylib -ios_version_min 9.0 \
     -install_name /usr/lib/libn31ui.dylib \
-    "$work/caprobe.o" "$work/ng_route.o" "$work/ngl.o" "$work/ngsl.o" \
+    "$work/caprobe.o" "$work/ng_route.o" "$work/ngl.o" "$work/ngsl.o" $aot_obj \
     "$work/libSystem.B.dylib" -o "$out" 2>&1 | grep -v 'static initializer'
 ldrc=${PIPESTATUS[0]}
 set -e
@@ -136,3 +153,10 @@ fi
 file "$out"
 echo "   $out  $(stat -f%z "$out") bytes  md5 $(md5 -q "$out")"
 bash "$(dirname "$0")/provenance.sh" "$out" "CAP_HOOKS=$mask watchos/rebuild/16-build-nglroute.sh $*"
+
+# backboardd gets its own small library (kernel n31_bbinj=1 inserts /usr/lib/libn31bb.dylib).
+bbout="$(dirname "$out")/libn31bb.dylib"
+clang $CF -Wno-cast-function-type-mismatch -c "$ng/guest/ng_orient.c" -o "$work/ng_orient.o"
+"$LD" -arch armv7k -dylib -ios_version_min 9.0 -install_name /usr/lib/libn31bb.dylib \
+    "$work/ng_orient.o" "$work/libSystem.B.dylib" -o "$bbout"
+echo "   $bbout  $(stat -f%z "$bbout") bytes  md5 $(md5 -q "$bbout")"

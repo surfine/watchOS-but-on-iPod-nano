@@ -355,6 +355,39 @@ static void big_alloc_trace(size_t n, void *fn) {   /* fn = __func__ of the allo
     b[k] = 0; g_log(b);
 }
 
+/* ------------------------------------------------------------- perf (P4 / AOT evaluation)
+ * Global counters, all processes' contexts together.  Clock is supplied by the guest
+ * (low 32 bits of a tick counter + ticks per microsecond); with no clock only counts
+ * are kept.  Fragment shader time is sampled: one exec in 64 is timed on its own. */
+static unsigned (*g_clk)(void);
+static unsigned g_tpu = 1;
+static struct {
+    unsigned compiles, compile_us, src_bytes, shaders_live, shader_bytes_live, shader_bytes_peak;
+    unsigned draws, draw_us, fs_exec, fs_sampled, fs_sample_us, vs_exec;
+} g_pf;
+void ngl_set_clock(unsigned (*clk)(void), unsigned ticks_per_us) { g_clk = clk; g_tpu = ticks_per_us ? ticks_per_us : 1; }
+static unsigned pf_now(void) { return g_clk ? g_clk() : 0; }
+static unsigned pf_us(unsigned t0) { return g_clk ? (g_clk() - t0) / g_tpu : 0; }
+static unsigned sh_bytes(const ngsl_shader *s) {
+    return s ? (unsigned)(sizeof *s + (unsigned)s->ncode * sizeof(ngsl_ins) + (unsigned)s->nregs * sizeof(float)
+                 + (unsigned)(s->nattribs + s->nuniforms + s->nvaryings) * sizeof(ngsl_var)) : 0;
+}
+void ngl_perf_line(char *b, int cap) {   /* one line, no libc printf */
+    static const char *const lab[] = { "compiles=", "compile_ms=", "srcKB=", "shaders=", "shaderKB=", "shaderKBpeak=",
+                                       "draws=", "draw_ms=", "fs=", "fs_sampled=", "fs_sample_us=", "vs=" };
+    unsigned v[] = { g_pf.compiles, g_pf.compile_us / 1000u, g_pf.src_bytes >> 10, g_pf.shaders_live, g_pf.shader_bytes_live >> 10,
+                     g_pf.shader_bytes_peak >> 10, g_pf.draws, g_pf.draw_us / 1000u, g_pf.fs_exec, g_pf.fs_sampled, g_pf.fs_sample_us, g_pf.vs_exec };
+    int k = 0;
+    for (int i = 0; i < 12 && k < cap - 24; i++) {
+        if (i) b[k++] = ' ';
+        for (const char *q = lab[i]; *q && k < cap - 16; ) b[k++] = *q++;
+        char d[12]; int m = 0; unsigned u = v[i];
+        do { d[m++] = (char)('0' + u % 10); u /= 10; } while (u && m < 11);
+        while (m && k < cap - 2) b[k++] = d[--m];
+    }
+    b[k] = 0;
+}
+
 /* ------------------------------------------------------------- objects */
 #define MAX_UNITS 8
 #define MAX_ATTRIBS 16
@@ -509,7 +542,7 @@ static void free_tex(tex *t) {
     free(t);
 }
 static void free_rb(rbuf *r) { if (!r) return; free(r->color); free(r->depth); free(r->stencil); free(r); }
-static void cs_release(cshader *c) { if (c && --c->refs == 0) { ngsl_free(c->s); free(c); } }
+static void cs_release(cshader *c) { if (c && --c->refs == 0) { g_pf.shaders_live--; g_pf.shader_bytes_live -= sh_bytes(c->s); ngsl_free(c->s); free(c); } }
 static void free_prg(prg *p) {
     if (!p) return;
     free(p->log); cs_release(p->lvs); cs_release(p->lfs);
@@ -1434,7 +1467,9 @@ void ngl_glCompileShader(unsigned sh) {
     CTXV
     shd *s = get_shader(C, sh);
     if (!s) { seterr(C, get_program(C, sh) ? GL_INVALID_OPERATION : GL_INVALID_VALUE); return; }
+    unsigned t0 = pf_now();
     ngsl_shader *cs = ngsl_compile(s->type == GL_VERTEX_SHADER ? NGSL_VERTEX : NGSL_FRAGMENT, s->src ? s->src : "");
+    g_pf.compile_us += pf_us(t0); g_pf.compiles++; g_pf.src_bytes += s->src ? (unsigned)strlen(s->src) : 0;
     C->st.compiles++;
     cs_release(s->cs); s->cs = NULL;
     free(s->log); s->log = NULL;
@@ -1445,6 +1480,8 @@ void ngl_glCompileShader(unsigned sh) {
     s->cs = (cshader *)calloc(1, sizeof(cshader));
     if (!s->cs) { ngsl_free(cs); seterr(C, GL_OUT_OF_MEMORY); return; }
     s->cs->s = cs; s->cs->refs = 1;
+    g_pf.shaders_live++; g_pf.shader_bytes_live += sh_bytes(cs);
+    if (g_pf.shader_bytes_live > g_pf.shader_bytes_peak) g_pf.shader_bytes_peak = g_pf.shader_bytes_live;
 }
 void ngl_glShaderBinary(int n, const unsigned *sh, unsigned fmt, const void *b, int len) {
     CTXV (void)n; (void)sh; (void)fmt; (void)b; (void)len; seterr(C, GL_INVALID_ENUM);
@@ -2033,7 +2070,9 @@ static void fragment(rstate *R, int x, int y, float z, float invw, int front, co
     if (FS->fragcoord_off >= 0) { FR[FS->fragcoord_off] = x + 0.5f; FR[FS->fragcoord_off + 1] = y + 0.5f; FR[FS->fragcoord_off + 2] = z; FR[FS->fragcoord_off + 3] = invw; }
     if (FS->frontfacing_off >= 0) FR[FS->frontfacing_off] = (float)front;
     if (FS->pointcoord_off >= 0 && pc) { FR[FS->pointcoord_off] = pc[0]; FR[FS->pointcoord_off + 1] = pc[1]; }
-    int rc = ngsl_exec(FS, FR, &R->env);
+    int rc;
+    if ((++g_pf.fs_exec & 63u) == 0 && g_clk) { unsigned t0 = pf_now(); rc = ngsl_exec(FS, FR, &R->env); g_pf.fs_sample_us += pf_us(t0) ; g_pf.fs_sampled++; }
+    else rc = ngsl_exec(FS, FR, &R->env);
     C->st.shaded++;
     if (rc != 0) { if (rc < 0) ngl_logf_once("fsfault", "[NGL] fragment shader VM fault (runaway loop or bad code)"); C->st.discarded++; return; }
     /* stencil + depth */
@@ -2149,13 +2188,15 @@ static void raster_tri(rstate *R, const vout *v0, const vout *v1, const vout *v2
     }
     prg *p = R->p;
     float *FR = R->FR;
+    int64_t sA[3] = { A[0] * ((int64_t)1 << SUBPIX), A[1] * ((int64_t)1 << SUBPIX), A[2] * ((int64_t)1 << SUBPIX) };
     for (int py = by0; py < by1; py++) {
         int64_t er[3];
         for (int i = 0; i < 3; i++) er[i] = E0[i] + B[i] * ((int64_t)(py - by0) << SUBPIX);
+        /* edge values step by A << SUBPIX per pixel: integer adds, same values as
+         * the per-pixel multiply (P4/CPU: ARMv7 has no 64-bit multiply instruction) */
+        int64_t e0 = er[0] - sA[0], e1 = er[1] - sA[1], e2 = er[2] - sA[2];
         for (int px = bx0; px < bx1; px++) {
-            int64_t e0 = er[0] + A[0] * ((int64_t)(px - bx0) << SUBPIX);
-            int64_t e1 = er[1] + A[1] * ((int64_t)(px - bx0) << SUBPIX);
-            int64_t e2 = er[2] + A[2] * ((int64_t)(px - bx0) << SUBPIX);
+            e0 += sA[0]; e1 += sA[1]; e2 += sA[2];
             if (e0 + bias[0] < 0 || e1 + bias[1] < 0 || e2 + bias[2] < 0) continue;
             float l0 = i64f(e0) / farea, l1 = i64f(e1) / farea, l2 = i64f(e2) / farea;
             float pw0 = l0 * iw[0], pw1 = l1 * iw[1], pw2 = l2 * iw[2];
@@ -2322,6 +2363,7 @@ static void do_draw(unsigned mode, int count, unsigned itype, const void *indice
             if (!ok) break;
         }
         if (!ok) { seterr(C, GL_INVALID_OPERATION); ngl_logf_once("vfetch", "[NGL] vertex fetch out of bounds or from a deleted buffer"); break; }
+        g_pf.vs_exec++;
         if (ngsl_exec(VS, VR, &env) < 0) { ngl_logf_once("vsfault", "[NGL] vertex shader VM fault"); ok = 0; break; }
         vout *o = &verts[i];
         memcpy(o->clip, VR + VS->pos_off, sizeof o->clip);
@@ -2356,12 +2398,16 @@ static void do_draw(unsigned mode, int count, unsigned itype, const void *indice
 }
 void ngl_glDrawArrays(unsigned mode, int first, int count) {
     CTXV if (first < 0) { seterr(C, GL_INVALID_VALUE); return; }
+    unsigned t0 = pf_now(); g_pf.draws++;
     do_draw(mode, count, 0, NULL, first);
+    g_pf.draw_us += pf_us(t0);
 }
 void ngl_glDrawElements(unsigned mode, int count, unsigned type, const void *indices) {
     CTXV (void)C;
     if (!type) type = 0xffffffffu;
+    unsigned t0 = pf_now(); g_pf.draws++;
     do_draw(mode, count, type, indices ? indices : (const void *)0, 0);
+    g_pf.draw_us += pf_us(t0);
 }
 
 /* ---------------------------------------------------------------- queries */

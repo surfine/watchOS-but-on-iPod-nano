@@ -35,6 +35,9 @@ void ngl_set_tls(void *(*get)(void), void (*set)(void *));
 /* Diagnostics sink (guest: serial log). Called at most once per distinct
  * message key so a hot unimplemented path cannot flood the log. */
 void ngl_set_log(void (*fn)(const char *msg));
+/* Perf counters (P4 / AOT evaluation): clk returns the low 32 bits of a tick counter. */
+void ngl_set_clock(unsigned (*clk)(void), unsigned ticks_per_us);
+void ngl_perf_line(char *buf, int cap);
 void ngl_logf_once(const char *key, const char *msg);
 
 /* Drawable support for the EAGL layer: give the renderbuffer currently bound to
