@@ -16,7 +16,7 @@ detach_img() {  # 03-install-shim.sh unmounts but leaves the image attached; det
 # Every exit path (error, Ctrl-C, normal end) detaches and deletes this run's two clones.
 trap 'detach_img; rm -f "$img" "$root/run/images/$tag.hfs"' EXIT
 cp -c "$src" "$img"
-# Product defaults (INTENT-LEDGER §6); override with an empty string to boot the bare image.
+# Product defaults; override with an empty string to boot the bare image.
 export N31_RESTORE_APPS="${N31_RESTORE_APPS-ActivityMonitorApp NanoWorldClock NanoPhotos}"
 export N31_STANDALONE="${N31_STANDALONE-1}"
 export N31_AUTOSCREENOFF="${N31_AUTOSCREENOFF-70}"   # native "Wake for 70 Seconds"
@@ -33,12 +33,12 @@ export N31_ZEUS="${N31_ZEUS-1}"
 # overridable Calendar grant, and assetsd that the Photos code in Carousel needs once tccd
 # answers (all parked in the slimmed base image; F-026)
 export N31_WARPFIT="${N31_WARPFIT-1}"   # honeycomb warp table fitted to 240x432 (F-027, D-016)
-export N31_ACTIVE_JOBS="${N31_ACTIVE_JOBS-com.apple.calaccessd com.apple.medialibraryd}"   # calaccessd: F-026; medialibraryd: NanoMusic sort language over XPC (F-028); tccd+assetsd: D-014; tccd loop fixed (0023), now waiting on the photo-sync XPC loop (F-026)
+export N31_ACTIVE_JOBS="${N31_ACTIVE_JOBS-com.apple.syslogd com.apple.calaccessd com.apple.medialibraryd}"   # syslogd: D-021 (without it every asl client re-looks-up com.apple.system.logger through launchd on each message: ph9 >100k msgs, launchd ~30% CPU); calaccessd: F-026; medialibraryd: F-028; tccd+assetsd: D-014
 # D-014: Calendar and Photos already allowed for Apple's own apps (no prompt on a standalone nano)
 export N31_TCC_GRANTS="${N31_TCC_GRANTS-kTCCServiceCalendar:com.apple.NanoCalendar kTCCServiceCalendar:com.apple.Carousel kTCCServicePhotos:com.apple.Carousel kTCCServicePhotos:com.apple.NanoPhotos}"
 case " $flag " in *nglr*) for d in $N31_NGLR_DEFAULTS; do case " $flag " in *" $d "*) ;; *) flag="$flag $d";; esac; done;; esac
 echo "== flags: $flag"
-bash "$here/03-install-shim.sh" "$img" "$root/run/re/libn31ui_nglr.dylib" "" "mode=$flag" | grep -E 'probe mode|glance|== app|== standalone|== snapcache|== bblib|== job|== tcc|== warpfit|== calendar|== done'
+bash "$here/03-install-shim.sh" "$img" "$root/run/re/libn31ui_nglr.dylib" "" "mode=$flag" | grep -E 'probe mode|glance|== app|== standalone|== snapcache|== bblib|== job|== tcc|== warpfit|== calendar|== overlay|== done'
 detach_img
 python3 "$here/${NGLR_DRIVER:-17-nglr-boot.py}" --tag "$tag" --image "$img" --seconds "$secs" ${NGLR_BUNDLE:+--bundle "$NGLR_BUNDLE"} ${NGLR_HOLD:+--hold "$NGLR_HOLD"} || true
 set +e +o pipefail   # best-effort export below; a missing file must not abort cleanup

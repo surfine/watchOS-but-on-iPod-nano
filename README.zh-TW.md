@@ -58,8 +58,8 @@ nano 不是為 watchOS 設計的，它少了數位錶冠、壓力感應和能跑
 | 實用 | <img src="watchos/screenshots/watchos222/face-01-utility.png" width="120" alt="實用"> | 全螢幕 |
 | 模組化 | <img src="watchos/screenshots/watchos222/face-02-modular.png" width="120" alt="模組化"> | 全螢幕 |
 | 簡約 | <img src="watchos/screenshots/watchos222/face-03-simple.png" width="120" alt="簡約"> | 全螢幕 |
-| 動態 | <img src="watchos/screenshots/watchos222/face-04-motion.png" width="120" alt="動態"> | 時間正常；動態畫面還不會播放 |
-| 縮時攝影 | <img src="watchos/screenshots/watchos222/face-05-timelapse-switcher.png" width="120" alt="縮時攝影"> | 只截到錶面切換器；影片還不會播放 |
+| 動態 | <img src="watchos/screenshots/watchos222/face-04-motion.png" width="120" alt="動態"> | 時間正常；影片不會播放，因為這個版本沒有 H.264 解碼器 |
+| 縮時攝影 | <img src="watchos/screenshots/watchos222/face-05-timelapse-switcher.png" width="120" alt="縮時攝影"> | 只截到錶面切換器；影片不會播放，原因同上 |
 | 天文 | <img src="watchos/screenshots/watchos222/face-06-astronomy.png" width="120" alt="天文"> | 全螢幕 |
 | 色彩 | <img src="watchos/screenshots/watchos222/face-07-color.png" width="120" alt="色彩"> | 全螢幕 |
 | 相簿與照片 | <img src="watchos/screenshots/watchos222/face-08-09-photos-empty.png" width="120" alt="相簿與照片"> | 空白狀態：目前沒有 iPhone 就無法加入照片 |
@@ -78,9 +78,12 @@ nano 不是為 watchOS 設計的，它少了數位錶冠、壓力感應和能跑
   <img src="watchos/screenshots/watchos222/app-settings-reduce-motion.png" width="120" alt="設定 › 減少動態效果">
   <img src="watchos/screenshots/watchos222/app-settings-nightstand.png" width="120" alt="設定 › 床頭鐘模式">
   <img src="watchos/screenshots/watchos222/app-music.png" width="120" alt="音樂">
+  <img src="watchos/screenshots/watchos222/app-worldclock.png" width="120" alt="世界時鐘">
+  <img src="watchos/screenshots/watchos222/app-calendar.png" width="120" alt="行事曆">
+  <img src="watchos/screenshots/watchos222/app-photos.png" width="120" alt="照片">
 </p>
 
-依序是 App 格狀畫面、設定、一般、減少動態效果、床頭鐘模式和音樂。這些來自同一版本的其他幾次開機。音樂 App 裡的歌曲是從 Mac 同步的，沒有經過 iPhone。這個版本還沒截到碼錶、鬧鐘、計時器、世界時鐘、行事曆、活動和照片，也還沒截到音樂 App 裡面的畫面。下面 2.2.1 的碼錶和鬧鐘可以先當參考。
+依序是 App 格狀畫面、設定、一般、減少動態效果、床頭鐘模式、音樂、世界時鐘、行事曆和照片，來自同一版本的幾次開機。音樂 App 裡的歌曲是從 Mac 同步的，沒有經過 iPhone。世界時鐘、行事曆和照片還沒有同步任何資料，所以停在各自的空白畫面。計時器、鬧鐘和活動在模擬器裡還打不開，詳見「還沒做到的事」。下面 2.2.1 的碼錶和鬧鐘可以先當參考。
 
 聲音截不了圖，所以用量測代替。在 NanoEmu 的 watchOS 2.2.2 上，系統的音訊播放器把一個 440 Hz 的 WAV 和一個 660 Hz 的 AAC 檔播到耳機路徑。模擬器的音訊輸出錄到的音高約為 440 Hz 和 665 Hz，音量與檔案一致。
 
@@ -197,9 +200,9 @@ watchOS 2.1。它有完整的手錶介面，也在真機上測試過。watchOS 1
 - 長按已經能打開錶面切換器。App 裡的 Force Touch 選單（例如「新增鬧鐘」）還沒檢查。
 - 音樂 App 第一次打開時，可能超過 watchOS 允許的啟動時間，然後被關掉。從音樂 App 點歌播放還沒檢查。
 - 照片和相簿錶面停在空白狀態。沒有 iPhone，目前還沒辦法把照片放進去。
-- 動態和縮時攝影錶面的影片還不會播放。
+- 動態和縮時攝影錶面的影片不會播放。這些影片是 H.264，而這個 watchOS 版本在 nano 上沒有 H.264 解碼器，只能解 H.263 和 Photo-JPEG。下一步是在 Mac 上先把影片轉檔。
 - 開機時的黑畫面要好幾分鐘，幀率和觸控反應也還沒量過。
-- 少數 App 一打開就關掉。
+- 計時器、鬧鐘和活動在模擬器裡進不到第一個畫面：watchOS 等了 60 秒就放棄，並重新啟動錶面。
 - 需要 iPhone 的 App（例如訊息、郵件、地圖）不能用。
 - watchOS 3.0 和 4.3.2 還進不到介面。
 - 不支援 Lightning 耳機，請用 3.5 mm 耳機孔。這一項要實作 USB Audio Class。

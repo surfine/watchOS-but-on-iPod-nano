@@ -1,0 +1,88 @@
+--- a/xnu/osfmk/ipc/ipc_kmsg.c
++++ b/xnu/osfmk/ipc/ipc_kmsg.c
+@@ -1352,7 +1352,76 @@
+  *		MACH_SEND_TIMED_OUT	Caller still has message.
+  *		MACH_SEND_INTERRUPTED	Caller still has message.
+  *		MACH_SEND_INVALID_DEST	Caller still has message.
++ */
++/*
++ * n31_l1msg=1 (F-031): count messages sent to ports that launchd (pid 1) receives on, by sender pid
++ * and msgh_id; every 2048 such messages print the six biggest buckets and start again.
++ * Diagnostic only: nothing about delivery changes.  Uniprocessor, so a racy table is harmless.
+  */
++extern int proc_pid(void *);
++extern void *get_bsdtask_info(task_t);
++extern void *current_proc(void);
++extern boolean_t PE_parse_boot_argn(const char *, void *, int);
++static struct { int pid; mach_msg_id_t id; unsigned n; } n31_lm[32];
++static unsigned n31_lm_tot, n31_lm_dumps;
++static void *n31_lm_cur;
++static void
++n31_l1msg_note(ipc_port_t port, mach_msg_id_t id)
++{
++	static int on = -1;
++	ipc_space_t sp;
++	task_t t;
++	void *bp, *cp;
++	int i, k, freei = -1, spid;
++
++	if (on < 0) { int v = 0; on = PE_parse_boot_argn("n31_l1msg", &v, sizeof(v)) ? v : 0; }
++	if (!on || !IP_VALID(port) || !ip_active(port) || port->ip_receiver_name == MACH_PORT_NULL)
++		return;
++	sp = port->ip_receiver;
++	if (sp == IS_NULL || sp == ipc_space_kernel || (t = sp->is_task) == TASK_NULL)
++		return;
++	if ((bp = get_bsdtask_info(t)) == NULL || proc_pid(bp) != 1)
++		return;
++	cp = current_proc();
++	spid = cp ? proc_pid(cp) : -1;
++	for (i = 0; i < 32; i++) {
++		if (n31_lm[i].n && n31_lm[i].pid == spid && n31_lm[i].id == id) break;
++		if (!n31_lm[i].n && freei < 0) freei = i;
++	}
++	if (i == 32) { if (freei < 0) return; i = freei; n31_lm[i].pid = spid; n31_lm[i].id = id; }
++	n31_lm[i].n++;
++	/* every 512th message to launchd: the printable strings of its inline body (XPC pipe messages
++	 * carry routine, subsystem and service names as plain strings). */
++	if ((n31_lm_tot & 511) == 0 && n31_lm_dumps < 40) {
++		mach_msg_header_t *h = ((ipc_kmsg_t)n31_lm_cur)->ikm_header;
++		const unsigned char *bdy = (const unsigned char *)(h + 1);
++		unsigned len = h->msgh_size > sizeof(*h) ? h->msgh_size - sizeof(*h) : 0, j, run = 0;
++		char line[200]; unsigned q = 0;
++		if (len > 1024) len = 1024;
++		n31_lm_dumps++;
++		for (j = 0; j <= len && q < sizeof(line) - 2; j++) {
++			unsigned char ch = j < len ? bdy[j] : 0;
++			if (ch >= 0x20 && ch < 0x7f) { run++; continue; }
++			if (run >= 4) { unsigned st = j - run, m; for (m = st; m < j && q < sizeof(line) - 3; m++) line[q++] = bdy[m]; line[q++] = '|'; }
++			run = 0;
++		}
++		line[q] = 0;
++		printf("N31-L1BODY pid%d id0x%x size%u bits0x%x: %s\n", spid, id, h->msgh_size, h->msgh_bits, line);
++	}
++	if (++n31_lm_tot % 2048)
++		return;
++	printf("N31-L1MSG total=%u top:", n31_lm_tot);
++	for (k = 0; k < 6; k++) {
++		int b = -1;
++		for (i = 0; i < 32; i++) if (n31_lm[i].n && (b < 0 || n31_lm[i].n > n31_lm[b].n)) b = i;
++		if (b < 0) break;
++		printf(" pid%d/id0x%x=%u", n31_lm[b].pid, n31_lm[b].id, n31_lm[b].n);
++		n31_lm[b].n = 0;
++	}
++	printf("\n");
++	for (i = 0; i < 32; i++) n31_lm[i].n = 0;
++}
++
+ mach_msg_return_t
+ ipc_kmsg_send(
+ 	ipc_kmsg_t		kmsg,
+@@ -1366,6 +1435,8 @@
+ 	port = (ipc_port_t) kmsg->ikm_header->msgh_remote_port;
+ 	assert(IP_VALID(port));
+ 
++	n31_lm_cur = kmsg;
++	n31_l1msg_note(port, kmsg->ikm_header->msgh_id);
+ 	ip_lock(port);
+ 
+ 	if (port->ip_receiver == ipc_space_kernel) {

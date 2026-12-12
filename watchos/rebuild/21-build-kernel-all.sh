@@ -7,6 +7,7 @@
 #     0022 (user crash backtrace: the r7 frame chain of a faulting user thread)
 #     0023 (tccd gets libn31bb.dylib, like backboardd: tccnosync, D-015)
 #     0024 (volume buttons act as the Digital Crown: type-6 scroll events, n31_volcrown=<step>)
+#     0025 (abort backtrace: a thread that sends itself SIGABRT prints its r7 caller chain)
 #
 #   bash rebuild/21-build-kernel-all.sh
 #
@@ -16,7 +17,7 @@ here="$(cd "$(dirname "$0")" && pwd)"
 repo="$(cd "$here/../.." && pwd)"
 root="$(cd "$repo/.." && pwd)"
 work=/private/tmp/n31all
-BOOTARGS="rd=disk0 serial=3 debug=0x144 ios4=0 ios_ver=9 fips_mode=0 n31_native=1 n31_wq_p80=0 n31_board=N27AAP/Watch1,1 n31_armv7k=1 n31_cpusubtype=12 n31_shim_sctl=1 n31_cpu_mhz=684 n31_bbinj=1 n31_volcrown=10"
+BOOTARGS="rd=disk0 serial=3 debug=0x144 ios4=0 ios_ver=9 fips_mode=0 n31_native=1 n31_wq_p80=0 n31_board=N27AAP/Watch1,1 n31_armv7k=1 n31_cpusubtype=12 n31_shim_sctl=1 n31_cpu_mhz=684 n31_bbinj=1 n31_volcrown=10 nb06_l2s=1${N31_BOOTARGS_EXTRA:+ $N31_BOOTARGS_EXTRA}"   # N31_BOOTARGS_EXTRA: e.g. n31_debug=1 for a diagnostic kernel (use with N31_KOUT)
 
 rm -rf "$work"; mkdir -p "$work"
 cp -c -R "$root/build/2.1-kernel" "$work/k"
@@ -27,7 +28,8 @@ ln -sfn "$repo/build/ld64" "$work/k/build/ld64"
 ln -sfn ../xnu-obj "$work/k/build/xnu-obj"
 cd "$work/k"
 for p in 0016-n31-bbinj-backboardd-inject 0017-n31-memorystatus-pressure \
-         0018-n31-thread-switch-oslock 0019-n31-armv7k-mk-timer-arm 0020-n31-getattrlistbulk 0021-n31-tap-to-wake 0022-n31-user-crash-backtrace 0023-n31-tccd-inject 0024-n31-volume-crown; do
+         0018-n31-thread-switch-oslock 0019-n31-armv7k-mk-timer-arm 0020-n31-getattrlistbulk 0021-n31-tap-to-wake 0022-n31-user-crash-backtrace 0023-n31-tccd-inject 0024-n31-volume-crown 0025-n31-abort-backtrace \
+         0027-n31-jetsam-app-bands 0028-nb06-pmap-l2-share; do
     patch -p1 --forward --no-backup-if-mismatch < "$repo/watchos/patches/$p.patch" > /dev/null
 done
 # N31_EXTRA_PATCHES: more patch files on top, absolute paths separated by ':', for an A/B kernel;

@@ -388,6 +388,54 @@ void ngl_perf_line(char *b, int cap) {   /* one line, no libc printf */
     b[k] = 0;
 }
 
+/* NB05_PROF (NanoBridge NB-05): per fragment-program cost, to pick the AOT target by
+ * measured cost. Fragments counted exactly; shader time sampled with the same 1/64
+ * sampling as g_pf.fs_sample_us; whole-draw time attributed to the draw's FS program. */
+#ifdef NB05_PROF
+typedef struct nbp_t { uint64_t h; unsigned frags, sfr, sus, draws, dus; unsigned long long stk, ctk; } nbp_t;
+static nbp_t g_nbp[64]; static int g_nnbp; static nbp_t *g_nbp_fs;
+static nbp_t *nbp_get(uint64_t h) {
+    for (int i = 0; i < g_nnbp; i++) if (g_nbp[i].h == h) return &g_nbp[i];
+    if (g_nnbp < 64) { g_nbp[g_nnbp].h = h; return &g_nbp[g_nnbp++]; }
+    return NULL;
+}
+/* Real-input trace (NB05_PROF builds): up to 128 fragments per program, register file before
+ * and after, every texture sample (unit, kind, coord xyz, bias, lod, out rgba), return code.
+ * ng_route writes them out; tools/replay.c replays them bit-exactly on the Mac / emulated ARM. */
+#ifdef NB05_TRACE
+#define NB05_TRACE_ON 1
+#else
+#define NB05_TRACE_ON 0
+#endif
+#define NB05_TRS 64
+typedef struct nb05_tr { const ngsl_env *env; int n; float s[NB05_TRS][11]; } nb05_tr;
+void (*ngl_fs_trace_hook)(uint64_t h, int nregs, const float *rin, const float *rout, int rc, int ns, const float *samp);
+static unsigned char g_nbp_ntr[64];
+static void nb05_tr_sample(void *u, int unit, int kind, const float *c, float bias, float lod, float out[4]) {
+    nb05_tr *t = (nb05_tr *)u;
+    t->env->sample(t->env->user, unit, kind, c, bias, lod, out);
+    if (t->n < NB05_TRS) { float *q = t->s[t->n]; q[0] = (float)unit; q[1] = (float)kind; q[2] = c[0]; q[3] = c[1]; q[4] = kind ? c[2] : 0.f;
+        q[5] = bias; q[6] = lod; q[7] = out[0]; q[8] = out[1]; q[9] = out[2]; q[10] = out[3]; }
+    t->n++;
+}
+int ngl_shprof_line(int i, char *b, int cap) {
+    if (i >= g_nnbp || cap < 120) return 0;
+    const nbp_t *e = &g_nbp[i]; int k = 0;
+    for (int s = 60; s >= 0; s -= 4) b[k++] = "0123456789abcdef"[(e->h >> s) & 15];
+    /* stk: shader ticks over sampled fragments, ctk: ticks of an empty pf_now() pair at the
+     * same samples (timer cost to subtract); tpu: ticks per microsecond */
+    unsigned v[8] = { e->frags, e->sfr, e->sus, e->draws, e->dus, (unsigned)(e->stk >> 4), (unsigned)(e->ctk >> 4), g_tpu };
+    static const char *const lab[8] = { " frags=", " sfr=", " sus=", " draws=", " dus=", " stk16=", " ctk16=", " tpu=" };
+    for (int j = 0; j < 8; j++) {
+        for (const char *q = lab[j]; *q; ) b[k++] = *q++;
+        char t[12]; int m = 0; unsigned u = v[j];
+        do { t[m++] = (char)('0' + u % 10); u /= 10; } while (u && m < 11);
+        while (m) b[k++] = t[--m];
+    }
+    b[k] = 0; return 1;
+}
+#endif
+
 /* ------------------------------------------------------------- objects */
 #define MAX_UNITS 8
 #define MAX_ATTRIBS 16
@@ -2071,8 +2119,31 @@ static void fragment(rstate *R, int x, int y, float z, float invw, int front, co
     if (FS->frontfacing_off >= 0) FR[FS->frontfacing_off] = (float)front;
     if (FS->pointcoord_off >= 0 && pc) { FR[FS->pointcoord_off] = pc[0]; FR[FS->pointcoord_off + 1] = pc[1]; }
     int rc;
+#ifdef NB05_PROF
+    if (g_nbp_fs) g_nbp_fs->frags++;
+    if (NB05_TRACE_ON && ngl_fs_trace_hook && g_nbp_fs && (g_pf.fs_exec % 61u) == 7u && g_nbp_ntr[g_nbp_fs - g_nbp] < 128 && R->env.sample) {
+        static float rin[4096]; nb05_tr t; t.env = &R->env; t.n = 0;
+        if (FS->nregs <= 4096) {
+            memcpy(rin, FR, sizeof(float) * (size_t)FS->nregs);
+            ngsl_env e2 = { &t, nb05_tr_sample };
+            ++g_pf.fs_exec; rc = ngsl_exec(FS, FR, &e2);
+            if (t.n <= NB05_TRS) { g_nbp_ntr[g_nbp_fs - g_nbp]++; ngl_fs_trace_hook(FS->phash, FS->nregs, rin, FR, rc, t.n, &t.s[0][0]); }
+            goto nb05_traced;
+        }
+    }
+    if ((++g_pf.fs_exec & 63u) == 0 && g_clk) {
+        unsigned t0 = g_clk(); rc = ngsl_exec(FS, FR, &R->env); unsigned t1 = g_clk();
+        unsigned c0 = g_clk(), c1 = g_clk();   /* timer cost of one interval, subtracted offline */
+        g_pf.fs_sample_us += (t1 - t0) / g_tpu; g_pf.fs_sampled++;
+        if (g_nbp_fs) { g_nbp_fs->sus += (t1 - t0) / g_tpu; g_nbp_fs->sfr++; g_nbp_fs->stk += t1 - t0; g_nbp_fs->ctk += c1 - c0; }
+    }
+#else
     if ((++g_pf.fs_exec & 63u) == 0 && g_clk) { unsigned t0 = pf_now(); rc = ngsl_exec(FS, FR, &R->env); g_pf.fs_sample_us += pf_us(t0) ; g_pf.fs_sampled++; }
+#endif
     else rc = ngsl_exec(FS, FR, &R->env);
+#ifdef NB05_PROF
+nb05_traced:
+#endif
     C->st.shaded++;
     if (rc != 0) { if (rc < 0) ngl_logf_once("fsfault", "[NGL] fragment shader VM fault (runaway loop or bad code)"); C->st.discarded++; return; }
     /* stencil + depth */
@@ -2373,6 +2444,9 @@ static void do_draw(unsigned mode, int count, unsigned itype, const void *indice
         for (int m = 0; m < p->nvm; m++) { memcpy(o->var + vo, VR + p->vm[m].vs, sizeof(float) * (size_t)p->vm[m].n); vo += p->vm[m].n; }
     }
     if (ok) {
+#ifdef NB05_PROF
+        g_nbp_fs = nbp_get(FS->phash);
+#endif
         R.C = C; R.p = p; R.FS = FS; R.FR = FR; R.env = env; R.E = &E; R.nvary = nv;
         R.x0 = C->vp[0]; R.y0 = C->vp[1]; R.x1 = C->vp[0] + C->vp[2]; R.y1 = C->vp[1] + C->vp[3];
         intersect(&R.x0, &R.y0, &R.x1, &R.y1, 0, 0, R.T.w, R.T.h);
@@ -2399,14 +2473,26 @@ static void do_draw(unsigned mode, int count, unsigned itype, const void *indice
 void ngl_glDrawArrays(unsigned mode, int first, int count) {
     CTXV if (first < 0) { seterr(C, GL_INVALID_VALUE); return; }
     unsigned t0 = pf_now(); g_pf.draws++;
+#ifdef NB05_PROF
+    g_nbp_fs = NULL;
+#endif
     do_draw(mode, count, 0, NULL, first);
+#ifdef NB05_PROF
+    if (g_nbp_fs) { g_nbp_fs->draws++; g_nbp_fs->dus += pf_us(t0); }
+#endif
     g_pf.draw_us += pf_us(t0);
 }
 void ngl_glDrawElements(unsigned mode, int count, unsigned type, const void *indices) {
     CTXV (void)C;
     if (!type) type = 0xffffffffu;
     unsigned t0 = pf_now(); g_pf.draws++;
+#ifdef NB05_PROF
+    g_nbp_fs = NULL;
+#endif
     do_draw(mode, count, type, indices ? indices : (const void *)0, 0);
+#ifdef NB05_PROF
+    if (g_nbp_fs) { g_nbp_fs->draws++; g_nbp_fs->dus += pf_us(t0); }
+#endif
     g_pf.draw_us += pf_us(t0);
 }
 

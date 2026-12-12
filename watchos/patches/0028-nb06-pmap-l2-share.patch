@@ -1,0 +1,179 @@
+Subject: [PATCH] NB06: four 1 KB L2 page tables per 4 KB page-table page (N31)
+
+WHAT THIS IS
+------------
+osfmk/arm/pmap.c pmap_expand() took one wired 4 KB page for every 1 MB of
+user VA and used only 1 KB of it as the coarse L2 table. Measured with the
+diagnostic NB06-PT counter: 4852 pages (19 MB) for 48 processes on
+watchOS 4.3.2, 1214-1707 pages (25-31% of wired) on the nb00 2.2.2
+baseline.
+
+With this patch the four L1 entries of an aligned 4 MB group share one
+page-table page; L1 entry i uses bytes (i & 3) * 1 KB of it.
+
+* Pages stay in pmap->pm_obj and are freed together in pmap_destroy(), as
+  before. Nothing in this pmap frees a single L2 table, so no refcount.
+* After the first pmap_nest() call, groups overlapping the shared-region
+  nesting window (SHARED_REGION_NESTING_BASE/SIZE_ARM) are not shared:
+  pmap_nest() puts another pmap's L1 entries there. On the measured
+  boots (4.3.2 and 2.2.2) pmap_nest() is never called.
+* The kernel pmap is unchanged.
+* The page is grabbed with no lock held (pmap_grab_page may block), the
+  sibling search and the L1 store happen under PMAP_LOCK; a page made
+  unnecessary by a racing expansion is freed again.
+* Boot-arg nb06_l2s=0|1. Default: on for ios_ver >= 10, off below, so the
+  2.x line is unchanged unless nb06_l2s=1 is passed.
+
+Applies to the 2.1-kernel tree (nb00 frozen + 0016-0024) and to the 4.3.2
+tree (cd32132 + 0007-0015 + nb06-0000..0003); pmap.c is the same in both.
+
+--- a/xnu/osfmk/arm/pmap.c
++++ b/xnu/osfmk/arm/pmap.c
+@@ -3247,8 +3247,137 @@
+  *
+  * Expand the address space of the current physical map.
+  */
++#if defined(BOARD_CONFIG_S5L8740_N31)
++/*
++ * NB06: four 1 KB coarse L2 tables share one 4 KB page-table page.
++ *
++ * pmap_expand() used to take a whole wired page for every 1 MB of VA and
++ * use only 1 KB of it. With nb06_l2s on, the four L1 entries of an aligned
++ * 4 MB group share one page: L1 entry i uses bytes (i & 3) * 1 KB of it.
++ * Pages stay in pm_obj and are freed with the pmap (pmap_destroy), as
++ * before; nothing frees a single L2 table, so sharing needs no refcount.
++ *
++ * Once pmap_nest() has run, groups that overlap the shared-region nesting
++ * window are not shared any more: pmap_nest() copies another pmap's L1
++ * entries there, and their pages are not ours. Before that (and on the
++ * measured boots pmap_nest() is never called) the window is shared like any
++ * other VA. The kernel pmap is not changed.
++ *
++ * Boot-arg nb06_l2s=0|1; default on for ios_ver >= 10, off below.
++ */
++#include <mach/shared_region.h>
++#include <arm/ios7_compat.h>
++#define NB06_L2_PER_PAGE (PAGE_SIZE / L2_SIZE)
++uint32_t nb06_l2s_shared, nb06_l2s_fresh, nb06_l2s_raced;
++static volatile int nb06_pmap_nest_seen;
++
++int nb06_l2share_enabled(void);
++int nb06_l2share_enabled(void)
++{
++    static int on = -1;
++    if (on < 0) {
++        int b = 0;
++        if (PE_parse_boot_argn("nb06_l2s", &b, sizeof(b)))
++            on = b ? 1 : 0;
++        else
++            on = (ios7_compat_ios_ver() >= 10) ? 1 : 0;
++        printf("NB06 l2share=%d\n", on);
++    }
++    return on;
++}
++
++/* Page (physical address) that already holds a sibling L2 table of this
++ * pmap in v's 4 MB group, or 0. Caller holds PMAP_LOCK and has grown the
++ * L1 to cover v. */
++static uint32_t nb06_sibling_l2_page(pmap_t map, vm_offset_t v)
++{
++    vm_offset_t group = v & ~((vm_offset_t)(NB06_L2_PER_PAGE * _1MB) - 1);
++    vm_offset_t gend = group + NB06_L2_PER_PAGE * _1MB;
++    unsigned int i;
++
++    if (nb06_pmap_nest_seen &&
++        gend > (vm_offset_t)SHARED_REGION_NESTING_BASE_ARM &&
++        group < (vm_offset_t)(SHARED_REGION_NESTING_BASE_ARM + SHARED_REGION_NESTING_SIZE_ARM))
++        return 0;
++    for (i = 0; i < NB06_L2_PER_PAGE; i++) {
++        vm_offset_t sv = group + i * _1MB;
++        uint32_t e;
++        if ((sv >> L1SHIFT) == (v >> L1SHIFT))
++            continue;
++        if (tte_offset(sv) >= map->pm_l1_size)
++            continue;
++        e = *(uint32_t *)pmap_tte(map, sv);
++        if ((e & ARM_PAGE_MASK_VALUE) == ARM_PAGE_PAGE_TABLE)
++            return L1_PTE_ADDR(e) & ~PAGE_MASK;
++    }
++    return 0;
++}
++
++/* Give back a page-table page that pmap_grab_page() took but a racing
++ * expansion made unnecessary. */
++static void nb06_pmap_release_page(pmap_t map, vm_page_t page)
++{
++    vm_object_lock(map->pm_obj);
++    vm_page_lockspin_queues();
++    vm_page_free(page);
++    vm_page_unlock_queues();
++    vm_object_unlock(map->pm_obj);
++    OSAddAtomic(-1, &inuse_ptepages_count);
++}
++
++static void nb06_pmap_expand_shared(pmap_t map, vm_offset_t v)
++{
++    vm_page_t page = VM_PAGE_NULL;
++    vm_offset_t *tte;
++    uint32_t pa;
++
++    for (;;) {
++        PMAP_LOCK(map);
++        if (map->pm_l1_size < 0x1000)
++            panic("pmap_expand: this pmap has a really weird size: %d bytes", map->pm_l1_size);
++        pmap_expand_ttb(map, ((tte_offset(v)) & ~(PAGE_SIZE - 1)) + PAGE_SIZE);
++        tte = (vm_offset_t *) pmap_tte(map, v);
++        if ((*tte & ARM_PAGE_MASK_VALUE) == ARM_PAGE_SECTION)
++            panic("cannot expand current map into L1 sections");
++        if ((*tte & ARM_PAGE_MASK_VALUE) == ARM_PAGE_PAGE_TABLE) {
++            /* another thread expanded this 1 MB meanwhile */
++            PMAP_UNLOCK(map);
++            nb06_l2s_raced++;
++            break;
++        }
++        pa = nb06_sibling_l2_page(map, v);
++        if (pa) {
++            nb06_l2s_shared++;
++        } else if (page != VM_PAGE_NULL) {
++            pa = page->phys_page << PAGE_SHIFT;
++            page = VM_PAGE_NULL;
++            nb06_l2s_fresh++;
++        }
++        if (pa) {
++            pa += ((v >> L1SHIFT) & (NB06_L2_PER_PAGE - 1)) * L2_SIZE;
++            n31_clean_pt_range((void *)phys_to_virt(pa), L2_SIZE);
++            *tte = (pa & L1_PTE_ADDR_MASK) | L1_TYPE_PTE;
++            n31_clean_pt_range(tte, sizeof(*tte));
++            pmap_flush_tlbs(map, v, v + PAGE_SIZE);
++            PMAP_UNLOCK(map);
++            break;
++        }
++        PMAP_UNLOCK(map);
++        page = pmap_grab_page(map);     /* may block: no locks held */
++    }
++    if (page != VM_PAGE_NULL)
++        nb06_pmap_release_page(map, page);
++}
++#endif
++
+ void pmap_expand(pmap_t map, vm_offset_t v)
+ {
++#if defined(BOARD_CONFIG_S5L8740_N31)
++    if (map != kernel_pmap && nb06_l2share_enabled()) {
++        nb06_pmap_expand_shared(map, v);
++        return;
++    }
++#endif
+     vm_offset_t *tte = (vm_offset_t *) pmap_tte(map, v);
+     vm_page_t page = pmap_grab_page(map);
+     spl_t spl;
+@@ -4552,6 +4681,9 @@
+      * Anounce ourselves. We are nesting one pmap inside another.
+      */
+     kprintf("pmap_nest: %p[0x%08llx] => %p[0x%08llx], %d tte entries\n", subord, va_start, grand, nstart, size >> L1SHIFT);
++#if defined(BOARD_CONFIG_S5L8740_N31)
++    nb06_pmap_nest_seen = 1;    /* before any L1 entry is copied: see nb06_sibling_l2_page() */
++#endif
+ 
+     /*
+      * Sanity checks.

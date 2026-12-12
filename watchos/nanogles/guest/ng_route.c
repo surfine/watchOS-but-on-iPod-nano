@@ -85,6 +85,25 @@ static void lb_flush(void) {
 }
 static void lg(const char *a) { g_ln = 0; lb_s("[NGLR] "); lb_s(a); lb_flush(); }
 static void lgs(const char *a, const char *b) { g_ln = 0; lb_s("[NGLR] "); lb_s(a); lb_s(b); lb_flush(); }
+#ifdef NB05_PROF
+/* NB-05: per-program cost lines and the precompiled-cache counters (sw/ngsl_cache.c) */
+#include "ngsl_cache.h"
+static void nb05_dump(const char *why) {
+    extern int ngl_shprof_line(int i, char *b, int cap); char sb[200];
+    g_ln = 0; lb_s("[NGLR] nb05 "); lb_s(why);
+    ngsl_cache_stats cs = ngsl_cache_get_stats();
+    lb_s(" cache attached "); lb_d((long)cs.attached); lb_s(" reject "); lb_d((long)cs.reject_reason); lb_s(" entries "); lb_d((long)cs.entries);
+    lb_s(" hits "); lb_d((long)cs.hits); lb_s(" misses "); lb_d((long)cs.misses); lb_s(" bad "); lb_d((long)cs.bad_records); lb_s(" load_us "); lb_d((long)cs.load_us);
+    lb_s(" native "); lb_d((long)ngsl_aot_count); lb_flush();
+    char pb[200]; extern void ngl_perf_line(char *, int); ngl_perf_line(pb, sizeof pb); lgs("perf ", pb);
+    for (int i = 0; ngl_shprof_line(i, sb, sizeof sb); i++) lgs("shprof ", sb);
+#ifdef NB05_CACHECHECK
+    { extern int nb05_cc_n, nb05_cc_bad; extern char nb05_cc_msg[8][96];
+      g_ln = 0; lb_s("[NGLR] nb05 cachecheck compared "); lb_d(nb05_cc_n); lb_s(" differ "); lb_d(nb05_cc_bad); lb_flush();
+      for (int i = 0; i < nb05_cc_bad && i < 8; i++) lgs("nb05 cachecheck ", nb05_cc_msg[i]); }
+#endif
+}
+#endif
 static void lgd(const char *a, long v) { g_ln = 0; lb_s("[NGLR] "); lb_s(a); lb_d(v); lb_flush(); }
 static void lgx(const char *a, unsigned long v) { g_ln = 0; lb_s("[NGLR] "); lb_s(a); lb_x(v); lb_flush(); }
 static void ngl_log_sink(const char *m) { lg(m); }
@@ -263,6 +282,8 @@ static void (*p_CGDataProviderRelease)(void *);
 static void *g_rgb;
 static void (*p_dispatch_async_f)(void *, void *, void (*)(void *));
 static void *p_main_q;
+static int g_vidlog, g_novidfix;      /* probe word "vidlog": AVPlayerItem status/error for the Motion and Time-Lapse faces */
+static int g_wdlog;       /* probe word "wdlog": log what Carousel's transaction watchdog fires on (F-030) */
 static int g_audiotest;   /* probe word "audiotest": Carousel plays a generated 440 Hz tone (minimal sound test) */
 static void *(*p_malloc)(unsigned long);
 static int (*p_IOSurfaceLock)(void *, unsigned, unsigned *);
@@ -547,6 +568,9 @@ static signed char imp_present(id self, SEL _cmd, unsigned target) {
         long vk = 0, rk = rss_kb(&vk); lb_s(" rssKB "); lb_d(rk); lb_s(" vszKB "); lb_d(vk);
         lb_s(" main "); lb_d(p_pthread_main_np ? p_pthread_main_np() : -1); lb_flush();
     }
+#ifdef NB05_PROF
+    if ((d->presents % 240) == 0) nb05_dump("present");
+#endif
     memwarn_check();
     int main = p_pthread_main_np ? p_pthread_main_np() : 1;
     if (main || !p_dispatch_async_f || !p_main_q) {
@@ -1329,6 +1353,9 @@ static id hook_cleanFace(id self, SEL cmd, id face) {
         lb_s(" heapKB "); lb_d((long)(h0 >> 10)); lb_s("/"); lb_d((long)(h1 >> 10)); lb_s("/"); lb_d((long)(ngl_heap_bytes(NULL) >> 10));
         lb_flush();
         char pb[200]; ngl_perf_line(pb, sizeof pb); lgs("perf ", pb);
+#ifdef NB05_PROF
+        nb05_dump("snapflush");
+#endif
         if (g_rr_on) vas_line("snapflush");
         if (g_rr_on && n == 13) rr_dump("snapshot#13");
         if (g_rr_on && (n == 11 || n == 26)) ctx_census(n);
@@ -2078,6 +2105,9 @@ static int flag_on(void) {
             g_sg_k = K; g_sg_m = M; break;
         }
         g_audiotest = has_sub(b, "audiotest");
+        g_wdlog = has_sub(b, "wdlog");
+        g_vidlog = has_sub(b, "vidlog");
+        g_novidfix = has_sub(b, "novidfix");
         return (has_sub(b, "nglr") ? 1 : 0) | (has_sub(b, "img2x") ? 2 : 0) | (has_sub(b, "nosnap") ? 4 : 0) | (has_sub(b, "memwarn") ? 8 : 0) | (has_sub(b, "snapflush") ? 16 : 0) | (has_sub(b, "viewlife") ? 32 : 0) | (has_sub(b, "bbsw") ? 64 : 0) | (has_sub(b, "linklife") ? 128 : 0) | (has_sub(b, "noorblp") ? 256 : 0) | (has_sub(b, "nightlog") ? 512 : 0) | (has_sub(b, "snappool") ? 1024 : 0) | (has_sub(b, "ctxrr") ? 2048 : 0) | (has_sub(b, "commitdrain") ? 4096 : 0) | (has_sub(b, "drainvc") ? 8192 : 0) | (has_sub(b, "chglog") ? 16384 : 0) | (has_sub(b, "skprobe") ? 32768 : 0) | (has_sub(b, "scrlog") ? 65536 : 0) | (has_sub(b, "geolog") ? 131072 : 0) | (has_sub(b, "face45") ? 262144 : 0) | (has_sub(b, "f45card") ? 524288 : 0) | (has_sub(b, "sk2x") ? 1048576 : 0) | (has_sub(b, "uidump") ? 2097152 : 0) | (has_sub(b, "zss") ? 4194304 : 0) | (has_sub(b, "zeuslist") ? 8388608 : 0) | (has_sub(b, "hexpack") ? 16777216 : 0) | (has_sub(b, "zoomprobe") ? 33554432 : 0) | (has_sub(b, "svclog") ? 67108864 : 0) | (has_sub(b, "crownlog") ? 134217728 : 0) | (has_sub(b, "shdump") ? 268435456 : 0) | (has_sub(b, "aotcheck") ? 536870912 : 0) | (has_sub(b, "noaot") ? 1073741824 : 0);
     }
     return 0;
@@ -2155,7 +2185,7 @@ static void install_bbsw(void) {
 #define RS(var, name) var = (__typeof__(var))dlsym(RTLD_DEFAULT, name)
 
 
-/* orblp: long press in place of Force Touch, through Apple's own fallback (INTENT-LEDGER U37).
+/* orblp: long press in place of Force Touch, through Apple's own fallback.
  * PepperUICore 13V604 already has it: -[ORBTapGestureRecognizer touchesBegan:withEvent:] reads a
  * once-computed flag = !+[PUICApplication supportsOrb]; when set it runs
  * -_updateLongPressForTouchesBegan:event:, which drives the Orb progress from a 0.65 s timer
@@ -3003,6 +3033,23 @@ static void shdump_hook(int stage, const char *src) {
     g_ln = 0; lb_s("[NGLR] shdump "); lb_s(path + 33); lb_flush();
 }
 
+#ifdef NB05_TRACE
+/* NB-05 real-input trace sink: /private/var/mobile/Library/nb05/<phash>.trc, appended records
+ * { 'NBTR', nregs, rc, ns, rin[nregs], rout[nregs], samp[ns*11] } (little-endian, floats raw). */
+static void nb05_trace_hook(unsigned long long h, int nregs, const float *rin, const float *rout, int rc, int ns, const float *samp) {
+    char path[80] = "/private/var/mobile/Library/nb05/"; int k = 33;
+    for (int i = 15; i >= 0; i--) path[k++] = "0123456789abcdef"[(h >> (4 * i)) & 15];
+    path[k++] = '.'; path[k++] = 't'; path[k++] = 'r'; path[k++] = 'c'; path[k] = 0;
+    mkdir("/private/var/mobile/Library/nb05", 0755);
+    int fd = open(path, 0x0001 | 0x0200 | 0x0008, 0644);   /* O_WRONLY|O_CREAT|O_APPEND */
+    if (fd < 0) return;
+    int hd[4] = { 0x5254424e, nregs, rc, ns };
+    write(fd, hd, sizeof hd); write(fd, rin, 4ul * (unsigned)nregs); write(fd, rout, 4ul * (unsigned)nregs);
+    if (ns > 0) write(fd, samp, 44ul * (unsigned)ns);
+    fsync(fd); close(fd);
+}
+#endif
+
 static IMP g_lv_wheel_o;
 static void hook_lv_wheel(id self, SEL cmd, id ev) {
     static int n;
@@ -3160,6 +3207,268 @@ static void install_audiotest(void) {
     if (daf && dtime && q) { daf(dtime(0, 150000000000LL), q, NULL, audiotest_play); g_ln = 0; lb_s("[NGLR] audiotest armed (+150 s, global queue)"); lb_flush(); }
 }
 
+/* ---- wdlog (F-030): Carousel raises "Transaction watchdog fired" when NanoMusic opens.
+ * Log the transaction it fires on (its -description names the child transactions and what each
+ * still waits for), the handler's timeout and the workspace's argument, then run the original. */
+static IMP g_wd_fire_o, g_ws_fire_o;
+static void wd_logobj(const char *tag, id o) {
+    const char *d = o ? ud_str(MSG(id, id, SEL)(o, SELR("description"))) : "nil";
+    if (!d) d = "?";
+    for (int off = 0, part = 0; part < 40; part++) {
+        g_ln = 0; lb_s("[NGLR] wdlog "); lb_s(tag); lb_s(" | ");
+        while (d[off] && g_ln < 480) { char c = d[off++]; g_lb[g_ln++] = (c == '\n') ? ' ' : c; }
+        lb_flush();
+        if (!d[off]) break;
+    }
+}
+static void hook_wd_fire(id self, SEL cmd, id tx) {
+    extern unsigned long long mach_absolute_time(void);
+    g_ln = 0; lb_s("[NGLR] wdlog handler fired t_ms "); lb_d((long)(mach_absolute_time() / 24000ULL));
+    if (MSG(signed char, id, SEL, SEL)(self, SELR("respondsToSelector:"), SELR("watchdogTimeout"))) { double t = MSG(double, id, SEL)(self, SELR("watchdogTimeout")); lb_s(" timeout_ms "); lb_d((long)(t * 1000)); }
+    lb_s(" tx class "); { const char *(*cn)(const void *) = (const char *(*)(const void *))dlsym(RTLD_DEFAULT, "class_getName"); lb_s(tx && cn ? cn(p_objGetClass(tx)) : "nil"); } lb_flush();
+    wd_logobj("tx", tx);
+    if (tx && MSG(signed char, id, SEL, SEL)(tx, SELR("respondsToSelector:"), SELR("childTransactions"))) wd_logobj("children", MSG(id, id, SEL)(tx, SELR("childTransactions")));
+    ((void (*)(id, SEL, id))g_wd_fire_o)(self, cmd, tx);
+}
+static void hook_ws_fire(id self, SEL cmd, id arg) {
+    wd_logobj("workspace arg", arg);
+    ((void (*)(id, SEL, id))g_ws_fire_o)(self, cmd, arg);
+}
+/* ---- vidlog: why the Motion and Time-Lapse faces stay black.  Record every AVPlayerItem and
+ * AVPlayer Carousel creates; every 2 s log a changed item status, its error (with the underlying
+ * error) and error-log events, and each player's rate.  Read-only: nothing is changed. */
+enum { VL_MAX = 16 };
+static id vl_item[VL_MAX]; static long vl_st[VL_MAX]; static int vl_ni;
+static id vl_pl[VL_MAX]; static float vl_rate[VL_MAX]; static int vl_np;
+static IMP g_vl_iurl_o, g_vl_iasset_o, g_vl_pinit_o, g_vl_prep_o, g_vl_prate_o;
+static void vl_logobj(const char *pre, id o) {
+    const char *d = o ? ud_str(MSG(id, id, SEL)(o, SELR("description"))) : "(nil)";
+    int len = 0; while (d && d[len]) len++;
+    for (int off = 0; off < len || off == 0; off += 400) {
+        g_ln = 0; lb_s("[NGLR] vidlog "); lb_s(pre); lb_s(off ? "+ " : " ");
+        char buf[404]; int k = 0; for (; k < 400 && off + k < len; k++) buf[k] = d[off + k]; buf[k] = 0;
+        lb_s(buf); lb_flush();
+        if (!len) break;
+    }
+}
+static void vl_add_item(id it) {
+    if (!it || vl_ni >= VL_MAX) return;
+    for (int i = 0; i < vl_ni; i++) if (vl_item[i] == it) return;
+    MSG(id, id, SEL)(it, SELR("retain"));
+    vl_item[vl_ni] = it; vl_st[vl_ni] = -1; vl_ni++;
+    id as = MSG(id, id, SEL)(it, SELR("asset"));
+    id url = as && MSG(signed char, id, SEL, SEL)(as, SELR("respondsToSelector:"), SELR("URL")) ? MSG(id, id, SEL)(as, SELR("URL")) : 0;
+    g_ln = 0; lb_s("[NGLR] vidlog item #"); lb_d(vl_ni - 1); lb_s(" "); lb_s(url ? ud_str(MSG(id, id, SEL)(url, SELR("lastPathComponent"))) : "?"); lb_flush();
+}
+static void vl_add_player(id p) {
+    if (!p || vl_np >= VL_MAX) return;
+    for (int i = 0; i < vl_np; i++) if (vl_pl[i] == p) return;
+    MSG(id, id, SEL)(p, SELR("retain")); vl_pl[vl_np] = p; vl_rate[vl_np] = -1; vl_np++;
+}
+static id hook_vl_iurl(id self, SEL c, id url) { id r = ((id (*)(id, SEL, id))g_vl_iurl_o)(self, c, url); vl_add_item(r); return r; }
+static id hook_vl_iasset(id self, SEL c, id a) { id r = ((id (*)(id, SEL, id))g_vl_iasset_o)(self, c, a); vl_add_item(r); return r; }
+static id hook_vl_pinit(id self, SEL c, id it) { id r = ((id (*)(id, SEL, id))g_vl_pinit_o)(self, c, it); vl_add_player(r); vl_add_item(it); return r; }
+static void hook_vl_prep(id self, SEL c, id it) { vl_add_player(self); vl_add_item(it); ((void (*)(id, SEL, id))g_vl_prep_o)(self, c, it); }
+static void hook_vl_prate(id self, SEL c, float r) { vl_add_player(self); ((void (*)(id, SEL, float))g_vl_prate_o)(self, c, r); }
+static IMP g_vl_iassetk_o, g_vl_qins_o, g_vl_pvinit_o, g_vl_pvinit2_o;
+static id vl_pv[4]; static int vl_npv, vl_pvdumps;
+static id hook_vl_iassetk(id self, SEL c, id a, id k) { id r = ((id (*)(id, SEL, id, id))g_vl_iassetk_o)(self, c, a, k); vl_add_item(r); return r; }
+static void hook_vl_qins(id self, SEL c, id it, id after) { vl_add_player(self); vl_add_item(it); ((void (*)(id, SEL, id, id))g_vl_qins_o)(self, c, it, after); }
+static void vl_add_pv(id v) {
+    if (!v || vl_npv >= 4) return;
+    for (int i = 0; i < vl_npv; i++) if (vl_pv[i] == v) return;
+    MSG(id, id, SEL)(v, SELR("retain")); vl_pv[vl_npv++] = v;
+    g_ln = 0; lb_s("[NGLR] vidlog NTKVideoPlayerView #"); lb_d(vl_npv - 1); lb_s(" created"); lb_flush();
+}
+typedef struct { double x, y, w, h; } vl_rect64; typedef struct { float x, y, w, h; } vl_rect;
+static id hook_vl_pvinit(id self, SEL c, vl_rect f) { id r = ((id (*)(id, SEL, vl_rect))g_vl_pvinit_o)(self, c, f); vl_add_pv(r); return r; }
+static id hook_vl_pvinit2(id self, SEL c) { id r = ((id (*)(id, SEL))g_vl_pvinit2_o)(self, c); vl_add_pv(r); return r; }
+/* Every property of one object, by KVC; read-only. */
+static void vl_dump_props(const char *tag, id o) {
+    if (!o) return;
+    void **(*cpl)(void *, unsigned *) = (void **(*)(void *, unsigned *))dlsym(RTLD_DEFAULT, "class_copyPropertyList");
+    const char *(*pn)(void *) = (const char *(*)(void *))dlsym(RTLD_DEFAULT, "property_getName");
+    void *(*sup)(void *) = (void *(*)(void *))dlsym(RTLD_DEFAULT, "class_getSuperclass");
+    const char *(*cn)(void *) = (const char *(*)(void *))dlsym(RTLD_DEFAULT, "class_getName");
+    void *(*ogc)(id) = (void *(*)(id))dlsym(RTLD_DEFAULT, "object_getClass");
+    if (!cpl || !pn || !sup || !cn || !ogc) return;
+    for (void *k = ogc(o); k; k = sup(k)) {
+        const char *kn = cn(k); if (kn[0] == 'U' && kn[1] == 'I') break; if (kn[0] == 'N' && kn[1] == 'S') break;
+        unsigned cnt = 0; void **pl = cpl(k, &cnt);
+        for (unsigned i = 0; pl && i < cnt; i++) {
+            const char *n = pn(pl[i]);
+            id ns = (id)MSG(id, id, SEL, const char *)((id)p_getClass("NSString"), SELR("stringWithUTF8String:"), n);
+            id v = MSG(id, id, SEL, id)(o, SELR("valueForKey:"), ns);
+            char pre[96]; int q = 0; const char *t = tag; while (*t && q < 40) pre[q++] = *t++; pre[q++] = ' ';
+            t = kn; while (*t && q < 70) pre[q++] = *t++; pre[q++] = '.'; t = n; while (*t && q < 94) pre[q++] = *t++; pre[q] = 0;
+            vl_logobj(pre, v);
+        }
+    }
+}
+/* Call trace through the NTK video path: one line per call (first 40 of each), with argument or result. */
+#define VL_TR0(nm, sel) static IMP g_vt_##nm; static unsigned g_vc_##nm; \
+    static void hv_##nm(id self, SEL c) { if (g_vc_##nm++ < 40) { g_ln = 0; lb_s("[NGLR] vidlog call " sel " #"); lb_d(g_vc_##nm); lb_flush(); } ((void (*)(id, SEL))g_vt_##nm)(self, c); }
+#define VL_TRB(nm, sel) static IMP g_vt_##nm; static unsigned g_vc_##nm; \
+    static signed char hv_##nm(id self, SEL c) { signed char r = ((signed char (*)(id, SEL))g_vt_##nm)(self, c); if (g_vc_##nm++ < 40) { g_ln = 0; lb_s("[NGLR] vidlog call " sel " -> "); lb_d(r); lb_flush(); } return r; }
+#define VL_TR1(nm, sel) static IMP g_vt_##nm; static unsigned g_vc_##nm; \
+    static void hv_##nm(id self, SEL c, id a) { if (g_vc_##nm++ < 40) vl_logobj("call " sel, a); ((void (*)(id, SEL, id))g_vt_##nm)(self, c, a); }
+VL_TR1(load, "loadVideo:")
+VL_TR0(perf, "_performNextRequest") VL_TRB(ready, "_readyToPerformRequest") VL_TR0(reveal, "_revealPlayerView")
+VL_TRB(lrfd, "AVPlayerLayer isReadyForDisplay") VL_TR0(play, "play") VL_TR0(pplay, "_play") VL_TR0(prer, "_preroll") VL_TR0(hide, "_hidePlayerView")
+VL_TR0(flv, "_loadVideoForListing") VL_TR0(fplay, "_playVideo") VL_TR0(fupd, "_updatePaused") VL_TR0(ffroz, "_applyFrozen")
+VL_TR0(fqp, "_queuePreloadVideoTask") VL_TR0(fwake, "_handleScreenWake") VL_TR0(fnext, "_playNextVideo")
+static IMP g_vt_cpi; static unsigned g_vc_cpi;
+static id hv_cpi(id self, SEL c, id url) { id r = ((id (*)(id, SEL, id))g_vt_cpi)(self, c, url);
+    if (g_vc_cpi++ < 40) { vl_logobj("call _createPlayerItemForVideoURL:", url); vl_logobj("  -> item", r); } vl_add_item(r); return r; }
+static void vl_install_trace(void) {
+    Class pv = p_getClass("NTKVideoPlayerView"), fb = p_getClass("NTKAVListingFaceBaseView");
+#define VL_HOOK(k, nm, sel, ty) g_vt_##nm = k ? p_replace(k, SELR(sel), (IMP)hv_##nm, ty) : 0
+    VL_HOOK(pv, load, "loadVideo:", "v12@0:4@8"); VL_HOOK(pv, perf, "_performNextRequest", "v8@0:4");
+    VL_HOOK(pv, ready, "_readyToPerformRequest", "c8@0:4");
+    { Class pl = p_getClass("AVPlayerLayer"); if (pl) VL_HOOK(pl, lrfd, "isReadyForDisplay", "c8@0:4"); } VL_HOOK(pv, reveal, "_revealPlayerView", "v8@0:4");
+    VL_HOOK(pv, play, "play", "v8@0:4"); VL_HOOK(pv, pplay, "_play", "v8@0:4"); VL_HOOK(pv, prer, "_preroll", "v8@0:4");
+    VL_HOOK(pv, hide, "_hidePlayerView", "v8@0:4"); VL_HOOK(pv, cpi, "_createPlayerItemForVideoURL:", "@12@0:4@8");
+    VL_HOOK(fb, flv, "_loadVideoForListing", "v8@0:4"); VL_HOOK(fb, fplay, "_playVideo", "v8@0:4");
+    VL_HOOK(fb, fupd, "_updatePaused", "v8@0:4"); VL_HOOK(fb, ffroz, "_applyFrozen", "v8@0:4");
+    VL_HOOK(fb, fqp, "_queuePreloadVideoTask", "v8@0:4"); VL_HOOK(fb, fwake, "_handleScreenWake", "v8@0:4");
+    VL_HOOK(fb, fnext, "_playNextVideo", "v8@0:4");
+}
+static void vl_tick(void *ctx) {
+    if (vl_pvdumps < 3) {
+        static int ticks; if (vl_npv && (++ticks % 15) == 0) { vl_pvdumps++;
+            for (int i = 0; i < vl_npv; i++) { vl_dump_props("pv", vl_pv[i]);
+                id sv = MSG(id, id, SEL)(vl_pv[i], SELR("superview"));
+                for (int d = 0; sv && d < 4; d++, sv = MSG(id, id, SEL)(sv, SELR("superview"))) {
+                    const char *(*cn)(void *) = (const char *(*)(void *))dlsym(RTLD_DEFAULT, "class_getName");
+                    void *(*ogc)(id) = (void *(*)(id))dlsym(RTLD_DEFAULT, "object_getClass");
+                    const char *n = cn(ogc(sv)); if (n[0] == 'N' && n[1] == 'T' && n[2] == 'K') { vl_dump_props("face", sv); break; } } } } }
+    for (int i = 0; i < vl_ni; i++) {
+        long st = MSG(long, id, SEL)(vl_item[i], SELR("status"));
+        if (st != vl_st[i]) {
+            vl_st[i] = st;
+            g_ln = 0; lb_s("[NGLR] vidlog item #"); lb_d(i); lb_s(" status "); lb_d(st); lb_s(st == 1 ? " (ready)" : st == 2 ? " (FAILED)" : " (unknown)"); lb_flush();
+            id err = MSG(id, id, SEL)(vl_item[i], SELR("error"));
+            if (err) {
+                vl_logobj("error", err);
+                id ui = MSG(id, id, SEL)(err, SELR("userInfo"));
+                id under = ui ? MSG(id, id, SEL, id)(ui, SELR("objectForKey:"), (id)MSG(id, id, SEL, const char *)((id)p_getClass("NSString"), SELR("stringWithUTF8String:"), "NSUnderlyingError")) : 0;
+                if (under) vl_logobj("underlying", under);
+            }
+            id el = MSG(id, id, SEL)(vl_item[i], SELR("errorLog"));
+            id ev = el ? MSG(id, id, SEL)(el, SELR("events")) : 0;
+            long ne = ev ? MSG(long, id, SEL)(ev, SELR("count")) : 0;
+            for (long k = 0; k < ne && k < 4; k++) {
+                id e = MSG(id, id, SEL, long)(ev, SELR("objectAtIndex:"), k);
+                g_ln = 0; lb_s("[NGLR] vidlog errorlog "); lb_d(MSG(long, id, SEL)(e, SELR("errorStatusCode"))); lb_s(" ");
+                lb_s(ud_str(MSG(id, id, SEL)(e, SELR("errorDomain")))); lb_s(" "); lb_s(ud_str(MSG(id, id, SEL)(e, SELR("errorComment")))); lb_flush();
+            }
+        }
+    }
+    for (int i = 0; i < vl_np; i++) {
+        float r = MSG(float, id, SEL)(vl_pl[i], SELR("rate"));
+        if (r != vl_rate[i]) {
+            vl_rate[i] = r;
+            id cur = MSG(id, id, SEL)(vl_pl[i], SELR("currentItem"));
+            int idx = -1; for (int k = 0; k < vl_ni; k++) if (vl_item[k] == cur) idx = k;
+            g_ln = 0; lb_s("[NGLR] vidlog player #"); lb_d(i); lb_s(" rate*100 "); lb_d((long)(r * 100)); lb_s(" item #"); lb_d(idx); lb_flush();
+            id perr = MSG(id, id, SEL)(vl_pl[i], SELR("error"));
+            if (perr) vl_logobj("player error", perr);
+        }
+    }
+    void (*daf)(unsigned long long, void *, void *, void (*)(void *)) = (void (*)(unsigned long long, void *, void *, void (*)(void *)))dlsym(RTLD_DEFAULT, "dispatch_after_f");
+    unsigned long long (*dtime)(unsigned long long, long long) = (unsigned long long (*)(unsigned long long, long long))dlsym(RTLD_DEFAULT, "dispatch_time");
+    void *mq = dlsym(RTLD_DEFAULT, "_dispatch_main_q");
+    if (daf && dtime && mq) daf(dtime(0, 2000000000LL), mq, ctx, vl_tick);
+}
+/* D-022: ask VideoToolbox directly which codecs this image can decode (interposing does not see
+ * calls between dyld-cache images, so the VTDecompressionSessionCreate probe stays silent). */
+extern int CMVideoFormatDescriptionCreate(void *, unsigned, int, int, void *, void **);
+extern void VTDecompressionSessionInvalidate(void *);
+extern int VTDecompressionSessionCreate(void *, void *, void *, void *, const void *, void **);
+static void vt_dummy_cb(void *a, void *b, int st, unsigned fl, void *img, long long pts_v, int pts_s, unsigned pts_f, long long pts_e, long long d_v, int d_s, unsigned d_f, long long d_e) {}
+static void vt_try_codecs(void) {
+    static const unsigned cc[] = { 'avc1', 'h263', 'mp4v', 'jpeg', 'hvc1', 'apcn' };
+    for (unsigned i = 0; i < sizeof cc / sizeof cc[0]; i++) {
+        void *fd = 0, *ses = 0; struct { void *cb; void *ref; } cbr = { (void *)vt_dummy_cb, 0 };
+        int r1 = CMVideoFormatDescriptionCreate(0, cc[i], 272, 340, 0, &fd);
+        int r2 = fd ? VTDecompressionSessionCreate(0, fd, 0, 0, &cbr, &ses) : -1;
+        char c4[5] = { (char)(cc[i] >> 24), (char)(cc[i] >> 16), (char)(cc[i] >> 8), (char)cc[i], 0 };
+        g_ln = 0; lb_s("[NGLR] vidlog vt-try "); lb_s(c4); lb_s(" fmt="); lb_d(r1); lb_s(" session="); lb_d(r2); lb_flush();
+        if (ses) VTDecompressionSessionInvalidate(ses);   /* one-off test: the two objects leak */
+    }
+}
+static void install_vidlog(void) {
+    vt_try_codecs();
+    dlopen("/System/Library/Frameworks/AVFoundation.framework/AVFoundation", 1);
+    Class ic = p_getClass("AVPlayerItem"), pc = p_getClass("AVPlayer");
+    g_vl_iurl_o = ic ? p_replace(ic, SELR("initWithURL:"), (IMP)hook_vl_iurl, "@12@0:4@8") : 0;
+    g_vl_iasset_o = ic ? p_replace(ic, SELR("initWithAsset:"), (IMP)hook_vl_iasset, "@12@0:4@8") : 0;
+    g_vl_pinit_o = pc ? p_replace(pc, SELR("initWithPlayerItem:"), (IMP)hook_vl_pinit, "@12@0:4@8") : 0;
+    g_vl_prep_o = pc ? p_replace(pc, SELR("replaceCurrentItemWithPlayerItem:"), (IMP)hook_vl_prep, "v12@0:4@8") : 0;
+    g_vl_prate_o = pc ? p_replace(pc, SELR("setRate:"), (IMP)hook_vl_prate, "v12@0:4f8") : 0;
+    g_vl_iassetk_o = ic ? p_replace(ic, SELR("initWithAsset:automaticallyLoadedAssetKeys:"), (IMP)hook_vl_iassetk, "@16@0:4@8@12") : 0;
+    vl_install_trace();
+    Class qp = p_getClass("AVQueuePlayer");
+    g_vl_qins_o = qp ? p_replace(qp, SELR("insertItem:afterItem:"), (IMP)hook_vl_qins, "v16@0:4@8@12") : 0;
+    Class pv = p_getClass("NTKVideoPlayerView");
+    g_vl_pvinit_o = pv ? p_replace(pv, SELR("initWithFrame:"), (IMP)hook_vl_pvinit, "@24@0:4{CGRect={CGPoint=ff}{CGSize=ff}}8") : 0;
+    g_vl_pvinit2_o = pv ? p_replace(pv, SELR("init"), (IMP)hook_vl_pvinit2, "@8@0:4") : 0;
+    { void **(*cml)(void *, unsigned *) = (void **(*)(void *, unsigned *))dlsym(RTLD_DEFAULT, "class_copyMethodList");
+      const char *(*sn)(void *) = (const char *(*)(void *))dlsym(RTLD_DEFAULT, "sel_getName");
+      void *(*mn)(void *) = (void *(*)(void *))dlsym(RTLD_DEFAULT, "method_getName");
+      static const char *const cls[] = { "NTKVideoPlayerView", "NTKAVListingFaceBaseView", "NTKVideoFaceView", "NTKVideoListing", "NTKVideoListingFactory", "NTKTimelapseListingFactory" };
+      for (unsigned c = 0; cml && c < sizeof cls / sizeof cls[0]; c++) {
+          void *k = p_getClass(cls[c]); unsigned cnt = 0; void **ml = k ? cml(k, &cnt) : 0;
+          g_ln = 0; lb_s("[NGLR] vidlog methods "); lb_s(cls[c]); lb_s(k ? ":" : ": (no class)");
+          for (unsigned i = 0; ml && i < cnt; i++) { lb_s(" "); lb_s(sn(mn(ml[i]))); if (g_ln > 400) { lb_flush(); g_ln = 0; lb_s("[NGLR] vidlog methods+"); } }
+          lb_flush(); } }
+    g_ln = 0; lb_s("[NGLR] vidlog installed item "); lb_d(g_vl_iurl_o != 0); lb_d(g_vl_iasset_o != 0); lb_s(" player "); lb_d(g_vl_pinit_o != 0); lb_d(g_vl_prep_o != 0); lb_d(g_vl_prate_o != 0); lb_flush();
+    vl_tick(0);
+}
+
+/* ---- vidfix (default; "novidfix" turns it off): D-020.  The Motion and Time-Lapse faces stayed
+ * black because -[NTKVideo videoURL] returned nil.  It appends "-compact" only when
+ * NTKDeviceIsCompact() (= -[UIDevice puic_deviceVariant] == 0), and on this 240x432 screen
+ * PepperUICore reports 1 (42 mm, F-024), which we keep for layout.  This Watch1,1 (38 mm) image
+ * ships only the -compact videos (250 of 250 in NanoTimeKitAssets.bundle), so the 42 mm name finds
+ * nothing.  When the original finds nothing, repeat its own lookup with the 38 mm name, in the
+ * same bundle, .m4v then .mov.  Nothing is invented: a URL comes back only if the file exists. */
+static IMP g_vf_url_o;
+static unsigned g_vf_n;
+static id vf_str(const char *c) { return (id)MSG(id, id, SEL, const char *)((id)p_getClass("NSString"), SELR("stringWithUTF8String:"), c); }
+static id hook_vf_url(id self, SEL c) {
+    id r = ((id (*)(id, SEL))g_vf_url_o)(self, c);
+    if (r) return r;
+    id name = MSG(id, id, SEL, id)(self, SELR("valueForKey:"), vf_str("name"));
+    id bun = MSG(id, id, SEL, id)(self, SELR("valueForKey:"), vf_str("bundle"));
+    if (!name || !bun) return r;
+    /* Motion names carry no size; Time-Lapse names end in -regular (42 mm) where the 38 mm
+     * file ends in -compact (timelapse-MackLake-019-regular -> ...-019-compact.mov). */
+    id cn;
+    if (MSG(signed char, id, SEL, id)(name, SELR("hasSuffix:"), vf_str("-compact"))) cn = name;
+    else if (MSG(signed char, id, SEL, id)(name, SELR("hasSuffix:"), vf_str("-regular")))
+        cn = MSG(id, id, SEL, id)(MSG(id, id, SEL, long)(name, SELR("substringToIndex:"), MSG(long, id, SEL)(name, SELR("length")) - 8),
+                                  SELR("stringByAppendingString:"), vf_str("-compact"));
+    else cn = MSG(id, id, SEL, id)(name, SELR("stringByAppendingString:"), vf_str("-compact"));
+    static const char *const ext[] = { "m4v", "mov" };
+    for (int i = 0; i < 2 && !r; i++)
+        r = MSG(id, id, SEL, id, id)(bun, SELR("URLForResource:withExtension:"), cn, vf_str(ext[i]));
+    if (g_vf_n++ < 12) { g_ln = 0; lb_s("[NGLR] vidfix "); lb_s(ud_str(cn)); lb_s(r ? " -> found" : " -> not in bundle"); lb_flush(); }
+    return r;
+}
+static void install_vidfix(void) {
+    Class v = p_getClass("NTKVideo");
+    g_vf_url_o = v ? p_replace(v, SELR("videoURL"), (IMP)hook_vf_url, "@8@0:4") : 0;
+    if (v) lg(g_vf_url_o ? "vidfix armed (-[NTKVideo videoURL] falls back to the 38 mm -compact asset)" : "vidfix: videoURL not found");
+}
+
+static void install_wdlog(void) {
+    Class h = p_getClass("IOSSHLTransactionWatchdogHandler"), w = p_getClass("IOSSHLWorkspace");
+    g_wd_fire_o = h ? p_replace(h, SELR("watchdogFiredForTransaction:"), (IMP)hook_wd_fire, "v12@0:4@8") : 0;
+    g_ws_fire_o = w ? p_replace(w, SELR("watchdogFired:"), (IMP)hook_ws_fire, "v12@0:4@8") : 0;
+    g_ln = 0; lb_s("[NGLR] wdlog installed handler "); lb_d(g_wd_fire_o != 0); lb_s(" workspace "); lb_d(g_ws_fire_o != 0); lb_flush();
+}
+
 static void install_crownlog(void) {
     dlopen("/System/Library/PrivateFrameworks/PepperUICore.framework/PepperUICore", 1);
     Class c = p_getClass("PUICCrownInputSequencer");
@@ -3221,9 +3530,44 @@ static void *sv_xpc(const char *name, void *q, unsigned long long fl) {
     void *r = xpc_connection_create_mach_service(name, q, fl); sv_note("xpc", name, r ? 0 : -1); return r; }
 static int sv_bs(sv_port bp, const char *name, sv_port *sp) {
     int r = bootstrap_look_up(bp, name, sp); sv_note("bootstrap", name, r); return r; }
+/* F-031: with assetsd up, launchd and Carousel spin together.  Count XPC sends per connection name
+ * (first 2 of each, then every 128th) to see which connection the app hammers. */
+extern void xpc_connection_send_message(void *, void *);
+extern void xpc_connection_send_message_with_reply(void *, void *, void *, void *);
+extern void *xpc_connection_send_message_with_reply_sync(void *, void *);
+extern const char *xpc_connection_get_name(void *);
+extern void xpc_connection_cancel(void *);
+static struct { char buf[64]; unsigned cnt; } g_sx[48]; static int g_nsx;
+static void sx_note(const char *via, void *c) {
+    if (!g_svclog || !c) return;
+    const char *name = xpc_connection_get_name(c); if (!name) name = "(anon)";
+    int i; for (i = 0; i < g_nsx; i++) if (strcmp(g_sx[i].buf, name) == 0) break;
+    if (i == g_nsx) { if (g_nsx >= 48) return; strncpy(g_sx[i].buf, name, 63); g_nsx++; }
+    unsigned n = ++g_sx[i].cnt;
+    if (n > 2 && (n & 127)) return;
+    g_ln = 0; lb_s("[NGLR] svclog "); lb_s(via); lb_s(" "); lb_s(name); lb_s(" #"); lb_d((long)n); lb_flush();
+}
+static void sx_send(void *c, void *m) { sx_note("send", c); xpc_connection_send_message(c, m); }
+static void sx_sendr(void *c, void *m, void *q, void *h) { sx_note("sendr", c); xpc_connection_send_message_with_reply(c, m, q, h); }
+static void *sx_sends(void *c, void *m) { sx_note("sends", c); return xpc_connection_send_message_with_reply_sync(c, m); }
+static void sx_cancel(void *c) { sx_note("cancel", c); xpc_connection_cancel(c); }
+/* vidlog: does VideoToolbox find a decoder for the face video (D-022)? */
+extern int VTDecompressionSessionCreate(void *, void *, void *, void *, const void *, void **);
+extern unsigned CMFormatDescriptionGetMediaSubType(void *);
+static int vt_create(void *a, void *fd, void *spec, void *attr, const void *cb, void **out) {
+    int r = VTDecompressionSessionCreate(a, fd, spec, attr, cb, out);
+    if (g_vidlog) { unsigned t = fd ? CMFormatDescriptionGetMediaSubType(fd) : 0; char cc[5] = { (char)(t >> 24), (char)(t >> 16), (char)(t >> 8), (char)t, 0 };
+        g_ln = 0; lb_s("[NGLR] vidlog VTDecompressionSessionCreate "); lb_s(cc); lb_s(" -> "); lb_d(r); lb_flush(); }
+    return r;
+}
 __attribute__((used, section("__DATA,__interpose"))) static const struct { const void *rep, *orig; } g_sv_interpose[] = {
+    { (const void *)vt_create, (const void *)VTDecompressionSessionCreate },
     { (const void *)sv_xpc, (const void *)xpc_connection_create_mach_service },
     { (const void *)sv_bs,  (const void *)bootstrap_look_up },
+    { (const void *)sx_send,   (const void *)xpc_connection_send_message },
+    { (const void *)sx_sendr,  (const void *)xpc_connection_send_message_with_reply },
+    { (const void *)sx_sends,  (const void *)xpc_connection_send_message_with_reply_sync },
+    { (const void *)sx_cancel, (const void *)xpc_connection_cancel },
 };
 /* ---- zoomprobe (flag 33554432): F-027.  The honeycomb stays frozen half-way through the
  * face -> icons zoom.  CSLIconFieldZoomAnimator is a spring stepped by a display link; log each
@@ -3427,7 +3771,13 @@ __attribute__((constructor)) static void ng_route_init(void) {
     if (flags & 33554432) install_zoomprobe();
     if (flags & 134217728) install_crownlog();
     if (g_audiotest) install_audiotest();
+    if (g_wdlog) install_wdlog();
+    if ((flags & 1) && !g_novidfix) install_vidfix();
+    if (g_vidlog) install_vidlog();
     if (flags & 268435456) ngsl_compile_hook = shdump_hook;
+#ifdef NB05_TRACE
+    { extern void (*ngl_fs_trace_hook)(unsigned long long, int, const float *, const float *, int, int, const float *); ngl_fs_trace_hook = nb05_trace_hook; }
+#endif
     if (flags & 1073741824) ngsl_aot_disable = 1;
     if (flags & 536870912) { ngsl_aot_check = 20000; ngsl_aot_report = aot_report; }
     { g_ln = 0; lb_s("[NGLR] shader AOT programs "); lb_d(ngsl_aot_count); lb_s(ngsl_aot_disable ? " (disabled)" : ""); lb_flush(); }

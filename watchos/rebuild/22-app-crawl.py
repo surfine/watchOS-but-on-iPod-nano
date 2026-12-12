@@ -12,7 +12,7 @@ What it does:
     (the PNG frames are deleted after a good encode: the Mac disk is small);
   * presses the crown to reach the honeycomb, taps each app icon in turn, and inside each app walks
     the element tree depth-first (tap, wait for a new stable screen, screenshot, go back);
-  * long-presses each new screen once (the Force Touch stand-in, INTENT-LEDGER U37) to reach menus;
+  * long-presses each new screen once (the Force Touch stand-in) to reach menus;
   * never taps an element whose label looks destructive (reset, erase, unpair, delete, ...);
   * on a crash (EXC_BAD_ACCESS / "crash bt" in the log) it saves the last screens, notes the step,
     and goes on with the next app: every crash is a finding for FAILURES.md, not a stop.
@@ -88,7 +88,7 @@ class Emu:
             elif kind == "e" and pid in self.cur:
                 head, _, text = rest.partition(" |")
                 f = head.split()
-                if len(f) >= 6:
+                if len(f) >= 6 and all(v.lstrip("-").isdigit() for v in f[1:5]):   # c9: kernel output can land mid-line
                     self.cur[pid]["els"].append({"x": int(f[1]), "y": int(f[2]), "w": int(f[3]), "h": int(f[4]),
                                                  "cls": f[5], "text": text.strip()})
             elif kind == "scroll" and pid in self.cur:
@@ -387,14 +387,37 @@ def main():
                 note("lost", app=app, path=path, after=text)
                 return                                       # could not get back: leave this branch
 
+    launched_any = False
     for bid, name in wanted:
         hc = to_honeycomb()
+        if launched_any:
+            # c12: back from an app, Carousel keeps the honeycomb centred on that app and the
+            # lattice no longer starts at the clock.  Crown to the face and back, as on the watch:
+            # the honeycomb then opens centred on the clock again.
+            emu.crown(); time.sleep(30)
+            hc = to_honeycomb()
+        launched_any = True
         icons = [e for e in (hc or {"els": []})["els"] if "IconView" in e["cls"] and e["w"] > 40
                  and (e["text"] == bid or name.lower() == e["text"].lower())]
         if not icons and bid in emu.hexpos:
-            q, r = emu.hexpos[bid]   # honeycomb at rest, clock centred at (120, 216): 42 pt across, 37 pt down
-            cx, cy0 = int(120 + 42 * (q + r / 2.0)), int(216 + 37 * r)
-            icons = [{"x": cx - 30, "y": cy0 - 30, "w": 60, "h": 60, "cls": "hexpos", "text": bid}]
+            # The icon views carry no bundle id.  Place the app's hex cell on the lattice fitted to
+            # 240x432 (N31_WARPFIT, c9: 73 pt across, 64 pt down, clock at 120,215), then take the
+            # nearest icon the uidump saw: the fisheye pulls outer cells inwards, so snap, don't trust.
+            q, r = emu.hexpos[bid]
+            els = (hc or {"els": []})["els"]
+            # c11: after an app returns, Carousel re-centres the honeycomb on that app, so anchor the
+            # lattice on where the clock icon is now, not on the screen centre.
+            clk = [e for e in els if "IconView" in e["cls"] and e["text"] == "Clock"]
+            ox, oy = (clk[0]["x"] + clk[0]["w"] / 2.0, clk[0]["y"] + clk[0]["h"] / 2.0) if clk else (120, 215)
+            cx, cy0 = ox + 73 * (q + r / 2.0), oy + 64 * r
+            vis = [e for e in els if "IconView" in e["cls"] and e["w"] > 30 and e["text"] != "Clock"
+                   and (e["x"] + e["w"] / 2.0 - cx) ** 2 + (e["y"] + e["h"] / 2.0 - cy0) ** 2 < 40 ** 2]
+            if vis:
+                e = min(vis, key=lambda e: (e["x"] + e["w"] / 2.0 - cx) ** 2 + (e["y"] + e["h"] / 2.0 - cy0) ** 2)
+                icons = [dict(e, cls="hexsnap", text=bid)]
+            else:
+                icons = [{"x": int(cx) - 30, "y": int(cy0) - 30, "w": 60, "h": 60, "cls": "hexpos", "text": bid}]
+            note("iconpick", app=bid, hex=[q, r], at=[icons[0]["x"] + icons[0]["w"] // 2, icons[0]["y"] + icons[0]["h"] // 2])
         if not icons:
             note("noicon", app=bid, label=name)
             continue
@@ -402,7 +425,7 @@ def main():
         n0 = len(emu.crashes)
         before = time.time()
         emu.tap(ic["x"] + ic["w"] // 2, ic["y"] + ic["h"] // 2)
-        s = emu.wait_screen(bid, after=before, timeout=60, settle=2.0)
+        s = emu.wait_screen(bid, after=before, timeout=150, settle=2.0)   # c11: Settings needed >60 s with 4 emulators up
         if crashed_since(n0) or not s:
             shot("%s-launch-%s" % (name, "CRASH" if crashed_since(n0) else "noscreen"))
             note("launchfail", app=bid, crash=crashed_since(n0))

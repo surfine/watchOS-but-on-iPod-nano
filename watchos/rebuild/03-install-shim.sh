@@ -194,6 +194,13 @@ fi
 # /var/mobile/Media/n31_import; at launch NanoCalendar (through libn31ui_nglr) imports each with
 # EventKit's importICSData:intoCalendar:options: into a local calendar "iPod" and renames it
 # *.ics.imported.  src/watchos/tools/cal_export.swift writes such a file from the Mac Calendar app.
+# N31_OVERLAY: a directory tree copied over the clone (e.g. Mac-side transcoded face videos, D-022).
+if [ -n "${N31_OVERLAY:-}" ] && [ -d "$N31_OVERLAY" ]; then
+    (cd "$N31_OVERLAY" && find . -type f) | while read -r f; do
+        mkdir -p "$MNT/$(dirname "$f")"; cp "$N31_OVERLAY/$f" "$MNT/$f"; chmod 644 "$MNT/$f"
+    done
+    echo "== overlay: $(cd "$N31_OVERLAY" && find . -type f | wc -l | tr -d ' ') files from $N31_OVERLAY"
+fi
 if [ -n "${N31_ICS:-}" ]; then
     idir="$MNT/private/var/mobile/Media/n31_import"
     mkdir -p "$idir"

@@ -1,0 +1,99 @@
+--- a/xnu/bsd/dev/arm/unix_syscalls.c
++++ b/xnu/bsd/dev/arm/unix_syscalls.c
+@@ -813,6 +813,15 @@
+          * Log what launchd asks for, so P1b can be built from measured calls. */
+         unsigned int first = shift_args ? 1 : 0;
+         static unsigned int n31_msc_logged;
++        uint32_t n31_cmd = state->r[first];
++        /* MEMORYSTATUS_CMD_SET_PRIORITY_PROPERTIES (2): record the band assertiond gives an app,
++         * so jetsam knows which apps are in the background (patches/0027, c12 hang). */
++        if (n31_cmd == 2u && state->r[first + 3] && state->r[first + 4] >= 4u) {
++            extern void n31_js_set_band(int pid, int band, int setter_pid, const char *setter);
++            int32_t band = 0;
++            if (copyin((user_addr_t)state->r[first + 3], &band, sizeof(band)) == 0)
++                n31_js_set_band((int)state->r[first + 1], band, p->p_pid, p->p_comm);
++        }
+         if (n31_msc_logged < 200u) {
+             int32_t prio = 0;
+             uint32_t cmd = state->r[first];
+--- a/xnu/bsd/kern/kern_memorystatus.c
++++ b/xnu/bsd/kern/kern_memorystatus.c
+@@ -2039,7 +2039,7 @@
+ #define N31_JS_BAND_KEEP	10	/* JETSAM_PRIORITY_FOREGROUND and above are never killed */
+ #define N31_JS_TRIGGER_TICKS	4	/* 2 s of exhausted memory before a kill */
+ #define N31_JS_COOLDOWN_TICKS	8	/* 4 s to see the effect of a kill */
+-static struct { int pid; int band; int limit_mb; } n31_js_tab[N31_JS_MAX];
++static struct { int pid; int band; int limit_mb; int managed; } n31_js_tab[N31_JS_MAX];
+ static uint32_t n31_js_kills;
+ /* Recently killed names: launchd respawns KeepAlive / on-demand daemons at once (nglr48 killed
+  * lsd 3 times in 20 s), so a name killed in the last 60 s is skipped.  Same idea as lmkd not
+@@ -2084,6 +2084,55 @@
+ 	n31_js_tab[slot].pid = pid;
+ 	n31_js_tab[slot].band = band;
+ 	n31_js_tab[slot].limit_mb = limit_mb;
++	n31_js_tab[slot].managed = 0;
++}
++
++/*
++ * memorystatus_control SET_PRIORITY_PROPERTIES (patches/0027).  assertiond moves an app between
++ * FOREGROUND (10) and BACKGROUND/IDLE (3/0) as it comes and goes; until now that call was a no-op,
++ * every app stayed at its spawn band, and with no daemon clean enough to kill, jetsam found
++ * nothing while suspended apps filled the compressor (c12: free=99 for 15 minutes).  Record the
++ * band, and mark the process as managed by assertiond: like iOS, such an app may be killed once
++ * it is below FOREGROUND, whatever its dirty state.
++ */
++void
++n31_js_set_band(int pid, int band, int setter_pid, const char *setter)
++{
++	int i, slot = -1;
++	static unsigned logged;
++
++	if (pid <= 1)
++		return;
++	for (i = 0; i < N31_JS_MAX; i++) {
++		if (n31_js_tab[i].pid == pid) { slot = i; break; }
++		if (slot < 0 && n31_js_tab[i].pid == 0) slot = i;
++	}
++	if (slot < 0) {
++		for (i = 0; i < N31_JS_MAX; i++) {
++			proc_t q = proc_find(n31_js_tab[i].pid);
++			if (q == PROC_NULL) { slot = i; break; }
++			proc_rele(q);
++		}
++	}
++	if (slot < 0)
++		return;
++	if (n31_js_tab[slot].pid != pid) { n31_js_tab[slot].pid = pid; n31_js_tab[slot].limit_mb = -1; }
++	n31_js_tab[slot].band = band;
++	if (setter_pid != 1)
++		n31_js_tab[slot].managed = 1;
++	if (logged++ < 64u)
++		printf("[N31-JB] pid %d band %d by %s(%d)%s\n", pid, band, setter, setter_pid,
++		    n31_js_tab[slot].managed ? " managed" : "");
++}
++
++static int
++n31_js_managed(int pid)
++{
++	int i;
++	for (i = 0; i < N31_JS_MAX; i++)
++		if (n31_js_tab[i].pid == pid)
++			return n31_js_tab[i].managed;
++	return 0;
+ }
+ 
+ static int
+@@ -2165,9 +2214,10 @@
+ 	/* launchd gives every daemon band 3, so the band does not say what is expendable
+ 	 * (nglr49).  As on iOS, only a process that opted in to idle exit through dirty
+ 	 * tracking and is clean now may be killed: launchd relaunches it on demand. */
+-	if ((p->p_dirty & (P_DIRTY_TRACK | P_DIRTY_ALLOW_IDLE_EXIT)) != (P_DIRTY_TRACK | P_DIRTY_ALLOW_IDLE_EXIT) ||
+-	    (p->p_dirty & (P_DIRTY | P_DIRTY_SHUTDOWN)))
+-		return PROC_RETURNED;
++	if (!n31_js_managed(p->p_pid) &&
++	    ((p->p_dirty & (P_DIRTY_TRACK | P_DIRTY_ALLOW_IDLE_EXIT)) != (P_DIRTY_TRACK | P_DIRTY_ALLOW_IDLE_EXIT) ||
++	    (p->p_dirty & (P_DIRTY | P_DIRTY_SHUTDOWN))))
++		return PROC_RETURNED;	/* 0027: a background app assertiond manages is killable as is */
+ 	pages = memorystatus_task_page_count(p->task);
+ 	if (best->pid == 0 || band < best->band || (band == best->band && pages > best->pages)) {
+ 		best->pid = p->p_pid;

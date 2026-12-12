@@ -63,6 +63,7 @@ typedef struct ngsl_shader {
     int entry;                 /* first instruction the fast loop runs (JMP chain at 0 resolved) */
     uint64_t phash;            /* ngsl_program_hash() of the final code, 0 if not specialized */
     int (*aot)(float *R, const struct ngsl_env *env);   /* Mac-built native code, or NULL */
+    int borrowed;              /* code/xop/init/vars/log point into a read-only NGSB blob (ngsl_cache.c) */
 } ngsl_shader;
 
 /* Texture sampling callback, supplied by the GL layer. kind: 0 = 2D (coord s,t),

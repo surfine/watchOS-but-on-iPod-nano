@@ -58,8 +58,8 @@ All 14 faces in the face library come from one start of watchOS 2.2.2 (13V604). 
 | Utility | <img src="watchos/screenshots/watchos222/face-01-utility.png" width="120" alt="Utility"> | Full screen |
 | Modular | <img src="watchos/screenshots/watchos222/face-02-modular.png" width="120" alt="Modular"> | Full screen |
 | Simple | <img src="watchos/screenshots/watchos222/face-03-simple.png" width="120" alt="Simple"> | Full screen |
-| Motion | <img src="watchos/screenshots/watchos222/face-04-motion.png" width="120" alt="Motion"> | Time shows; the moving picture does not play yet |
-| Time-Lapse | <img src="watchos/screenshots/watchos222/face-05-timelapse-switcher.png" width="120" alt="Time-Lapse"> | Face switcher only; the video does not play yet |
+| Motion | <img src="watchos/screenshots/watchos222/face-04-motion.png" width="120" alt="Motion"> | Time shows; the video does not play, because this build has no H.264 decoder |
+| Time-Lapse | <img src="watchos/screenshots/watchos222/face-05-timelapse-switcher.png" width="120" alt="Time-Lapse"> | Face switcher only; the video does not play, for the same reason |
 | Astronomy | <img src="watchos/screenshots/watchos222/face-06-astronomy.png" width="120" alt="Astronomy"> | Full screen |
 | Color | <img src="watchos/screenshots/watchos222/face-07-color.png" width="120" alt="Color"> | Full screen |
 | Photo Album and Photos | <img src="watchos/screenshots/watchos222/face-08-09-photos-empty.png" width="120" alt="Photo Album and Photos"> | Empty state: no photos can be added without an iPhone yet |
@@ -78,9 +78,12 @@ All 14 faces in the face library come from one start of watchOS 2.2.2 (13V604). 
   <img src="watchos/screenshots/watchos222/app-settings-reduce-motion.png" width="120" alt="Settings › Reduce Motion">
   <img src="watchos/screenshots/watchos222/app-settings-nightstand.png" width="120" alt="Settings › Nightstand Mode">
   <img src="watchos/screenshots/watchos222/app-music.png" width="120" alt="Music">
+  <img src="watchos/screenshots/watchos222/app-worldclock.png" width="120" alt="World Clock">
+  <img src="watchos/screenshots/watchos222/app-calendar.png" width="120" alt="Calendar">
+  <img src="watchos/screenshots/watchos222/app-photos.png" width="120" alt="Photos">
 </p>
 
-App Grid, Settings, General, Reduce Motion, Nightstand Mode and Music, from other starts of the same build. The songs in Music were synced from a Mac, with no iPhone involved. Not captured yet on this build: Stopwatch, Alarm, Timer, World Clock, Calendar, Activity, Photos, and the screens inside Music. The 2.2.1 Stopwatch and Alarm below show what two of them look like.
+App Grid, Settings, General, Reduce Motion, Nightstand Mode, Music, World Clock, Calendar and Photos, from several starts of the same build. The songs in Music were synced from a Mac, with no iPhone involved. World Clock, Calendar and Photos open on their own empty screens, because nothing has been synced to them yet. Timer, Alarm and Activity did not reach their first screen in the emulator; see Not done yet. The 2.2.1 Stopwatch and Alarm below show what two of them look like.
 
 Sound cannot be screenshotted, so it was measured. On watchOS 2.2.2 in NanoEmu, the system audio player played a 440 Hz WAV and a 660 Hz AAC file to the headphone route. The emulator's audio output recorded tones measured at about 440 Hz and 665 Hz, at the levels in the files.
 
@@ -197,9 +200,9 @@ Each item below is a place to help. You do not need an iPod: NanoEmu runs every 
 - Long press opens the face switcher. Force Touch menus inside apps, such as Add Alarm, are not checked yet.
 - The first time the Music app opens, it can take longer than watchOS allows, and then it closes. Playing a song from the Music app is not checked yet.
 - The Photos and Photo Album faces stay on their empty state. Without an iPhone, there is no way yet to add photos.
-- The Motion and Time-Lapse faces do not play their video yet.
+- The Motion and Time-Lapse faces do not play their video. Their clips are H.264, and this build of watchOS has no H.264 decoder for the nano; it can decode H.263 and Photo-JPEG. Converting the clips on the Mac is the next step.
 - The dark screen at startup lasts minutes, and frame rate and touch response are not measured yet.
-- A few apps close right after they open.
+- Timer, Alarm and Activity do not reach their first screen in the emulator: watchOS stops waiting after 60 seconds and restarts the watch face.
 - Apps that need an iPhone, such as Messages, Mail and Maps, do not work.
 - watchOS 3.0 and 4.3.2 do not reach their interface.
 - Lightning headphones are not supported; use the 3.5 mm jack. Supporting them needs USB Audio Class.

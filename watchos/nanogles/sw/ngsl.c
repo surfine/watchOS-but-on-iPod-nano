@@ -6,6 +6,11 @@
  * (GLSL ES forbids recursion) and are called with CALL/RET.
  */
 #include "ngsl.h"
+#include "ngsl_cache.h"
+/* No FMA contraction: armv7k code generation never fuses a*b+c here, arm64 (the Mac host tests)
+ * does by default. Off everywhere, the Mac computes the guest's bits, and native shader code built
+ * with the same pragma (tools/ngsl_native.c) matches the interpreter on every target. NB-05. */
+#pragma clang fp contract(off)
 
 #include <math.h>
 #include <stdlib.h>
@@ -1671,8 +1676,47 @@ static void ngsl_peephole(ngsl_shader *s);
 static int getenv_nopeep(void) { return 0; }
 void (*ngsl_compile_hook)(int stage, const char *src);
 
+#ifdef NB05_CACHECHECK
+/* NB-05 diagnostic: compare a blob-loaded shader with the same source compiled on this device. */
+int nb05_cc_n, nb05_cc_bad; char nb05_cc_msg[8][96];
+static void nb05_cachecheck(const ngsl_shader *a, const ngsl_shader *b) {
+    nb05_cc_n++;
+    const char *w = 0; int at = -1;
+    if (!b || !b->ok) w = "refcompile";
+    else if (a->ncode != b->ncode) w = "ncode"; else if (a->nregs != b->nregs) w = "nregs";
+    else if (a->entry != b->entry) w = "entry"; else if (a->phash != b->phash) w = "phash";
+    else if (a->nattribs != b->nattribs || a->nuniforms != b->nuniforms || a->nvaryings != b->nvaryings) w = "nvars";
+    else if (a->pos_off != b->pos_off || a->psize_off != b->psize_off || a->fragcolor_off != b->fragcolor_off || a->fragdata_off != b->fragdata_off
+          || a->fragcoord_off != b->fragcoord_off || a->frontfacing_off != b->frontfacing_off || a->pointcoord_off != b->pointcoord_off) w = "builtins";
+    else if (a->writes_fragdata != b->writes_fragdata || a->uses_discard != b->uses_discard) w = "flags";
+    else if (memcmp(a->code, b->code, sizeof(ngsl_ins) * (size_t)a->ncode)) { w = "code"; for (at = 0; memcmp(&a->code[at], &b->code[at], sizeof(ngsl_ins)); at++) ; }
+    else if (memcmp(a->xop, b->xop, (size_t)a->ncode)) w = "xop";
+    else if (memcmp(a->init, b->init, 4 * (size_t)a->nregs)) { w = "init"; for (at = 0; memcmp(&a->init[at], &b->init[at], 4); at++) ; }
+    else if (memcmp(a->attribs, b->attribs, sizeof(ngsl_var) * (size_t)a->nattribs)) w = "attribs";
+    else if (memcmp(a->uniforms, b->uniforms, sizeof(ngsl_var) * (size_t)a->nuniforms)) w = "uniforms";
+    else if (memcmp(a->varyings, b->varyings, sizeof(ngsl_var) * (size_t)a->nvaryings)) w = "varyings";
+    if (!w) return;
+    if (nb05_cc_bad < 8) {
+        char *m = nb05_cc_msg[nb05_cc_bad]; int k = 0; const char *hx = "0123456789abcdef";
+        for (int i = 60; i >= 0; i -= 4) m[k++] = hx[(b ? b->phash : a->phash) >> i & 15];
+        m[k++] = ' '; m[k++] = a->stage ? 'f' : 'v'; m[k++] = ' ';
+        for (const char *q = w; *q; q++) m[k++] = *q;
+        if (at >= 0) { m[k++] = '@'; char t[12]; int n = 0, v = at; do t[n++] = (char)('0' + v % 10); while (v /= 10); while (n) m[k++] = t[--n];
+            if (!strcmp(w, "init")) { uint32_t x, y; memcpy(&x, &a->init[at], 4); memcpy(&y, &b->init[at], 4); m[k++] = ' ';
+                for (int i = 28; i >= 0; i -= 4) m[k++] = hx[x >> i & 15]; m[k++] = '/'; for (int i = 28; i >= 0; i -= 4) m[k++] = hx[y >> i & 15]; } }
+        m[k] = 0;
+    }
+    nb05_cc_bad++;
+}
+#endif
 ngsl_shader *ngsl_compile(int stage, const char *src) {
     if (ngsl_compile_hook) ngsl_compile_hook(stage, src ? src : "");
+    { ngsl_shader *pre = ngsl_cache_lookup(stage, src ? src : "");   /* NB-05 precompiled */
+#ifdef NB05_CACHECHECK
+      if (pre) { extern int ngsl_cache_disable; ngsl_cache_disable = 1; ngsl_shader *ref = ngsl_compile(stage, src); ngsl_cache_disable = 0;
+                 nb05_cachecheck(pre, ref); ngsl_free(ref); }
+#endif
+      if (pre) return pre; }
     ngsl_shader *sh = (ngsl_shader *)calloc(1, sizeof *sh);
     if (!sh) return NULL;
     sh->stage = stage;
@@ -1777,9 +1821,7 @@ ngsl_shader *ngsl_compile(int stage, const char *src) {
     if (sh->ok) ngsl_specialize(sh);
     if (sh->ok && sh->xop) {
         sh->phash = ngsl_program_hash(sh);
-        if (!ngsl_aot_disable)
-            for (int i = 0; i < ngsl_aot_count; i++)
-                if (ngsl_aot_table[i].hash == sh->phash) { sh->aot = ngsl_aot_table[i].fn; break; }
+        ngsl_attach_aot(sh);
     }
     for (int i = 0; i < c->P.nm; i++) free(c->P.m[i].body);
     free(c->P.m); free(c->P.out.v);
@@ -1792,6 +1834,7 @@ ngsl_shader *ngsl_compile(int stage, const char *src) {
 
 void ngsl_free(ngsl_shader *s) {
     if (!s) return;
+    if (s->borrowed) { free(s); return; }   /* arrays live in the NGSB blob */
     free(s->log); free(s->code); free(s->init);
     free(s->attribs); free(s->uniforms); free(s->varyings); free(s->xop); free(s);
 }
@@ -2175,6 +2218,42 @@ uint64_t ngsl_program_hash(const ngsl_shader *s) {
 }
 
 int ngsl_exec_ins(const ngsl_ins *I, float *R, const ngsl_env *env) { return gen1(I, R, env); }
+
+void ngsl_attach_aot(ngsl_shader *s) {
+    if (ngsl_aot_disable || !s->xop) return;
+    for (int i = 0; i < ngsl_aot_count; i++)
+        if (ngsl_aot_table[i].hash == s->phash) { s->aot = ngsl_aot_table[i].fn; break; }
+}
+
+/* Structural check of a program that was not produced by ngsl_compile in this process
+ * (ngsl_cache.c): the invariants ngsl_specialize establishes, the fast opcodes it would
+ * assign, the interface inside the register file, and the program hash. 0 = usable. */
+int ngsl_check_loaded(const ngsl_shader *s) {
+    int nc = s->ncode, nr = s->nregs;
+    if (nc <= 0 || nr <= 0 || !s->code || !s->xop || !s->init) return 1;
+    for (int i = 0; i < nc; i++) {
+        const ngsl_ins *I = &s->code[i];
+        if (I->op > OP_TEXCUBE) return 2;
+        if ((I->op == OP_JMP || I->op == OP_JZ || I->op == OP_JNZ || I->op == OP_CALL) && I->c >= (unsigned)nc) return 3;
+        if (I->op == OP_CALL && i == nc - 1) return 3;
+        if (s->xop[i] != classify(I)) return 4;
+    }
+    int last = s->code[nc - 1].op;
+    if (last != OP_END && last != OP_RET && last != OP_JMP && last != OP_DISCARD) return 3;
+    int e = 0;
+    for (int k = 0; k < 4 && s->code[e].op == OP_JMP; k++) e = s->code[e].c;
+    if (s->entry != e) return 5;
+    const ngsl_var *L[3] = { s->attribs, s->uniforms, s->varyings }; int N[3] = { s->nattribs, s->nuniforms, s->nvaryings };
+    for (int j = 0; j < 3; j++) for (int i = 0; i < N[j]; i++) {
+        const ngsl_var *v = &L[j][i];
+        if (v->off < 0 || v->count < 1 || v->esize < 1 || (long)v->off + (long)v->count * v->esize > nr || v->name[63]) return 6;
+    }
+    const int bo[7] = { s->pos_off, s->psize_off, s->fragcolor_off, s->fragdata_off, s->fragcoord_off, s->frontfacing_off, s->pointcoord_off };
+    const int bw[7] = { 4, 1, 4, 4, 4, 1, 2 };
+    for (int i = 0; i < 7; i++) if (bo[i] < -1 || (bo[i] >= 0 && bo[i] + bw[i] > nr)) return 7;
+    if (ngsl_program_hash(s) != s->phash) return 8;
+    return 0;
+}
 
 int ngsl_aot_check;
 void (*ngsl_aot_report)(uint64_t hash, int same);

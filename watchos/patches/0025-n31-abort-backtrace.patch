@@ -1,0 +1,45 @@
+--- a/xnu/bsd/kern/kern_sig.c
++++ b/xnu/bsd/kern/kern_sig.c
+@@ -1160,7 +1160,7 @@
+ 
+ 
+ int 
+-__pthread_kill(__unused proc_t p, struct __pthread_kill_args *uap,
++__pthread_kill(proc_t p, struct __pthread_kill_args *uap,
+ 	       __unused int32_t *retval) 
+ {
+ 	thread_t target_act;
+@@ -1184,6 +1184,33 @@
+ 		goto out;
+ 	}
+ 
++#if defined(BOARD_CONFIG_S5L8740_N31)
++	/* abort() backtrace (patch 0025): a thread sending itself SIGABRT is abort(), an assertion
++	 * or an uncaught exception.  Print the caller chain like patch 0022 does for faults, so a
++	 * daemon that keeps aborting (assetsd, F-026) names the frame.  Read-only copyin of the r7
++	 * chain on the thread's own stack; 24 aborts a boot. */
++	if (signum == SIGABRT && target_act == current_thread()) {
++		extern void *find_user_regs(thread_t);
++		struct { uint32_t r[13], sp, lr, pc, cpsr; } *u = find_user_regs(target_act);
++		static unsigned int n31_abort_bt;
++		if (u && n31_abort_bt < 24) {
++			uint32_t frame = u->r[7];
++			++n31_abort_bt;
++			printf("N31 user abort bt %s[%d] pc=%08x lr=%08x:", p->p_comm, p->p_pid, u->pc, u->lr);
++			for (unsigned int depth = 0; depth < 24; ++depth) {
++				uint32_t link[2];
++				if ((frame & 3U) || frame < u->sp || frame - u->sp > 1048576U ||
++				    copyin((user_addr_t)frame, link, sizeof(link)))
++					break;
++				printf(" %x", link[1]);
++				if (link[0] <= frame)
++					break;
++				frame = link[0];
++			}
++			printf("\n");
++		}
++	}
++#endif
+ 	if (signum)
+ 		psignal_uthread(target_act, signum);
+ out:
