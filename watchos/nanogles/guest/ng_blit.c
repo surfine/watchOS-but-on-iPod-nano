@@ -10,6 +10,7 @@ typedef int (*map_memory_t)(unsigned, uint32_t, unsigned, unsigned long *, unsig
 
 static unsigned g_conn;
 ngb_stats ngb_st;
+int ngb_verify;
 static connect_call_t g_call;
 static map_memory_t g_map;
 
@@ -88,7 +89,15 @@ int ngb_hw_fill(void *base, int w, int h, int x0, int y0, int x1, int y1, uint32
 			{ ngb_st.fgeom++; return 0; }
 		n31_blit_op op = { N31_BLIT_FILL, 0, 0, 0, g_tab[k].handle, (uint32_t)x0, (uint32_t)y0,
 		                   (uint32_t)(x1 - x0), (uint32_t)(y1 - y0), px };
-		if (ngb_submit(&op, 1) == 1) { ngb_st.fok++; return 1; }
+		if (ngb_submit(&op, 1) == 1) {
+			ngb_st.fok++;
+			if (ngb_verify) {   /* buffers are tightly packed (the renderbuffer stride is w * 4) */
+				const uint32_t *row = (const uint32_t *)base + (unsigned long)y0 * (unsigned long)w;
+				for (int y = y0; y < y1; y++, row += w)
+					for (int x = x0; x < x1; x++) { ngb_st.vpx++; if (row[x] != px) ngb_st.vbad++; }
+			}
+			return 1;
+		}
 		ngb_st.fsubmit++;
 		return 0;
 	}

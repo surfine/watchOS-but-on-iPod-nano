@@ -2225,9 +2225,10 @@ static float i64f(int64_t v) {
  * rectangles use, to decide what a 2D-blitter path must cover. Per process, 32 keys
  * (program hash, or the shader object when unhashed, x blend state). */
 typedef struct rect_key { const ngsl_shader *fs; uint64_t phash; int ncode, tex, blend; unsigned bs, bd;
-                          unsigned long long px; unsigned tris, aligned; int w, h; } rect_key;
+                          unsigned long long px; unsigned tris, aligned; int w, h;
+                          int x, y, tw, th; unsigned minf, magf; float uv[4]; int nvary; } rect_key;
 static rect_key g_rk[32]; static int g_nrk; static unsigned long long g_rk_other;
-static void rect_hist_note(rstate *R, const int64_t *X, const int64_t *Y, int64_t area2) {
+static void rect_hist_note(rstate *R, const int64_t *X, const int64_t *Y, int64_t area2, const vout *const *V) {
     ngl_ctx *C = R->C; const ngsl_shader *FS = R->FS;
     int tex = 0;
     for (int i = 0; i < FS->nuniforms; i++) if (FS->uniforms[i].gltype == 0x8B5E || FS->uniforms[i].gltype == 0x8B60) tex = 1;
@@ -2243,8 +2244,23 @@ static void rect_hist_note(rstate *R, const int64_t *X, const int64_t *Y, int64_
     if (!k) { g_rk_other += px; return; }
     k->px += px; k->tris++; k->aligned += (unsigned)al;
     k->w = (int)((mxx - mnx) >> SUBPIX); k->h = (int)((mxy - mny) >> SUBPIX);
+    /* last rectangle's placement, the 2D texture on unit 0 and the range of the first two
+     * varyings (the texture coordinates in a one-texture shader): enough to tell a 1:1 copy
+     * from a scaled one */
+    k->x = (int)(mnx >> SUBPIX); k->y = (int)(mny >> SUBPIX); k->nvary = R->nvary;
+    struct tex *t = R->E ? R->E->units[0][0] : NULL;
+    k->tw = t ? t->w[0][0] : 0; k->th = t ? t->h[0][0] : 0; k->minf = t ? t->min_f : 0; k->magf = t ? t->mag_f : 0;
+    if (R->nvary >= 2) {
+        k->uv[0] = k->uv[1] = V[0]->var[0]; k->uv[2] = k->uv[3] = V[0]->var[1];
+        for (int i = 1; i < 3; i++) {
+            if (V[i]->var[0] < k->uv[0]) k->uv[0] = V[i]->var[0]; if (V[i]->var[0] > k->uv[1]) k->uv[1] = V[i]->var[0];
+            if (V[i]->var[1] < k->uv[2]) k->uv[2] = V[i]->var[1]; if (V[i]->var[1] > k->uv[3]) k->uv[3] = V[i]->var[1];
+        }
+    }
 }
 static int rk_put(char *b, int n, int cap, const char *s) { while (*s && n < cap - 1) b[n++] = *s++; b[n] = 0; return n; }
+static int rk_num(char *b, int n, int cap, unsigned long long v, int base);
+static int rk_sint(char *b, int n, int cap, long v) { if (v < 0) { n = rk_put(b, n, cap, "-"); v = -v; } return rk_num(b, n, cap, (unsigned long long)v, 10); }
 static int rk_num(char *b, int n, int cap, unsigned long long v, int base) {
     char d[24]; int m = 0; do { d[m++] = "0123456789abcdef"[v % (unsigned)base]; v /= (unsigned)base; } while (v && m < 23);
     while (m && n < cap - 1) b[n++] = d[--m]; b[n] = 0; return n;
@@ -2263,7 +2279,16 @@ int ngl_rect_report(int i, char *b, int cap) {
     n = rk_put(b, n, cap, " ncode "); n = rk_num(b, n, cap, (unsigned)k->ncode, 10);
     n = rk_put(b, n, cap, k->tex ? " tex" : " solid");
     n = rk_put(b, n, cap, k->blend ? " blend " : " noblend"); if (k->blend) { n = rk_num(b, n, cap, k->bs, 16); n = rk_put(b, n, cap, "/"); n = rk_num(b, n, cap, k->bd, 16); }
-    n = rk_put(b, n, cap, " last "); n = rk_num(b, n, cap, (unsigned)k->w, 10); n = rk_put(b, n, cap, "x"); rk_num(b, n, cap, (unsigned)k->h, 10);
+    n = rk_put(b, n, cap, " last "); n = rk_num(b, n, cap, (unsigned)k->w, 10); n = rk_put(b, n, cap, "x"); n = rk_num(b, n, cap, (unsigned)k->h, 10);
+    n = rk_put(b, n, cap, " at "); n = rk_sint(b, n, cap, k->x); n = rk_put(b, n, cap, ","); n = rk_sint(b, n, cap, k->y);
+    if (k->tw) {
+        n = rk_put(b, n, cap, " unit0 "); n = rk_num(b, n, cap, (unsigned)k->tw, 10); n = rk_put(b, n, cap, "x"); n = rk_num(b, n, cap, (unsigned)k->th, 10);
+        n = rk_put(b, n, cap, " min/mag "); n = rk_num(b, n, cap, k->minf, 16); n = rk_put(b, n, cap, "/"); n = rk_num(b, n, cap, k->magf, 16);
+    }
+    if (k->nvary >= 2) {   /* x10000 */
+        n = rk_put(b, n, cap, " uv*1e4 ");
+        for (int q = 0; q < 4; q++) { if (q) n = rk_put(b, n, cap, q == 2 ? " " : ".."); n = rk_sint(b, n, cap, (long)(k->uv[q] * 10000.f)); }
+    }
     return 1;
 }
 
@@ -2287,7 +2312,7 @@ static void raster_tri(rstate *R, const vout *v0, const vout *v1, const vout *v2
         int dx = (X[0] != X[1]) + (X[0] != X[2]) + (X[1] != X[2]);
         int dy = (Y[0] != Y[1]) + (Y[0] != Y[2]) + (Y[1] != Y[2]);
         R->rect_tri = dx == 2 && dy == 2 && iw[0] == iw[1] && iw[1] == iw[2];
-        if (R->rect_tri) rect_hist_note(R, X, Y, area2);
+        if (R->rect_tri) rect_hist_note(R, X, Y, area2, v);
     }
     if (!ccw) {
         const vout *t = v[1]; v[1] = v[2]; v[2] = t; float f; int64_t q;

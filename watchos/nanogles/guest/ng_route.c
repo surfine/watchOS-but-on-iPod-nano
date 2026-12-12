@@ -568,14 +568,14 @@ static signed char imp_present(id self, SEL _cmd, unsigned target) {
         lb_s(" centreRGBA "); lb_x(centre); lb_s(" nonblack/7 "); lb_d((long)nz);
         lb_s(" draws "); lb_d(st.draws); lb_s(" tris "); lb_d(st.triangles); lb_s(" frags "); lb_d(st.fragments);
         lb_s(" clearpx "); lb_d((long)st.clear_px); lb_s(" rectfr "); lb_d((long)st.rect_frags); lb_s(" simplefr "); lb_d((long)st.simple_frags); lb_s(" hwclr "); lb_d((long)st.hw_clear_px);
-        if (g_blitgl) { lb_s(" ngb a"); lb_d(ngb_st.aok); lb_s("/"); lb_d(ngb_st.afail); lb_s(" f"); lb_d(ngb_st.fok); lb_s(" no"); lb_d(ngb_st.fnotours); lb_s(" geo"); lb_d(ngb_st.fgeom); lb_s(" sub"); lb_d(ngb_st.fsubmit); lb_s(" kr"); lb_x((unsigned long)(unsigned)ngb_st.last_kr); lb_s("@"); lb_d(ngb_st.last_step); }
+        if (g_blitgl) { lb_s(" ngb a"); lb_d(ngb_st.aok); lb_s("/"); lb_d(ngb_st.afail); lb_s(" f"); lb_d(ngb_st.fok); lb_s(" no"); lb_d(ngb_st.fnotours); lb_s(" geo"); lb_d(ngb_st.fgeom); lb_s(" sub"); lb_d(ngb_st.fsubmit); lb_s(" kr"); lb_x((unsigned long)(unsigned)ngb_st.last_kr); lb_s("@"); lb_d(ngb_st.last_step); if (ngb_verify) { lb_s(" chk "); lb_d((long)ngb_st.vpx); lb_s(" bad "); lb_d((long)ngb_st.vbad); } }
         unsigned long pk; unsigned long hb = ngl_heap_bytes(&pk);
         lb_s(" heapKB "); lb_d((long)(hb >> 10)); lb_s(" peakKB "); lb_d((long)(pk >> 10));
         long vk = 0, rk = rss_kb(&vk); lb_s(" rssKB "); lb_d(rk); lb_s(" vszKB "); lb_d(vk);
         lb_s(" main "); lb_d(p_pthread_main_np ? p_pthread_main_np() : -1); lb_flush();
     }
     if (d->presents == 120 || (d->presents % 600) == 0) {
-        char rl[200];
+        char rl[320];
         for (int i = 0; i < 33 && ngl_rect_report(i, rl, sizeof rl); i++) { g_ln = 0; lb_s("[NGLR] rects "); lb_d(i); lb_s(" "); lb_s(rl); lb_flush(); }
     }
 #ifdef NB05_PROF
@@ -2116,7 +2116,9 @@ static int flag_on(void) {
         }
         g_audiotest = has_sub(b, "audiotest");
         g_blitu = has_sub(b, "blitu");
-        g_blitgl = has_sub(b, "blitgl");
+        /* D-026: on by default since bi2 (every hardware fill read back equal); "noblit" turns it off */
+        g_blitgl = !has_sub(b, "noblit");
+        ngb_verify = has_sub(b, "blitchk");
         g_acceltest = has_sub(b, "acceltest");
         g_wdlog = has_sub(b, "wdlog");
         g_vidlog = has_sub(b, "vidlog");
