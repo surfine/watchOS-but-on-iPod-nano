@@ -155,6 +155,8 @@ static void ngm_unboost(void)
     int kr = set(self(), 1 /* THREAD_STANDARD_POLICY */, &dummy, 0);
     say("[MBX] submit thread back to standard policy kr=", (uint32_t)kr);
 }
+static unsigned s_up_gen, s_up_surf, s_up_full, s_up_hits;   /* texture upload cache */
+static int s_up_w, s_up_h;
 static unsigned long s_n, s_us_up, s_us_gpu, s_us_copy, s_bad, s_ringbad, s_cmp, s_us_cpu;
 
 static unsigned ngm_us(unsigned long long a, unsigned long long b) { return (unsigned)((b - a) / s_tpu); }
@@ -172,6 +174,7 @@ static void ngm_report(const char *why)
 {
     say(why, (uint32_t)s_n);
     say("[MBX]   avg us upload=", s_n ? (uint32_t)(s_us_up / s_n) : 0);
+    say("[MBX]   uploads skipped (same texture)=", s_up_hits);
     say("[MBX]   avg us scene+wait=", s_n ? (uint32_t)(s_us_gpu / s_n) : 0);
     say("[MBX]   avg us copy=", s_n ? (uint32_t)(s_us_copy / s_n) : 0);
     say("[MBX]   offered=", (uint32_t)ngl_mbx_stats[0]);
@@ -193,8 +196,16 @@ static int ngm_hw_draw(const ngl_mbx_quad *q, int copy)
     unsigned long long t0 = s_now ? s_now() : 0, t1, t2;
     if (!ngm_open() || !ngm_ensure(s_tex, &s_texbytes, tb) || !ngm_ensure(s_rt, &s_rtbytes, W * H * 4u)) goto done;
     ngm_scalar(g_sh, 10, s_rt[0]);                       /* previous scene done before reusing the surfaces */
-    if (q->uv01) ngm_pot_copy_part((uint32_t *)(uintptr_t)s_tex[4], q->tex, (unsigned)q->tw, (unsigned)q->th, (unsigned)q->tw + 1u, (unsigned)q->th + 1u);
-    else ngm_pot_copy((uint32_t *)(uintptr_t)s_tex[4], q->tex, (unsigned)q->tw, (unsigned)q->th);
+    /* The texture surface still holds the last upload; skip the copy when it is the same version of
+     * the same texture (ngl bumps tex_gen on every write) and covers what this draw samples. */
+    if (q->tex_gen && q->tex_gen == s_up_gen && s_tex[0] == s_up_surf && q->tw == s_up_w && q->th == s_up_h
+        && (s_up_full || q->uv01)) {
+        s_up_hits++;
+    } else {
+        if (q->uv01) ngm_pot_copy_part((uint32_t *)(uintptr_t)s_tex[4], q->tex, (unsigned)q->tw, (unsigned)q->th, (unsigned)q->tw + 1u, (unsigned)q->th + 1u);
+        else ngm_pot_copy((uint32_t *)(uintptr_t)s_tex[4], q->tex, (unsigned)q->tw, (unsigned)q->th);
+        s_up_gen = q->tex_gen; s_up_surf = s_tex[0]; s_up_w = q->tw; s_up_h = q->th; s_up_full = !q->uv01;
+    }
     t1 = s_now ? s_now() : 0;
     {
         uint64_t buf = 0, next = 0, z = 0; uint32_t one = 1, w0, w1, i;

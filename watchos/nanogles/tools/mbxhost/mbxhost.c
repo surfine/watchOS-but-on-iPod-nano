@@ -392,19 +392,27 @@ static void ngl_setup(void)
 }
 
 /* render with ngl; out = RGBA8 rows, row 0 = window y 0 (glReadPixels order) */
+static void ngl_draw_tex(const Quad *q, unsigned tx, uint8_t *out);
 static void ngl_render_quad(const Quad *q, const uint8_t *img, int w, int h, uint8_t *out)
 {
-    static const int cx[4] = { 0, 1, 0, 1 }, cy[4] = { 0, 0, 1, 1 };
-    float P[16], T[8], K[16];
     unsigned tx;
 
-    ngl_glClearColor(0, 0, 0, 1.f / 255); ngl_glClear(GL_COLOR_BUFFER_BIT);
     ngl_glGenTextures(1, &tx); ngl_glBindTexture(GL_TEXTURE_2D, tx);
     ngl_glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, w, h, 0, GL_RGBA, GL_UNSIGNED_BYTE, img);
     ngl_glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
     ngl_glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
     ngl_glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
     ngl_glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+    ngl_draw_tex(q, tx, out);
+    ngl_glDeleteTextures(1, &tx);
+}
+/* draw q with texture tx (already filled) into the bound framebuffer and read it back */
+static void ngl_draw_tex(const Quad *q, unsigned tx, uint8_t *out)
+{
+    static const int cx[4] = { 0, 1, 0, 1 }, cy[4] = { 0, 0, 1, 1 };
+    float P[16], T[8], K[16];
+    ngl_glClearColor(0, 0, 0, 1.f / 255); ngl_glClear(GL_COLOR_BUFFER_BIT);
+    ngl_glBindTexture(GL_TEXTURE_2D, tx);
     ngl_glUseProgram(ngl_prog); ngl_glUniform1i(ngl_glGetUniformLocation(ngl_prog, "s"), 0);
     if (ngl_blend_on) ngl_glEnable(GL_BLEND); else ngl_glDisable(GL_BLEND);
     for (int i = 0; i < 4; i++) {
@@ -421,7 +429,6 @@ static void ngl_render_quad(const Quad *q, const uint8_t *img, int w, int h, uin
     ngl_glVertexAttribPointer(2, 4, GL_FLOAT, 0, 0, K);
     ngl_glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
     ngl_glReadPixels(0, 0, FB_W, FB_H, GL_RGBA, GL_UNSIGNED_BYTE, out);
-    ngl_glDeleteTextures(1, &tx);
 }
 
 /* ------------------------------------------------------------------ */
@@ -545,6 +552,7 @@ static void guest_ref(void)
  * hook, which renders with the model exactly as guest/ng_mbx.c will (POT copy, shared words) */
 static uint32_t h_out[FB_W * FB_H];
 static int h_calls, h_maxe, h_ring = -1;
+static unsigned h_gen;
 static int host_mbx_draw(const ngl_mbx_quad *q, int copy)
 {
     static uint32_t tex[1024 * 1024];
@@ -553,7 +561,7 @@ static int host_mbx_draw(const ngl_mbx_quad *q, int copy)
     float u[4], v[4];
 
     if (q->dw != FB_W || q->dh != FB_H) return 0;
-    h_calls++;
+    h_calls++; h_gen = q->tex_gen;
     /* as guest/ng_mbx.c: with uv in [0,1] only the reachable (tw+1) x (th+1) texels are written;
      * the rest is garbage here, so a read outside that region shows up in H1/H2 */
     for (i = 0; i < (1u << lw << lh); i++) tex[i] = 0xff00ff00u;
@@ -643,6 +651,39 @@ static void offload_cases(void)
         printf("[H4] magnified 100 -> 150 px: drawn %lu, max |err| %d\n", ngl_mbx_stats[1] - st0[1], e4);
         if (ngl_mbx_stats[1] - st0[1] != 1 || e4 > 1) { printf("  FAIL\n"); failures++; }
         free(im2);
+    }
+    {   /* [H5] texture versions: the MBX path skips re-uploading a texture whose tex_gen it has seen,
+         * so tex_gen must stay put between draws and change on every way the pixels can change */
+        unsigned tx, fb, main_fb = 0, g[6];
+        int ok = 1;
+        uint8_t px[4] = { 1, 2, 3, 255 };
+        ngl_glGetIntegerv(0x8CA6 /* GL_FRAMEBUFFER_BINDING */, (int *)&main_fb);
+        ngl_glGenTextures(1, &tx); ngl_glBindTexture(GL_TEXTURE_2D, tx);
+        ngl_glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, 314, 314, 0, GL_RGBA, GL_UNSIGNED_BYTE, img);
+        ngl_glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+        ngl_glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+        ngl_glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+        ngl_glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+        ngl_mbx_draw = host_mbx_draw;
+        ngl_draw_tex(&q, tx, off); g[0] = h_gen;
+        ngl_draw_tex(&q, tx, off); g[1] = h_gen;                       /* no write: same */
+        ngl_glBindTexture(GL_TEXTURE_2D, tx);
+        ngl_glTexSubImage2D(GL_TEXTURE_2D, 0, 7, 7, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, px);
+        ngl_draw_tex(&q, tx, off); g[2] = h_gen;                       /* sub-image */
+        ngl_glGenFramebuffers(1, &fb); ngl_glBindFramebuffer(GL_FRAMEBUFFER, fb);
+        ngl_glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, tx, 0);
+        ngl_glClearColor(1, 0, 0, 1); ngl_glClear(GL_COLOR_BUFFER_BIT);
+        ngl_glBindFramebuffer(GL_FRAMEBUFFER, main_fb);
+        ngl_draw_tex(&q, tx, off); g[3] = h_gen;                       /* rendered into */
+        ngl_glBindTexture(GL_TEXTURE_2D, tx);
+        ngl_glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, 314, 314, 0, GL_RGBA, GL_UNSIGNED_BYTE, img);
+        ngl_draw_tex(&q, tx, off); g[4] = h_gen;                       /* re-specified */
+        ngl_draw_tex(&q, tx, off); g[5] = h_gen;
+        ok = g[0] && g[1] == g[0] && g[2] != g[1] && g[3] != g[2] && g[4] != g[3] && g[5] == g[4];
+        printf("[H5] tex_gen: draw %u, again %u, after sub-image %u, after render-to-texture %u, after re-specify %u, again %u\n",
+               g[0], g[1], g[2], g[3], g[4], g[5]);
+        if (!ok) { printf("  FAIL\n"); failures++; }
+        ngl_glDeleteFramebuffers(1, &fb); ngl_glDeleteTextures(1, &tx);
     }
     ngl_mbx_draw = NULL; ngl_mbx_compare = NULL;
     (void)cov;

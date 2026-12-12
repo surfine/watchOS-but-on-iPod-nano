@@ -84,6 +84,7 @@ typedef struct ngl_mbx_quad {
     uint8_t *dst; int dw, dh, dstride;
     int cx0, cy0, cx1, cy1;
     int uv01;                                /* every u, v in [0,1] */
+    unsigned tex_gen;                        /* tex's version: equal gen means equal pixels */
     unsigned cpu_us;                         /* check mode: CPU raster time of this draw */
 } ngl_mbx_quad;
 extern int (*ngl_mbx_draw)(const ngl_mbx_quad *q, int copy);

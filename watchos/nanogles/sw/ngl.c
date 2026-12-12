@@ -447,7 +447,13 @@ typedef struct tex {
     int w[6][MAX_LEVELS], h[6][MAX_LEVELS];
     unsigned ifmt;
     unsigned min_f, mag_f, wrap_s, wrap_t;
+    unsigned gen;             /* changes on every write to any level; unique across all textures */
 } tex;
+/* A texture's pixels may change through glTex(Sub)Image, glCopyTex(Sub)Image, glGenerateMipmap or by
+ * rendering into it. Every such path calls tex_touch, so (gen) identifies one version of the pixels
+ * and a consumer that cached a copy (the MBX offload) can tell when to copy again. */
+static unsigned g_tex_epoch;
+static void tex_touch(tex *t) { if (!++g_tex_epoch) ++g_tex_epoch; t->gen = g_tex_epoch; }
 
 typedef struct rbuf {
     unsigned ifmt;
@@ -1056,6 +1062,7 @@ void ngl_glTexImage2D(unsigned target, int level, int ifmt, int w, int h, int bo
     if (pixels) copy_in(C, img, w * 4, w, h, fmt, type, pixels);
     free(t->img[face][level]);
     t->img[face][level] = img; t->w[face][level] = w; t->h[face][level] = h;
+    tex_touch(t);
     if (level == 0) t->ifmt = (unsigned)ifmt == GL_BGRA_EXT ? GL_BGRA_EXT : (unsigned)ifmt;
 }
 void ngl_glTexSubImage2D(unsigned target, int level, int xo, int yo, int w, int h, unsigned fmt, unsigned type, const void *pixels) {
@@ -1069,6 +1076,7 @@ void ngl_glTexSubImage2D(unsigned target, int level, int xo, int yo, int w, int 
     if (xo < 0 || yo < 0 || w < 0 || h < 0 || xo + w > W || yo + h > H) { seterr(C, GL_INVALID_VALUE); return; }
     if (!pixels || !w || !h) return;
     copy_in(C, t->img[face][level] + ((long)yo * W + xo) * 4, W * 4, w, h, fmt, type, pixels);
+    tex_touch(t);
 }
 void ngl_glCompressedTexImage2D(unsigned target, int level, unsigned ifmt, int w, int h, int border, int sz, const void *d) {
     CTXV (void)target; (void)level; (void)ifmt; (void)w; (void)h; (void)border; (void)sz; (void)d;
@@ -1138,6 +1146,7 @@ void ngl_glGenerateMipmap(unsigned target) {
             }
             free(t->img[f][l]);
             t->img[f][l] = img; t->w[f][l] = w; t->h[f][l] = h;
+            tex_touch(t);
         }
     }
 }
@@ -1377,6 +1386,7 @@ static unsigned resolve_fb(ngl_ctx *C, rtarget *T) {
             if (fmt != GL_RGBA && fmt != GL_RGB && fmt != GL_BGRA_EXT) return GL_FRAMEBUFFER_INCOMPLETE_ATTACHMENT;
             aw = t->w[a->face][a->level]; ah = t->h[a->face][a->level];
             T->color = t->img[a->face][a->level]; T->cw = aw; T->ch = ah;
+            tex_touch(t);   /* the caller may draw or clear into it */
         }
         if (w >= 0 && (aw != w || ah != h)) return GL_FRAMEBUFFER_INCOMPLETE_DIMENSIONS;
         w = aw; h = ah; any = 1;
@@ -1485,6 +1495,7 @@ void ngl_glCopyTexSubImage2D(unsigned target, int level, int xo, int yo, int x, 
         int sx = x + i, sy = y + j;
         if (sx >= 0 && sy >= 0 && sx < T.w && sy < T.h) memcpy(t->img[face][level] + ((long)(yo + j) * W + xo + i) * 4, T.color + ((long)sy * T.w + sx) * 4, 4);
     }
+    tex_touch(t);
 }
 
 /* --------------------------------------------------------------- shaders */
@@ -2667,7 +2678,7 @@ static int mbx_try(rstate *R, const vout *verts, int count, unsigned mode, ngl_m
     q->uv01 = 1;
     for (int k = 0; k < 4; k++) if (!(q->u[k] >= 0.f && q->u[k] <= 1.f && q->v[k] >= 0.f && q->v[k] <= 1.f)) q->uv01 = 0;
     q->cpu_us = 0;
-    q->tex = t->img[0][0]; q->tw = t->w[0][0]; q->th = t->h[0][0];
+    q->tex = t->img[0][0]; q->tw = t->w[0][0]; q->th = t->h[0][0]; q->tex_gen = t->gen;
     q->x0 = xa; q->y0 = ya; q->x1 = xb; q->y1 = yb;
     q->dst = R->T.color; q->dw = R->T.w; q->dh = R->T.h; q->dstride = R->T.cw;
     /* covered pixels: centre inside [xa,xb) x [ya,yb), clipped to viewport, target and scissor */
