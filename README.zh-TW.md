@@ -207,7 +207,7 @@ watchOS 2.1。它有完整的手錶介面，也在真機上測試過。watchOS 1
 - watchOS 3.0 和 4.3.2 還進不到介面。
 - 不支援 Lightning 耳機，請用 3.5 mm 耳機孔。這一項要實作 USB Audio Class。
 
-腳本、shim 和部署細節的說明在 [watchos/README.md](watchos/README.md)。
+工作的先後順序和各版本的進度分級在 [ROADMAP.zh-TW.md](ROADMAP.zh-TW.md)。腳本、shim 和部署細節的說明在 [watchos/README.md](watchos/README.md)。
 
 ## 技術概覽
 

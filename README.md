@@ -207,7 +207,7 @@ Each item below is a place to help. You do not need an iPod: NanoEmu runs every 
 - watchOS 3.0 and 4.3.2 do not reach their interface.
 - Lightning headphones are not supported; use the 3.5 mm jack. Supporting them needs USB Audio Class.
 
-The scripts, shims and deployment details are described in [watchos/README.md](watchos/README.md).
+The order of the work and the progress level of each build are in [ROADMAP.md](ROADMAP.md). The scripts, shims and deployment details are described in [watchos/README.md](watchos/README.md).
 
 ## Technical overview
 
