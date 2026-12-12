@@ -976,6 +976,14 @@ static bool bt_peer_command(Nano7BtUartState *s, uint16_t op,
             return false;
         }
         bt_cmd_status(s, op, 0);
+        if (getenv("NANO7_BT_PEER_NOSSP")) {
+            uint8_t g[8];
+
+            memcpy(g, f, 8);
+            g[6] &= ~0x08;          /* no Secure Simple Pairing: a 2.0 legacy peer */
+            bt_link_event(s, 0x0b, 0, g, 8);
+            return true;
+        }
         bt_link_event(s, 0x0b, 0, f, 8);
         return true;
     }
@@ -989,7 +997,10 @@ static bool bt_peer_command(Nano7BtUartState *s, uint16_t op,
         }
         if (e[0] == 0) {
             memcpy(e + 2, f0, 8);
-        } else if (e[0] == 1) {
+            if (getenv("NANO7_BT_PEER_NOSSP")) {
+                e[2 + 6] &= ~0x08;
+            }
+        } else if (e[0] == 1 && !getenv("NANO7_BT_PEER_NOSSP")) {
             e[2] = 0x01;            /* Secure Simple Pairing (host) */
         }
         bt_cmd_status(s, op, 0);

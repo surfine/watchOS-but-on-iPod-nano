@@ -321,6 +321,16 @@ def main():
                 s = s2 or s
             note("route-wait", app=app, path=path, want=route[depth],
                  found=any(re.search(route[depth], e["text"], re.I) for e in s["els"]))
+        # at the end of a route, stay CRAWL_ROUTE_DWELL seconds (a pairing takes a while), shooting
+        # the screen every 15 s, before exploring it
+        if route and len(path) == len(route) and os.environ.get("CRAWL_ROUTE_DWELL"):
+            t_end = time.time() + float(os.environ["CRAWL_ROUTE_DWELL"])
+            k = 0
+            while time.time() < t_end:
+                time.sleep(15)
+                k += 1
+                s = emu.wait_screen(app, after=0, timeout=4, settle=0.5) or s
+                shot("%s-%s-dwell%02d" % (label, "-".join(path), k), s)
         key = sig(s)
         if key in seen:
             return
