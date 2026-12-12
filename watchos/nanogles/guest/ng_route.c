@@ -289,7 +289,7 @@ static int g_mbxrt;       /* probe word "mbxrt": keep the RT boost AppleMBXDevic
 static int g_mbxq;        /* probe word "mbxq": MBX scene self-test (MBX-PLAN M2a) */
 extern void ngm_selftest(void (*log)(const char *));
 extern void ngm_install(void (*log)(const char *), int check);
-static int g_mbx;         /* probe word "mbx": offload opaque ctex quads to MBX (M2b); "mbxchk" compares with the CPU */
+static int g_mbx = 1;     /* MBX offload of opaque ctex quads (M2b), on by default (D-036); "nombx" off, "mbxchk" compare only */
 static int g_acceltest;   /* probe word "acceltest": ask the accelerometer for 50 ms samples (0032 check) */
 static int g_blitgl;      /* probe word "blitgl": NanoGLES drawables and glClear on the blitter */
 static int g_blitu;       /* probe word "blitu": user-space N31Blit self-test (ng_blit.c) */
@@ -2151,7 +2151,9 @@ static int flag_on(void) {
         g_acceltest = has_sub(b, "acceltest");
         g_mbxq = has_sub(b, "mbxq");
         g_mbxrt = has_sub(b, "mbxrt");
-        g_mbx = has_word(b, "mbx") ? 1 : has_sub(b, "mbxchk") ? 2 : 0;
+        /* MBX offload is on by default (D-036): "nombx" keeps every draw on the CPU, "mbxchk" runs
+         * both and keeps the CPU result (comparison only) */
+        g_mbx = has_sub(b, "nombx") ? 0 : has_sub(b, "mbxchk") ? 2 : 1;
         g_wdlog = has_sub(b, "wdlog");
         g_vidlog = has_sub(b, "vidlog");
         g_novidfix = has_sub(b, "novidfix");
