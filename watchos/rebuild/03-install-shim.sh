@@ -197,7 +197,7 @@ fi
 # N31_OVERLAY: a directory tree copied over the clone (e.g. Mac-side transcoded face videos, D-022).
 if [ -n "${N31_OVERLAY:-}" ] && [ -d "$N31_OVERLAY" ]; then
     (cd "$N31_OVERLAY" && find . -type f) | while read -r f; do
-        mkdir -p "$MNT/$(dirname "$f")"; cp "$N31_OVERLAY/$f" "$MNT/$f"; chmod 644 "$MNT/$f"
+        mkdir -p "$MNT/$(dirname "$f")"; cp "$N31_OVERLAY/$f" "$MNT/$f"; if [ -x "$N31_OVERLAY/$f" ]; then chmod 755 "$MNT/$f"; else chmod 644 "$MNT/$f"; fi
     done
     echo "== overlay: $(cd "$N31_OVERLAY" && find . -type f | wc -l | tr -d ' ') files from $N31_OVERLAY"
 fi
