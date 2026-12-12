@@ -30,15 +30,35 @@ static inline uint32_t ngm_argb(const uint8_t *p)
 
 static inline unsigned ngm_log2_ceil(unsigned v) { unsigned l = 0; while ((1u << l) < v) l++; return l < 3 ? 3 : l; }
 
-/* POT copy of a w x h RGBA image into a twiddled (1<<lw) x (1<<lh) ARGB array, padded with the edge */
+/* POT copy of a w x h RGBA image into a twiddled (1<<lw) x (1<<lh) ARGB array, padded with the
+ * edge. Morton order is separable (index = twiddle(x,0) | twiddle(0,y)), so two per-axis tables
+ * replace the per-texel bit loop. fw x fh (<= the POT size) limits the filled region: a clamped
+ * bilinear quad with uv in [0,1] reads at most texel w (one pad column) and row h. */
+static inline void ngm_pot_copy_part(uint32_t *dst, const uint8_t *img, unsigned w, unsigned h, unsigned fw, unsigned fh)
+{
+    static uint32_t tx[2048], ty[2048];
+    static unsigned tlw = 99, tlh = 99;
+    unsigned lw = ngm_log2_ceil(w), lh = ngm_log2_ceil(h), W = 1u << lw, H = 1u << lh, x, y;
+    if (fw > W) fw = W;
+    if (fh > H) fh = H;
+    if (lw != tlw || lh != tlh) {
+        for (x = 0; x < W; x++) tx[x] = ngm_twiddle(x, 0, lw, lh);
+        for (y = 0; y < H; y++) ty[y] = ngm_twiddle(0, y, lw, lh);
+        tlw = lw; tlh = lh;
+    }
+    for (y = 0; y < fh; y++) {
+        const uint8_t *row = img + (unsigned long)(y < h ? y : h - 1) * w * 4;
+        uint32_t *d = dst, yy = ty[y];
+        for (x = 0; x < fw; x++) {
+            const uint8_t *p = row + (unsigned long)(x < w ? x : w - 1) * 4;
+            d[tx[x] | yy] = (uint32_t)p[3] << 24 | (uint32_t)p[0] << 16 | (uint32_t)p[1] << 8 | p[2];
+        }
+    }
+}
+
 static inline void ngm_pot_copy(uint32_t *dst, const uint8_t *img, unsigned w, unsigned h)
 {
-    unsigned lw = ngm_log2_ceil(w), lh = ngm_log2_ceil(h), W = 1u << lw, H = 1u << lh, x, y;
-    for (y = 0; y < H; y++)
-        for (x = 0; x < W; x++) {
-            unsigned sx = x < w ? x : w - 1, sy = y < h ? y : h - 1;
-            dst[ngm_twiddle(x, y, lw, lh)] = ngm_argb(img + ((unsigned long)sy * w + sx) * 4);
-        }
+    ngm_pot_copy_part(dst, img, w, h, 1u << ngm_log2_ceil(w), 1u << ngm_log2_ceil(h));
 }
 
 /* layer words for a twiddled POT texture at GPU VA va (128-byte aligned), clamp S/T, bilinear */
@@ -55,8 +75,9 @@ static inline uint32_t ngm_fbits(float f) { uint32_t u; memcpy(&u, &f, 4); retur
  * pos3 + packed colour + uv2, strip. tagged: put the driver's vertex tags (0 before
  * each vertex, 3 after the last, then 0xf0000000) as the kernel's TA loop expects;
  * untagged is the form the renderer sees after the kernel strips them. Returns words. */
-static inline unsigned ngm_build_ta(uint32_t *s, const ngm_quad *q, uint32_t w0, uint32_t w1,
-                                    float umax, float vmax, int tagged)
+static inline unsigned ngm_build_ta_uv(uint32_t *s, float x0, float y0, float x1, float y1,
+                                       const uint8_t col[4][4], const float u[4], const float v[4],
+                                       uint32_t w0, uint32_t w1, int tagged)
 {
     static const int cx[4] = { 0, 1, 0, 1 }, cy[4] = { 0, 0, 1, 1 };
     unsigned n = 0, i;
@@ -64,17 +85,24 @@ static inline unsigned ngm_build_ta(uint32_t *s, const ngm_quad *q, uint32_t w0,
     s[n++] = w0; s[n++] = w1; s[n++] = 0x86084610u;
     s[n++] = 0x00002503u; s[n++] = 0x40020000u; s[n++] = 0xb00b0800u;
     for (i = 0; i < 4; i++) {
-        const uint8_t *c = q->col[i];
+        const uint8_t *c = col[i];
         if (tagged) s[n++] = 0x00000000u;
-        s[n++] = ngm_fbits(cx[i] ? q->x1 : q->x0);
-        s[n++] = ngm_fbits(cy[i] ? q->y1 : q->y0);
+        s[n++] = ngm_fbits(cx[i] ? x1 : x0);
+        s[n++] = ngm_fbits(cy[i] ? y1 : y0);
         s[n++] = ngm_fbits(0.f);
         s[n++] = (uint32_t)c[3] << 24 | (uint32_t)c[2] << 16 | (uint32_t)c[1] << 8 | c[0];
-        s[n++] = ngm_fbits(cx[i] ? umax : 0.f);
-        s[n++] = ngm_fbits(cy[i] ? vmax : 0.f);
+        s[n++] = ngm_fbits(u[i]);
+        s[n++] = ngm_fbits(v[i]);
     }
     if (tagged) { s[n++] = 0x00000003u; s[n++] = 0xf0000000u; }
     return n;
+}
+
+static inline unsigned ngm_build_ta(uint32_t *s, const ngm_quad *q, uint32_t w0, uint32_t w1,
+                                    float umax, float vmax, int tagged)
+{
+    const float u[4] = { 0.f, umax, 0.f, umax }, v[4] = { 0.f, 0.f, vmax, vmax };
+    return ngm_build_ta_uv(s, q->x0, q->y0, q->x1, q->y1, q->col, u, v, w0, w1, tagged);
 }
 
 /* the self-test case: mbxhost [3b] (314x314 random texels seed 13, face quad (-2,-2)-(239,239),

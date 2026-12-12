@@ -2591,6 +2591,95 @@ static void draw_tri(rstate *R, const vout *a, const vout *b, const vout *c) {
     for (int i = 1; i + 1 < n; i++) raster_tri(R, &src[0], &src[i], &src[i + 1]);
 }
 
+
+/* ------------------------------------------------------------ MBX offload (MBX-PLAN M2b) */
+int (*ngl_mbx_draw)(const ngl_mbx_quad *q, int copy);
+void (*ngl_mbx_compare)(const ngl_mbx_quad *q, int ring_changed);
+int ngl_mbx_check;
+unsigned long ngl_mbx_stats[4];
+static uint8_t mbx_u8(float c) { return (uint8_t)(c <= 0.f ? 0 : c >= 1.f ? 255 : (int)(c * 255.f + 0.5f)); }
+/* 1-pixel ring around [x0,x1) x [y0,y1), clipped to the draw's clip rect; returns its length */
+static int mbx_ring(const rstate *R, const ngl_mbx_quad *q, uint32_t *out, int cap) {
+    int n = 0;
+    for (int y = q->cy0 - 1; y <= q->cy1; y++)
+        for (int x = q->cx0 - 1; x <= q->cx1; x++) {
+            if (y >= q->cy0 && y < q->cy1 && x >= q->cx0 && x < q->cx1) continue;
+            if (x < R->x0 || y < R->y0 || x >= R->x1 || y >= R->y1) continue;
+            if (n < cap) memcpy(&out[n], q->dst + ((long)y * q->dstride + x) * 4, 4);
+            n++;
+        }
+    return n;
+}
+/* 1: the draw was done by MBX (skip the CPU); 0: rasterize on the CPU (*chk set: compare after) */
+static int mbx_try(rstate *R, const vout *verts, int count, unsigned mode, ngl_mbx_quad *q) {
+    ngl_ctx *C = R->C;
+    if (!ngl_mbx_draw || !R->ctex || !R->ct || !R->clin) return 0;
+    if (C->en_blend || C->en_depth || C->en_stencil || !C->cmask[0] || !C->cmask[1] || !C->cmask[2] || !C->cmask[3]) return 0;
+    const tex *t = R->ct;
+    if (t->wrap_s != GL_CLAMP_TO_EDGE || t->wrap_t != GL_CLAMP_TO_EDGE || !t->img[0][0]) return 0;
+    if (t->w[0][0] < 1 || t->h[0][0] < 1 || t->w[0][0] > 1024 || t->h[0][0] > 1024) return 0;
+    if (!R->T.color || R->T.cw < R->T.w) return 0;
+    if (!((mode == GL_TRIANGLE_STRIP || mode == GL_TRIANGLE_FAN) && count == 4) && !(mode == GL_TRIANGLES && count == 6)) return 0;
+    /* window positions; one 1/w; two distinct x and two distinct y */
+    float wx[6], wy[6], wz, iw[6];
+    for (int i = 0; i < count; i++) {
+        if (!(verts[i].clip[3] > 0.f)) return 0;
+        for (int pl = 0; pl < 6; pl++) if (!(plane_dist(verts[i].clip, pl) >= 0)) return 0;
+        to_window(R, verts[i].clip, &wx[i], &wy[i], &wz, &iw[i]);
+        if (iw[i] != iw[0]) return 0;
+    }
+    float xa = wx[0], xb = wx[0], ya = wy[0], yb = wy[0];
+    for (int i = 1; i < count; i++) { if (wx[i] < xa) xa = wx[i]; if (wx[i] > xb) xb = wx[i]; if (wy[i] < ya) ya = wy[i]; if (wy[i] > yb) yb = wy[i]; }
+    if (!(xa < xb && ya < yb)) return 0;
+    int corner[6], seen[4] = { -1, -1, -1, -1 };
+    for (int i = 0; i < count; i++) {
+        int cx = wx[i] == xa ? 0 : wx[i] == xb ? 1 : -1, cy = wy[i] == ya ? 0 : wy[i] == yb ? 2 : -1;
+        if (cx < 0 || cy < 0) return 0;
+        corner[i] = cx + cy;
+    }
+    /* the triangles: each has three distinct corners and the two missing corners are opposite */
+    int tri[2][3], nt = 2;
+    if (mode == GL_TRIANGLES) { for (int k = 0; k < 3; k++) { tri[0][k] = k; tri[1][k] = 3 + k; } }
+    else if (mode == GL_TRIANGLE_STRIP) { tri[0][0] = 0; tri[0][1] = 1; tri[0][2] = 2; tri[1][0] = 1; tri[1][1] = 2; tri[1][2] = 3; }
+    else { tri[0][0] = 0; tri[0][1] = 1; tri[0][2] = 2; tri[1][0] = 0; tri[1][1] = 2; tri[1][2] = 3; }
+    int miss[2];
+    for (int k = 0; k < nt; k++) {
+        int m = 0;
+        for (int j = 0; j < 3; j++) m |= 1 << corner[tri[k][j]];
+        if (m != 0xe && m != 0xd && m != 0xb && m != 0x7) return 0;
+        miss[k] = m == 0xe ? 0 : m == 0xd ? 1 : m == 0xb ? 2 : 3;
+    }
+    if ((miss[0] ^ miss[1]) != 3) return 0;
+    /* per corner: uv and colour; duplicates must agree (the quad is affine in them) */
+    int other = R->cm.a == R->cm.tex ? R->cm.b : R->cm.a;
+    float *FR = R->FR;
+    const prg *p = R->p;
+    for (int i = 0; i < count; i++) {
+        int vo = 0;
+        for (int m = 0; m < p->nvm; m++) { memcpy(FR + p->vm[m].fs, verts[i].var + vo, sizeof(float) * (size_t)p->vm[m].n); vo += p->vm[m].n; }
+        float u = FR[R->cm.uv], v = FR[R->cm.uv + 1];
+        uint8_t c[4] = { mbx_u8(FR[other]), mbx_u8(FR[other + 1]), mbx_u8(FR[other + 2]), mbx_u8(FR[other + 3]) };
+        int k = corner[i];
+        if (seen[k] < 0) { seen[k] = i; q->u[k] = u; q->v[k] = v; memcpy(q->col[k], c, 4); }
+        else if (q->u[k] != u || q->v[k] != v || memcmp(q->col[k], c, 4)) return 0;
+    }
+    for (int k = 0; k < 4; k++) if (seen[k] < 0) return 0;
+    q->uv01 = 1;
+    for (int k = 0; k < 4; k++) if (!(q->u[k] >= 0.f && q->u[k] <= 1.f && q->v[k] >= 0.f && q->v[k] <= 1.f)) q->uv01 = 0;
+    q->cpu_us = 0;
+    q->tex = t->img[0][0]; q->tw = t->w[0][0]; q->th = t->h[0][0];
+    q->x0 = xa; q->y0 = ya; q->x1 = xb; q->y1 = yb;
+    q->dst = R->T.color; q->dw = R->T.w; q->dh = R->T.h; q->dstride = R->T.cw;
+    /* covered pixels: centre inside [xa,xb) x [ya,yb), clipped to viewport, target and scissor */
+    q->cx0 = (int)ceilf(xa - 0.5f); q->cx1 = (int)ceilf(xb - 0.5f);
+    q->cy0 = (int)ceilf(ya - 0.5f); q->cy1 = (int)ceilf(yb - 0.5f);
+    if (q->cx0 < R->x0) q->cx0 = R->x0; if (q->cy0 < R->y0) q->cy0 = R->y0;
+    if (q->cx1 > R->x1) q->cx1 = R->x1; if (q->cy1 > R->y1) q->cy1 = R->y1;
+    if (q->cx0 >= q->cx1 || q->cy0 >= q->cy1) return 0;
+    ngl_mbx_stats[0]++;
+    return 1;
+}
+
 static void do_draw(unsigned mode, int count, unsigned itype, const void *indices, int first) {
     CTXV
     if (mode > GL_TRIANGLE_FAN) { seterr(C, GL_INVALID_ENUM); return; }
@@ -2676,6 +2765,17 @@ static void do_draw(unsigned mode, int count, unsigned itype, const void *indice
         R.x0 = C->vp[0]; R.y0 = C->vp[1]; R.x1 = C->vp[0] + C->vp[2]; R.y1 = C->vp[1] + C->vp[3];
         intersect(&R.x0, &R.y0, &R.x1, &R.y1, 0, 0, R.T.w, R.T.h);
         if (C->en_scissor) intersect(&R.x0, &R.y0, &R.x1, &R.y1, C->sc[0], C->sc[1], C->sc[2], C->sc[3]);
+        ngl_mbx_quad mq; int mchk = 0;
+        static uint32_t mring[4 * 1100];
+        int nring = 0;
+        if (R.x0 < R.x1 && R.y0 < R.y1 && mbx_try(&R, verts, count, mode, &mq)) {
+            if (ngl_mbx_check > 0) {
+                if (ngl_mbx_draw(&mq, 0)) { mchk = 1; ngl_mbx_check--; nring = mbx_ring(&R, &mq, mring, (int)(sizeof mring / sizeof mring[0])); }
+                else ngl_mbx_stats[2]++;
+            } else if (ngl_mbx_draw(&mq, 1)) { ngl_mbx_stats[1]++; R.x1 = R.x0; }   /* drawn: skip the CPU raster */
+            else ngl_mbx_stats[2]++;
+        }
+        unsigned mt0 = mchk ? pf_now() : 0;
         if (R.x0 < R.x1 && R.y0 < R.y1) {
             switch (mode) {
             case GL_TRIANGLES: for (int i = 0; i + 2 < count; i += 3) draw_tri(&R, &verts[i], &verts[i + 1], &verts[i + 2]); break;
@@ -2691,6 +2791,14 @@ static void do_draw(unsigned mode, int count, unsigned itype, const void *indice
             case GL_LINE_LOOP: for (int i = 0; i < count && count > 1; i++) raster_line(&R, &verts[i], &verts[(i + 1) % count]); break;
             case GL_POINTS: for (int i = 0; i < count; i++) if (verts[i].clip[3] > 0) raster_point(&R, &verts[i]); break;
             }
+        }
+        if (mchk) {
+            static uint32_t after[4 * 1100];
+            int na = mbx_ring(&R, &mq, after, (int)(sizeof after / sizeof after[0])), changed = 0;
+            for (int i = 0; i < na && i < nring && i < (int)(sizeof after / sizeof after[0]); i++) changed += after[i] != mring[i];
+            ngl_mbx_stats[3]++;
+            mq.cpu_us = pf_us(mt0);
+            if (ngl_mbx_compare) ngl_mbx_compare(&mq, changed);
         }
     }
     free(VR); free(FR); free(verts); free(vars);

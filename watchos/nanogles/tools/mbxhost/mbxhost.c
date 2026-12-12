@@ -364,6 +364,7 @@ static const char *VS = "attribute vec4 p; attribute vec2 t; attribute vec4 k; v
 static const char *FS = "precision mediump float; uniform sampler2D s; varying vec2 uv; varying vec4 col;"
                         "void main(){ gl_FragColor = col * texture2D(s, uv); }";
 static unsigned ngl_prog;
+static int ngl_blend_on;
 
 static void ngl_setup(void)
 {
@@ -405,7 +406,7 @@ static void ngl_render_quad(const Quad *q, const uint8_t *img, int w, int h, uin
     ngl_glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
     ngl_glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
     ngl_glUseProgram(ngl_prog); ngl_glUniform1i(ngl_glGetUniformLocation(ngl_prog, "s"), 0);
-    ngl_glDisable(GL_BLEND);
+    if (ngl_blend_on) ngl_glEnable(GL_BLEND); else ngl_glDisable(GL_BLEND);
     for (int i = 0; i < 4; i++) {
         float px = cx[i] ? q->x1 : q->x0, py = cy[i] ? q->y1 : q->y0;
 
@@ -539,6 +540,115 @@ static void guest_ref(void)
     pa_next = mark;
 }
 
+
+/* [H] the M2b offload end to end on the host: ngl's mbx_try qualifies the draw and calls this
+ * hook, which renders with the model exactly as guest/ng_mbx.c will (POT copy, shared words) */
+static uint32_t h_out[FB_W * FB_H];
+static int h_calls, h_maxe, h_ring = -1;
+static int host_mbx_draw(const ngl_mbx_quad *q, int copy)
+{
+    static uint32_t tex[1024 * 1024];
+    uint32_t s[64], w0, w1, mark = pa_next, pa;
+    unsigned lw = ngm_log2_ceil((unsigned)q->tw), lh = ngm_log2_ceil((unsigned)q->th), n, i;
+    float u[4], v[4];
+
+    if (q->dw != FB_W || q->dh != FB_H) return 0;
+    h_calls++;
+    /* as guest/ng_mbx.c: with uv in [0,1] only the reachable (tw+1) x (th+1) texels are written;
+     * the rest is garbage here, so a read outside that region shows up in H1/H2 */
+    for (i = 0; i < (1u << lw << lh); i++) tex[i] = 0xff00ff00u;
+    if (q->uv01) ngm_pot_copy_part(tex, q->tex, (unsigned)q->tw, (unsigned)q->th, (unsigned)q->tw + 1u, (unsigned)q->th + 1u);
+    else ngm_pot_copy(tex, q->tex, (unsigned)q->tw, (unsigned)q->th);
+    pa = pa_alloc((4u << lw) << lh);
+    mmu_map(TEX_VA, pa, (4u << lw) << lh);
+    for (i = 0; i < (1u << lw << lh); i++) wr32(pa + i * 4, tex[i]);
+    ngm_layer_pot((unsigned)q->tw, (unsigned)q->th, TEX_VA, &w0, &w1);
+    for (i = 0; i < 4; i++) { u[i] = q->u[i] * q->tw / (float)(1u << lw); v[i] = q->v[i] * q->th / (float)(1u << lh); }
+    n = ngm_build_ta_uv(s, q->x0, q->y0, q->x1, q->y1, q->col, u, v, w0, w1, 0);
+    core[0x63c >> 2] = 0xff00ff00u;   /* background unlike ngl's clear: a copied uncovered pixel shows */
+    mbxr_scene_begin(mbx);
+    for (i = 0; i < n; i++) mbxr_fifo_word(mbx, s[i]);
+    mbxr_doorbell(mbx, 1);
+    mbxr_fifo_word(mbx, 0xf0000000u);
+    mbxr_doorbell(mbx, 1);
+    mbxr_render(mbx, core);
+    core[0x63c >> 2] = BG_ARGB;
+    for (i = 0; i < FB_W * FB_H; i++) h_out[i] = rd32(tgt_pa + i * 4);
+    core[(0x1000 >> 2) + ((TEX_VA >> 22) & 7)] = 0;
+    pa_next = mark;
+    if (copy)
+        for (int y = q->cy0; y < q->cy1; y++)
+            for (int x = q->cx0; x < q->cx1; x++) {
+                uint32_t w = h_out[y * FB_W + x]; uint8_t *d = q->dst + ((long)y * q->dstride + x) * 4;
+                d[0] = (uint8_t)(w >> 16); d[1] = (uint8_t)(w >> 8); d[2] = (uint8_t)w; d[3] = (uint8_t)(w >> 24);
+            }
+    return 1;
+}
+static void host_mbx_compare(const ngl_mbx_quad *q, int ring)
+{
+    h_maxe = 0; h_ring = ring;
+    for (int y = q->cy0; y < q->cy1; y++)
+        for (int x = q->cx0; x < q->cx1; x++) {
+            uint32_t w = h_out[y * FB_W + x]; const uint8_t *d = q->dst + ((long)y * q->dstride + x) * 4;
+            int e[4] = { abs(d[0] - (int)(w >> 16 & 255)), abs(d[1] - (int)(w >> 8 & 255)), abs(d[2] - (int)(w & 255)), abs(d[3] - (int)(w >> 24)) };
+            for (int k = 0; k < 4; k++) if (e[k] > h_maxe) h_maxe = e[k];
+        }
+}
+static void offload_cases(void)
+{
+    static uint8_t cpu[FB_W * FB_H * 4], off[FB_W * FB_H * 4];
+    uint8_t *img = make_image(314, 314, IMG_RANDOM, 13);
+    Quad q = { -2, -2, 239, 239, { { 0 } } };
+    unsigned long st0[4];
+    int maxe = 0; long diff_out = 0, cov = 0;
+
+    rnd_state = 1000;
+    for (int v = 0; v < 4; v++) for (int k = 0; k < 4; k++) q.col[v][k] = (uint8_t)(51 + rnd() % 205);
+    printf("\n== [H] M2b offload through ngl (mbx_try + hook), face quad 314 -> 241 px, per-vertex colour\n");
+    ngl_mbx_draw = NULL; ngl_render_quad(&q, img, 314, 314, cpu);
+    ngl_mbx_draw = host_mbx_draw; ngl_mbx_compare = host_mbx_compare;
+    memcpy(st0, ngl_mbx_stats, sizeof st0); h_calls = 0;
+    ngl_render_quad(&q, img, 314, 314, off);
+    for (int i = 0; i < FB_W * FB_H; i++) {
+        int x = i % FB_W, y = i / FB_W, in = x <= 238 && y <= 238;
+        for (int k = 0; k < 4; k++) {
+            int e = abs(cpu[i * 4 + k] - off[i * 4 + k]);
+            if (in && e > maxe) maxe = e;
+            if (!in && e) diff_out++;
+        }
+        cov += in;
+    }
+    printf("[H1] copy mode: offered %lu drawn %lu hook calls %d; max |err| inside %d, outside px changed %ld\n",
+           ngl_mbx_stats[0] - st0[0], ngl_mbx_stats[1] - st0[1], h_calls, maxe, diff_out);
+    if (ngl_mbx_stats[1] - st0[1] != 1 || maxe > 1 || diff_out) { printf("  FAIL\n"); failures++; }
+    ngl_mbx_check = 1; memcpy(st0, ngl_mbx_stats, sizeof st0); h_ring = -1;
+    ngl_render_quad(&q, img, 314, 314, off);
+    printf("[H2] check mode: compared %lu, reported max |err| %d, ring changed %d, CPU result kept %s\n",
+           ngl_mbx_stats[3] - st0[3], h_maxe, h_ring, memcmp(cpu, off, sizeof cpu) ? "NO" : "yes");
+    if (ngl_mbx_stats[3] - st0[3] != 1 || h_maxe > 1 || h_ring != 0 || memcmp(cpu, off, sizeof cpu)) { printf("  FAIL\n"); failures++; }
+    ngl_mbx_check = 0; ngl_blend_on = 1; memcpy(st0, ngl_mbx_stats, sizeof st0);
+    ngl_render_quad(&q, img, 314, 314, off);
+    printf("[H3] blend on: offered %lu (must be 0)\n", ngl_mbx_stats[0] - st0[0]);
+    if (ngl_mbx_stats[0] != st0[0]) { printf("  FAIL\n"); failures++; }
+    ngl_blend_on = 0;
+    {   /* [H4] magnified 100 -> 150 px: the last pixels sample between texel 99 and the pad texel 100 */
+        uint8_t *im2 = make_image(100, 100, IMG_RANDOM, 21);
+        Quad m = { 0, 0, 150, 150, { { 0 } } };
+        int e4 = 0;
+        memcpy(m.col, q.col, sizeof m.col);
+        ngl_mbx_draw = NULL; ngl_render_quad(&m, im2, 100, 100, cpu);
+        ngl_mbx_draw = host_mbx_draw; memcpy(st0, ngl_mbx_stats, sizeof st0);
+        ngl_render_quad(&m, im2, 100, 100, off);
+        for (int i = 0; i < FB_W * FB_H * 4; i++) { int e = abs(cpu[i] - off[i]); if (e > e4) e4 = e; }
+        printf("[H4] magnified 100 -> 150 px: drawn %lu, max |err| %d\n", ngl_mbx_stats[1] - st0[1], e4);
+        if (ngl_mbx_stats[1] - st0[1] != 1 || e4 > 1) { printf("  FAIL\n"); failures++; }
+        free(im2);
+    }
+    ngl_mbx_draw = NULL; ngl_mbx_compare = NULL;
+    (void)cov;
+    free(img);
+}
+
 int main(void)
 {
     /* the ngl_ctex_test face quad: 241 x 241 px at (-2, -2), uv 0..1 */
@@ -591,6 +701,7 @@ int main(void)
     control_w1_clear = 0;
 
     guest_ref();
+    offload_cases();
     printf("\nRESULT: %s (%d failed)\n", failures ? "FAIL" : "DONE", failures);
     return failures != 0;
 }

@@ -285,8 +285,11 @@ static void (*p_dispatch_async_f)(void *, void *, void (*)(void *));
 static void *p_main_q;
 static int g_vidlog, g_novidfix;      /* probe word "vidlog": AVPlayerItem status/error for the Motion and Time-Lapse faces */
 static int g_wdlog;       /* probe word "wdlog": log what Carousel's transaction watchdog fires on (F-030) */
+static int g_mbxrt;       /* probe word "mbxrt": keep the RT boost AppleMBXDevice gives the first submitter */
 static int g_mbxq;        /* probe word "mbxq": MBX scene self-test (MBX-PLAN M2a) */
 extern void ngm_selftest(void (*log)(const char *));
+extern void ngm_install(void (*log)(const char *), int check);
+static int g_mbx;         /* probe word "mbx": offload opaque ctex quads to MBX (M2b); "mbxchk" compares with the CPU */
 static int g_acceltest;   /* probe word "acceltest": ask the accelerometer for 50 ms samples (0032 check) */
 static int g_blitgl;      /* probe word "blitgl": NanoGLES drawables and glClear on the blitter */
 static int g_blitu;       /* probe word "blitu": user-space N31Blit self-test (ng_blit.c) */
@@ -795,6 +798,17 @@ static void ctex_report(int same);
 static void neon_report(int what, int same);
 static int has_sub(const char *h, const char *n) {
     for (; *h; h++) { const char *a = h, *b = n; while (*a && *b && *a == *b) { a++; b++; } if (!*b) return 1; }
+    return 0;
+}
+/* n as a whole word (bounded by start, end or a non-alphanumeric byte) */
+static int has_word(const char *h, const char *n) {
+    for (const char *s = h; *s; s++) {
+        const char *a = s, *b = n; while (*a && *b && *a == *b) { a++; b++; }
+        if (*b) continue;
+        int lb = s == h || !((s[-1] >= 'a' && s[-1] <= 'z') || (s[-1] >= '0' && s[-1] <= '9'));
+        int rb = !((*a >= 'a' && *a <= 'z') || (*a >= '0' && *a <= '9'));
+        if (lb && rb) return 1;
+    }
     return 0;
 }
 /* ---- img2x: 1x screen, 2x-only assets (F-016, ADR-008) -------------------------
@@ -2136,6 +2150,8 @@ static int flag_on(void) {
         }
         g_acceltest = has_sub(b, "acceltest");
         g_mbxq = has_sub(b, "mbxq");
+        g_mbxrt = has_sub(b, "mbxrt");
+        g_mbx = has_word(b, "mbx") ? 1 : has_sub(b, "mbxchk") ? 2 : 0;
         g_wdlog = has_sub(b, "wdlog");
         g_vidlog = has_sub(b, "vidlog");
         g_novidfix = has_sub(b, "novidfix");
@@ -3814,6 +3830,7 @@ __attribute__((constructor)) static void ng_route_init(void) {
     if (g_audiotest) install_audiotest();
     if (g_blitu) ngb_selftest(ngl_log_sink);
     if (g_mbxq) ngm_selftest(ngl_log_sink);
+    if (g_mbx) { extern int ngm_keep_rt; ngm_keep_rt = g_mbxrt; ngm_install(ngl_log_sink, g_mbx == 2); }
     if (g_acceltest) {
         /* The accelerometer service (0xff00/3, IOS7LeoHIDTouch) gets an explicit ReportInterval,
          * as locationd's step counter would ask through the HID event system. */

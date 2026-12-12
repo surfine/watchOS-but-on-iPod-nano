@@ -68,6 +68,29 @@ typedef struct ngl_hw {
 } ngl_hw;
 void ngl_set_hw(const ngl_hw *hw);
 
+/* MBX offload of one opaque colour x texture quad (MBX-PLAN.md M2b). ngl fills the
+ * descriptor for a draw that qualifies (ctex shader, level-0 bilinear clamp texture,
+ * no blend/depth/stencil, full colour mask, one axis-aligned affine quad) and calls
+ * ngl_mbx_draw. Corners: 0 (x0,y0) 1 (x1,y0) 2 (x0,y1) 3 (x1,y1) in window pixels.
+ * The hook renders into its own target; with copy = 1 it writes the covered pixels
+ * [cx0,cx1) x [cy0,cy1) into dst (RGBA bytes, stride dstride pixels) and returns 1, and
+ * ngl skips the CPU raster. ngl_mbx_check > 0: ngl calls it with copy = 0, rasterizes
+ * on the CPU as usual, then calls ngl_mbx_compare; the hook compares its pixels with dst. */
+typedef struct ngl_mbx_quad {
+    const uint8_t *tex; int tw, th;          /* level 0, RGBA bytes */
+    float x0, y0, x1, y1;
+    float u[4], v[4];
+    uint8_t col[4][4];                       /* RGBA per corner */
+    uint8_t *dst; int dw, dh, dstride;
+    int cx0, cy0, cx1, cy1;
+    int uv01;                                /* every u, v in [0,1] */
+    unsigned cpu_us;                         /* check mode: CPU raster time of this draw */
+} ngl_mbx_quad;
+extern int (*ngl_mbx_draw)(const ngl_mbx_quad *q, int copy);
+extern void (*ngl_mbx_compare)(const ngl_mbx_quad *q, int ring_changed);   /* ring: CPU pixels drawn just outside [cx0,cx1) x [cy0,cy1) */
+extern int ngl_mbx_check;                   /* > 0: compare this many draws, CPU result kept */
+extern unsigned long ngl_mbx_stats[4];      /* offered, drawn by MBX, rejected by the hook, compared */
+
 /* Rectangle census line i (0 sorts; largest pixel count first), 0 when there is no line i. */
 int ngl_rect_report(int i, char *buf, int cap);
 int ngl_prog_report(int i, char *buf, int cap);
