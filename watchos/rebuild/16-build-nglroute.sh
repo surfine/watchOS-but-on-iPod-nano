@@ -163,13 +163,14 @@ if [ -f "$blob_src" ]; then
 fi
 # objc_msgSend is called through an exact typed signature per call site.
 clang $CF -Wno-cast-function-type-mismatch -I "$ng/sw" -c "$ng/guest/ng_route.c" -o "$work/ng_route.o"
+clang $CF -c "$ng/guest/ng_blit.c" -o "$work/ng_blit.o"
 
 mkdir -p "$(dirname "$out")"
 echo "== linking $out"
 set +e
 "$LD" -arch armv7k -dylib -ios_version_min 9.0 \
     -install_name /usr/lib/libn31ui.dylib \
-    "$work/caprobe.o" "$work/ng_route.o" "$work/ngl.o" "$work/ngsl.o" $aot_obj $cache_obj \
+    "$work/caprobe.o" "$work/ng_route.o" "$work/ng_blit.o" "$work/ngl.o" "$work/ngsl.o" $aot_obj $cache_obj \
     "$work/libSystem.B.dylib" "$work/VideoToolbox.dylib" "$work/CoreMedia.dylib" -o "$out" 2>&1 | grep -v 'static initializer'
 ldrc=${PIPESTATUS[0]}
 set -e

@@ -35,6 +35,7 @@
 
 #include "ngl.h"
 #include "ngsl.h"
+#include "ng_blit.h"
 
 extern void *dlsym(void *, const char *);
 extern void *dlopen(const char *, int);
@@ -284,6 +285,7 @@ static void (*p_dispatch_async_f)(void *, void *, void (*)(void *));
 static void *p_main_q;
 static int g_vidlog, g_novidfix;      /* probe word "vidlog": AVPlayerItem status/error for the Motion and Time-Lapse faces */
 static int g_wdlog;       /* probe word "wdlog": log what Carousel's transaction watchdog fires on (F-030) */
+static int g_blitu;       /* probe word "blitu": user-space N31Blit self-test (ng_blit.c) */
 static int g_audiotest;   /* probe word "audiotest": Carousel plays a generated 440 Hz tone (minimal sound test) */
 static void *(*p_malloc)(unsigned long);
 static int (*p_IOSurfaceLock)(void *, unsigned, unsigned *);
@@ -2106,6 +2108,7 @@ static int flag_on(void) {
             g_sg_k = K; g_sg_m = M; break;
         }
         g_audiotest = has_sub(b, "audiotest");
+        g_blitu = has_sub(b, "blitu");
         g_wdlog = has_sub(b, "wdlog");
         g_vidlog = has_sub(b, "vidlog");
         g_novidfix = has_sub(b, "novidfix");
@@ -3772,6 +3775,7 @@ __attribute__((constructor)) static void ng_route_init(void) {
     if (flags & 33554432) install_zoomprobe();
     if (flags & 134217728) install_crownlog();
     if (g_audiotest) install_audiotest();
+    if (g_blitu) ngb_selftest(ngl_log_sink);
     if (g_wdlog) install_wdlog();
     if ((flags & 1) && !g_novidfix) install_vidfix();
     if (g_vidlog) install_vidlog();

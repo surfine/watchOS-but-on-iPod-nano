@@ -1,0 +1,544 @@
+diff -ruN a/xnu/iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/AppleARMPE.cpp b/xnu/iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/AppleARMPE.cpp
+--- a/xnu/iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/AppleARMPE.cpp
++++ b/xnu/iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/AppleARMPE.cpp
+@@ -1,142 +1,144 @@
+-//
+-//  AppleARMPE.cpp
+-//  AppleARMPlatform
+-//
+-//  Created by rms on 5/21/13.
+-//  Copyright (c) 2013 rms. All rights reserved.
+-//
+-
+-#include "AppleARMPE.h"
+-#include <kern/debug.h>
+-#include <pexpert/device_tree.h>
+-
+-#define HIGH_SCORE  100000
+-#define super IOPlatformExpert
+-
+-OSDefineMetaClassAndStructors(AppleARMPE, IODTPlatformExpert);
+-
+-bool AppleARMPE::init(OSDictionary * propTable)
+-{
+-    if (!super::init(propTable)) {
+-        panic("IOPlatformExpert failed to initialize");
+-    }
+-    return true;
+-}
+-
+-extern const IORegistryPlane *gIODTPlane;
+-#if defined(BOARD_CONFIG_QSD8250_LEO)
+-extern void ios7leo_register_sd(IOService *platform);
+-extern void ios7leo_register_display(IOService *platform);
+-extern void ios7leo_prepare_root_file();
+-extern void ios7leo_register_hid_touch(IOService *platform);
+-extern "C" void ios7leo_prepare_log_reader(void);
+-#endif
+-#if BOARD_CONFIG_ARMPBA8
+-extern void ios7lab_register_display(IOService *platform);
+-extern void ios7lab_register_hid_touch(IOService *platform);
+-extern void ios7lab_register_sd(IOService *platform);
+-#endif
+-#if defined(BOARD_CONFIG_S5L8740_N31)
+-extern void n31_register_storage(IOService *platform);
+-extern void n31_register_pmu(IOService *platform);
+-extern void n31_register_peripherals(IOService *platform);
+-extern "C" void n31_register_mbx(IOService *platform);
+-extern void ios7leo_register_display(IOService *platform);
+-extern void ios7leo_register_hid_touch(IOService *platform);
+-#endif
+-
+-void AppleARMPE::registerNVRAMController(IONVRAMController * caller)
+-{
+-    publishResource("IONVRAM");
+-}
+-
+-bool AppleARMPE::start(IOService * provider)
+-{
+-    DTEntry entry;
+-    char *dtype;
+-    unsigned int size;
+-
+-    IOLog("AppleARMPE::start: Welcome to the NeXT generation.\n");
+-
+-    if (!super::start(provider)) {
+-        panic("IOPlatformExpert failed to start");
+-    }
+-
+-    removeProperty(kIOPlatformMapperPresentKey);
+-    assert(IOService::getPlatform() == this);
+-
+-    registerService();
+-
+-    /*
+-     * Let these time out to let everything else initialize right. 
+-     */
+-#if 0
+-    publishResource("IONVRAM");
+-    publishResource("IORTC");
+-#endif
+-
+-    OSData *        prop;
+-    bool        ok = false;
+-
+-    prop = (OSData *) getProvider()->getProperty( gIODTModelKey );
+-    ok = (0 != prop);
+-
+-    if( ok )
+-        populate_model_name((char *) prop->getBytesNoCopy());
+-    else
+-        populate_model_name("Power Macintosh");
+-
+-#if BOARD_CONFIG_ARMPBA8
+-    ios7lab_register_display(this);
+-    ios7lab_register_hid_touch(this);
+-    ios7lab_register_sd(this);
+-#endif
+-#if defined(BOARD_CONFIG_QSD8250_LEO)
+-    ios7leo_register_display(this);
+-    ios7leo_prepare_root_file();
+-    ios7leo_prepare_log_reader(); /* optional owned logger before rawmedia publication */
+-    ios7leo_register_sd(this);
+-    ios7leo_register_hid_touch(this);
+-#endif
+-#if defined(BOARD_CONFIG_S5L8740_N31)
+-    ios7leo_register_display(this);
+-    n31_register_mbx(this);
+-    n31_register_pmu(this);
+-    n31_register_peripherals(this);
+-    n31_register_storage(this);
+-    ios7leo_register_hid_touch(this);
+-#endif
+-    return true;
+-}
+-
+-const char *AppleARMPE::deleteList(void)
+-{
+-    return "";
+-}
+-
+-const char *AppleARMPE::excludeList(void)
+-{
+-    return ("'chosen', 'memory', 'options', 'aliases'");
+-}
+-
+-IOService *AppleARMPE::probe(IOService * provider, SInt32 * score)
+-{
+-    return this;
+-}
+-
+-bool AppleARMPE::getMachineName(char *name, int maxLength)
+-{
+-    OSData *        prop;
+-    bool        ok = false;
+-
+-    maxLength--;
+-    prop = (OSData *) getProvider()->getProperty( gIODTModelKey );
+-    ok = (0 != prop);
+-
+-    if( ok )
+-        strlcpy( name, (const char *) prop->getBytesNoCopy(), maxLength );
+-    else 
+-        strlcpy( name, "Power Macintosh", maxLength );
+-    
+-    return(true);
+-}
++//
++//  AppleARMPE.cpp
++//  AppleARMPlatform
++//
++//  Created by rms on 5/21/13.
++//  Copyright (c) 2013 rms. All rights reserved.
++//
++
++#include "AppleARMPE.h"
++#include <kern/debug.h>
++#include <pexpert/device_tree.h>
++
++#define HIGH_SCORE  100000
++#define super IOPlatformExpert
++
++OSDefineMetaClassAndStructors(AppleARMPE, IODTPlatformExpert);
++
++bool AppleARMPE::init(OSDictionary * propTable)
++{
++    if (!super::init(propTable)) {
++        panic("IOPlatformExpert failed to initialize");
++    }
++    return true;
++}
++
++extern const IORegistryPlane *gIODTPlane;
++#if defined(BOARD_CONFIG_QSD8250_LEO)
++extern void ios7leo_register_sd(IOService *platform);
++extern void ios7leo_register_display(IOService *platform);
++extern void ios7leo_prepare_root_file();
++extern void ios7leo_register_hid_touch(IOService *platform);
++extern "C" void ios7leo_prepare_log_reader(void);
++#endif
++#if BOARD_CONFIG_ARMPBA8
++extern void ios7lab_register_display(IOService *platform);
++extern void ios7lab_register_hid_touch(IOService *platform);
++extern void ios7lab_register_sd(IOService *platform);
++#endif
++#if defined(BOARD_CONFIG_S5L8740_N31)
++extern void n31_register_storage(IOService *platform);
++extern void n31_register_pmu(IOService *platform);
++extern void n31_register_peripherals(IOService *platform);
++extern "C" void n31_register_mbx(IOService *platform);
++extern "C" void n31_register_blit(IOService *platform);
++extern void ios7leo_register_display(IOService *platform);
++extern void ios7leo_register_hid_touch(IOService *platform);
++#endif
++
++void AppleARMPE::registerNVRAMController(IONVRAMController * caller)
++{
++    publishResource("IONVRAM");
++}
++
++bool AppleARMPE::start(IOService * provider)
++{
++    DTEntry entry;
++    char *dtype;
++    unsigned int size;
++
++    IOLog("AppleARMPE::start: Welcome to the NeXT generation.\n");
++
++    if (!super::start(provider)) {
++        panic("IOPlatformExpert failed to start");
++    }
++
++    removeProperty(kIOPlatformMapperPresentKey);
++    assert(IOService::getPlatform() == this);
++
++    registerService();
++
++    /*
++     * Let these time out to let everything else initialize right. 
++     */
++#if 0
++    publishResource("IONVRAM");
++    publishResource("IORTC");
++#endif
++
++    OSData *        prop;
++    bool        ok = false;
++
++    prop = (OSData *) getProvider()->getProperty( gIODTModelKey );
++    ok = (0 != prop);
++
++    if( ok )
++        populate_model_name((char *) prop->getBytesNoCopy());
++    else
++        populate_model_name("Power Macintosh");
++
++#if BOARD_CONFIG_ARMPBA8
++    ios7lab_register_display(this);
++    ios7lab_register_hid_touch(this);
++    ios7lab_register_sd(this);
++#endif
++#if defined(BOARD_CONFIG_QSD8250_LEO)
++    ios7leo_register_display(this);
++    ios7leo_prepare_root_file();
++    ios7leo_prepare_log_reader(); /* optional owned logger before rawmedia publication */
++    ios7leo_register_sd(this);
++    ios7leo_register_hid_touch(this);
++#endif
++#if defined(BOARD_CONFIG_S5L8740_N31)
++    ios7leo_register_display(this);
++    n31_register_mbx(this);
++    n31_register_pmu(this);
++    n31_register_peripherals(this);
++    n31_register_blit(this);
++    n31_register_storage(this);
++    ios7leo_register_hid_touch(this);
++#endif
++    return true;
++}
++
++const char *AppleARMPE::deleteList(void)
++{
++    return "";
++}
++
++const char *AppleARMPE::excludeList(void)
++{
++    return ("'chosen', 'memory', 'options', 'aliases'");
++}
++
++IOService *AppleARMPE::probe(IOService * provider, SInt32 * score)
++{
++    return this;
++}
++
++bool AppleARMPE::getMachineName(char *name, int maxLength)
++{
++    OSData *        prop;
++    bool        ok = false;
++
++    maxLength--;
++    prop = (OSData *) getProvider()->getProperty( gIODTModelKey );
++    ok = (0 != prop);
++
++    if( ok )
++        strlcpy( name, (const char *) prop->getBytesNoCopy(), maxLength );
++    else 
++        strlcpy( name, "Power Macintosh", maxLength );
++    
++    return(true);
++}
+diff -ruN a/xnu/iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/N31BlitService.cpp b/xnu/iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/N31BlitService.cpp
+--- a/xnu/iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/N31BlitService.cpp
++++ b/xnu/iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/N31BlitService.cpp
+@@ -0,0 +1,199 @@
++/*
++ * N31BlitService.cpp - publishes the 2D blitter (n31_blit_hw.c) to user space.
++ * ABI in n31_blit_abi.h. Published only when the engine answers at boot.
++ */
++#include <IOKit/IOService.h>
++#include <IOKit/IOUserClient.h>
++#include <IOKit/IOBufferMemoryDescriptor.h>
++#include <IOKit/IOLib.h>
++#include <IOKit/IOLocks.h>
++#include <string.h>
++#include "n31_blit_hw.h"
++#include "n31_blit_abi.h"
++
++extern "C" {
++extern void flush_dcache(vm_offset_t va, unsigned length, int phys);
++extern void invalidate_dcache(vm_offset_t va, unsigned length, int phys);
++}
++
++static IOLock *gBlitLock;   /* one engine: serialize every submit */
++
++class N31Blit : public IOService {
++	OSDeclareDefaultStructors(N31Blit)
++public:
++	virtual IOReturn newUserClient(task_t task, void *security, UInt32 type,
++	                               OSDictionary *properties, IOUserClient **handler) override;
++};
++
++class N31BlitUserClient : public IOUserClient {
++	OSDeclareDefaultStructors(N31BlitUserClient)
++	struct Buf { IOBufferMemoryDescriptor *md; uint32_t phys, w, h, stride, bytes; };
++	Buf fBuf[N31_BLIT_MAX_BUFS];
++	bool fTouched[N31_BLIT_MAX_BUFS], fWritten[N31_BLIT_MAX_BUFS];
++	IOReturn doAlloc(IOExternalMethodArguments *a);
++	IOReturn doSubmit(IOExternalMethodArguments *a);
++	IOReturn doFree(IOExternalMethodArguments *a);
++	bool rectOk(uint32_t h, uint32_t x, uint32_t y, uint32_t w, uint32_t hh) const;
++public:
++	virtual bool initWithTask(task_t task, void *security, UInt32 type, OSDictionary *props) override;
++	virtual IOReturn clientClose(void) override;
++	virtual void free(void) override;
++	virtual IOReturn externalMethod(uint32_t selector, IOExternalMethodArguments *args,
++	                                IOExternalMethodDispatch *dispatch, OSObject *target, void *reference) override;
++	virtual IOReturn clientMemoryForType(UInt32 type, IOOptionBits *options, IOMemoryDescriptor **memory) override;
++};
++
++OSDefineMetaClassAndStructors(N31Blit, IOService)
++OSDefineMetaClassAndStructors(N31BlitUserClient, IOUserClient)
++
++IOReturn N31Blit::newUserClient(task_t task, void *security, UInt32 type,
++                                OSDictionary *properties, IOUserClient **handler)
++{
++	if (!handler) return kIOReturnBadArgument;
++	*handler = NULL;
++	N31BlitUserClient *uc = new N31BlitUserClient;
++	if (!uc) return kIOReturnNoMemory;
++	if (!uc->initWithTask(task, security, type, properties)) { uc->release(); return kIOReturnNoMemory; }
++	if (!uc->attach(this)) { uc->release(); return kIOReturnError; }
++	if (!uc->start(this)) { uc->detach(this); uc->release(); return kIOReturnError; }
++	*handler = uc;
++	return kIOReturnSuccess;
++}
++
++bool N31BlitUserClient::initWithTask(task_t task, void *security, UInt32 type, OSDictionary *props)
++{
++	bzero(fBuf, sizeof(fBuf));
++	return IOUserClient::initWithTask(task, security, type, props);
++}
++
++IOReturn N31BlitUserClient::clientClose(void)
++{
++	terminate();
++	return kIOReturnSuccess;
++}
++
++void N31BlitUserClient::free(void)
++{
++	for (unsigned i = 0; i < N31_BLIT_MAX_BUFS; i++)
++		if (fBuf[i].md) { fBuf[i].md->release(); fBuf[i].md = NULL; }
++	IOUserClient::free();
++}
++
++IOReturn N31BlitUserClient::doAlloc(IOExternalMethodArguments *a)
++{
++	if (a->scalarInputCount != 2 || a->scalarOutputCount < 2) return kIOReturnBadArgument;
++	uint32_t w = (uint32_t)a->scalarInput[0], h = (uint32_t)a->scalarInput[1];
++	if (!w || !h || w > N31_BLIT_MAX_DIM || h > N31_BLIT_MAX_DIM) return kIOReturnBadArgument;
++	unsigned slot = 0;
++	while (slot < N31_BLIT_MAX_BUFS && fBuf[slot].md) slot++;
++	if (slot == N31_BLIT_MAX_BUFS) return kIOReturnNoResources;
++	uint32_t bytes = (w * h * 4u + PAGE_SIZE - 1u) & ~(uint32_t)(PAGE_SIZE - 1u);
++	IOBufferMemoryDescriptor *md = IOBufferMemoryDescriptor::withOptions(
++		kIODirectionInOut | kIOMemoryKernelUserShared | kIOMemoryPhysicallyContiguous, bytes, PAGE_SIZE);
++	if (!md) return kIOReturnNoMemory;
++	IOByteCount seg = 0;
++	IOPhysicalAddress pa = md->getPhysicalSegment(0, &seg);
++	if (!pa || seg < bytes) { md->release(); return kIOReturnNoMemory; }
++	bzero(md->getBytesNoCopy(), bytes);
++	flush_dcache((vm_offset_t)pa, bytes, 1);
++	fBuf[slot].md = md; fBuf[slot].phys = (uint32_t)pa;
++	fBuf[slot].w = w; fBuf[slot].h = h; fBuf[slot].stride = w; fBuf[slot].bytes = bytes;
++	a->scalarOutput[0] = slot + 1u;   /* handle 0 is never valid */
++	a->scalarOutput[1] = w;
++	a->scalarOutputCount = 2;
++	return kIOReturnSuccess;
++}
++
++IOReturn N31BlitUserClient::doFree(IOExternalMethodArguments *a)
++{
++	if (a->scalarInputCount != 1) return kIOReturnBadArgument;
++	uint32_t hd = (uint32_t)a->scalarInput[0];
++	if (!hd || hd > N31_BLIT_MAX_BUFS || !fBuf[hd - 1].md) return kIOReturnBadArgument;
++	fBuf[hd - 1].md->release();
++	bzero(&fBuf[hd - 1], sizeof(fBuf[0]));
++	return kIOReturnSuccess;
++}
++
++bool N31BlitUserClient::rectOk(uint32_t hd, uint32_t x, uint32_t y, uint32_t w, uint32_t h) const
++{
++	if (!hd || hd > N31_BLIT_MAX_BUFS || !fBuf[hd - 1].md) return false;
++	const Buf &b = fBuf[hd - 1];
++	return w && h && x < b.w && y < b.h && w <= b.w - x && h <= b.h - y;
++}
++
++IOReturn N31BlitUserClient::doSubmit(IOExternalMethodArguments *a)
++{
++	if (!a->structureInput || a->structureInputSize % sizeof(n31_blit_op) || a->scalarOutputCount < 1)
++		return kIOReturnBadArgument;
++	uint32_t n = a->structureInputSize / sizeof(n31_blit_op);
++	if (!n || n > N31_BLIT_MAX_OPS) return kIOReturnBadArgument;
++	const n31_blit_op *op = (const n31_blit_op *)a->structureInput;
++	bzero(fTouched, sizeof(fTouched)); bzero(fWritten, sizeof(fWritten));
++	for (uint32_t i = 0; i < n; i++) {   /* validate everything before touching the engine */
++		if (!rectOk(op[i].dst, op[i].dx, op[i].dy, op[i].w, op[i].h)) return kIOReturnBadArgument;
++		if (op[i].op != N31_BLIT_FILL && !rectOk(op[i].src, op[i].sx, op[i].sy, op[i].w, op[i].h))
++			return kIOReturnBadArgument;
++		if (op[i].op < N31_BLIT_FILL || op[i].op > N31_BLIT_OVER) return kIOReturnBadArgument;
++		fTouched[op[i].dst - 1] = fWritten[op[i].dst - 1] = true;
++		if (op[i].op != N31_BLIT_FILL) fTouched[op[i].src - 1] = true;
++	}
++	for (unsigned k = 0; k < N31_BLIT_MAX_BUFS; k++)
++		if (fTouched[k]) flush_dcache((vm_offset_t)fBuf[k].phys, fBuf[k].bytes, 1);
++	uint32_t done = 0;
++	IOLockLock(gBlitLock);
++	for (; done < n; done++) {
++		const n31_blit_op &o = op[done];
++		const Buf &d = fBuf[o.dst - 1];
++		struct n31_blit_surf D = { d.phys, d.stride, 6u };
++		int ok;
++		if (o.op == N31_BLIT_FILL) ok = n31_blit_fill(&D, o.dx, o.dy, o.w, o.h, o.color);
++		else {
++			const Buf &s = fBuf[o.src - 1];
++			struct n31_blit_surf Sf = { s.phys, s.stride, 6u };
++			ok = o.op == N31_BLIT_COPY ? n31_blit_copy(&Sf, o.sx, o.sy, &D, o.dx, o.dy, o.w, o.h)
++			                           : n31_blit_over(&Sf, o.sx, o.sy, &D, o.dx, o.dy, o.w, o.h);
++		}
++		if (!ok) break;
++	}
++	IOLockUnlock(gBlitLock);
++	for (unsigned k = 0; k < N31_BLIT_MAX_BUFS; k++)
++		if (fWritten[k]) invalidate_dcache((vm_offset_t)fBuf[k].phys, fBuf[k].bytes, 1);
++	a->scalarOutput[0] = done;
++	a->scalarOutputCount = 1;
++	return done == n ? kIOReturnSuccess : kIOReturnTimeout;
++}
++
++IOReturn N31BlitUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments *args,
++                                           IOExternalMethodDispatch *, OSObject *, void *)
++{
++	if (!args || args->structureInputDescriptor || args->structureOutputDescriptor) return kIOReturnBadArgument;
++	switch (selector) {
++	case N31_BLIT_SEL_ALLOC:  return doAlloc(args);
++	case N31_BLIT_SEL_SUBMIT: return doSubmit(args);
++	case N31_BLIT_SEL_FREE:   return doFree(args);
++	}
++	return kIOReturnUnsupported;
++}
++
++IOReturn N31BlitUserClient::clientMemoryForType(UInt32 type, IOOptionBits *options, IOMemoryDescriptor **memory)
++{
++	if (!memory || !type || type > N31_BLIT_MAX_BUFS || !fBuf[type - 1].md) return kIOReturnBadArgument;
++	fBuf[type - 1].md->retain();
++	*memory = fBuf[type - 1].md;
++	if (options) *options = 0;
++	return kIOReturnSuccess;
++}
++
++extern "C" void n31_register_blit(IOService *platform)
++{
++	if (!platform || !n31_blit_init()) return;
++	if (!gBlitLock) gBlitLock = IOLockAlloc();
++	N31Blit *svc = new N31Blit;
++	if (!svc) return;
++	if (svc->init() && svc->attach(platform)) {
++		svc->setName("N31Blit");
++		if (svc->start(platform)) { svc->registerService(); IOLog("N31Blit: published\n"); }
++		else svc->detach(platform);
++	}
++	svc->release();
++}
+diff -ruN a/xnu/iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/n31_blit_abi.h b/xnu/iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/n31_blit_abi.h
+--- a/xnu/iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/n31_blit_abi.h
++++ b/xnu/iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/n31_blit_abi.h
+@@ -0,0 +1,39 @@
++/*
++ * n31_blit_abi.h - user-space interface of the N31Blit service (0x39000000 2D blitter).
++ * Shared by the kernel (N31BlitService.cpp) and user space (NanoGLES).
++ *
++ * Open: IOServiceGetMatchingService(IOServiceMatching("N31Blit")), IOServiceOpen(type 0).
++ *  sel 0 ALLOC   scalar in {w, h}      -> scalar out {handle, stride_px}
++ *                then IOConnectMapMemory(type = handle) maps the buffer (cached, ARGB8888,
++ *                physically contiguous, zero filled).
++ *  sel 1 SUBMIT  struct in n31_blit_op[n] (n <= N31_BLIT_MAX_OPS) -> scalar out {ops done}
++ *                Synchronous. The kernel cleans the touched buffers from the data cache
++ *                before the blits and invalidates the destinations after.
++ *  sel 2 FREE    scalar in {handle}
++ * Channel order does not matter for fill and copy; for OVER the alpha must be the top byte
++ * of each 32-bit pixel (RGBA bytes in memory qualify) and the source must be premultiplied.
++ */
++#ifndef N31_BLIT_ABI_H
++#define N31_BLIT_ABI_H
++#include <stdint.h>
++
++#define N31_BLIT_SEL_ALLOC  0u
++#define N31_BLIT_SEL_SUBMIT 1u
++#define N31_BLIT_SEL_FREE   2u
++#define N31_BLIT_MAX_BUFS   6u
++#define N31_BLIT_MAX_DIM    1024u
++#define N31_BLIT_MAX_OPS    64u
++
++#define N31_BLIT_FILL 1u   /* dst rect = color */
++#define N31_BLIT_COPY 2u   /* dst rect = src rect */
++#define N31_BLIT_OVER 3u   /* dst rect = src + dst * (1 - src.a), premultiplied */
++
++typedef struct n31_blit_op {
++	uint32_t op;
++	uint32_t src, sx, sy;   /* src handle; unused for FILL */
++	uint32_t dst, dx, dy;
++	uint32_t w, h;
++	uint32_t color;         /* FILL only: the 32-bit pixel value to store */
++} n31_blit_op;               /* 40 bytes */
++
++#endif
+diff -ruN a/xnu/iokit/conf/files.arm b/xnu/iokit/conf/files.arm
+--- a/xnu/iokit/conf/files.arm
++++ b/xnu/iokit/conf/files.arm
+@@ -57,3 +57,4 @@
+ iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/n31_blit_hw.c standard
+ iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/AppleMBXDevice.cpp optional iokitcpp
+ iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/N31Peripherals.cpp optional iokitcpp
++iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/N31BlitService.cpp optional iokitcpp
