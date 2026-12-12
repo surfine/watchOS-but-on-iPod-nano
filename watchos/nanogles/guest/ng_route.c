@@ -577,6 +577,7 @@ static signed char imp_present(id self, SEL _cmd, unsigned target) {
     if (d->presents == 120 || (d->presents % 600) == 0) {
         char rl[320];
         for (int i = 0; i < 33 && ngl_rect_report(i, rl, sizeof rl); i++) { g_ln = 0; lb_s("[NGLR] rects "); lb_d(i); lb_s(" "); lb_s(rl); lb_flush(); }
+        for (int i = 0; i < 49 && ngl_prog_report(i, rl, sizeof rl); i++) { g_ln = 0; lb_s("[NGLR] progs "); lb_d(i); lb_s(" "); lb_s(rl); lb_flush(); }
     }
 #ifdef NB05_PROF
     if ((d->presents % 240) == 0) nb05_dump("present");

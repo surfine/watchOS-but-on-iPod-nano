@@ -2120,6 +2120,7 @@ static void stencil_write(ngl_ctx *C, uint8_t *s, unsigned op, int back) {
     *s = (uint8_t)((*s & ~wm) | (nv & wm));
 }
 
+static unsigned long long *g_pk_cur;
 /* shade and write one fragment; vars already interpolated into the FS inputs */
 static void fragment(rstate *R, int x, int y, float z, float invw, int front, const float *pc) {
     ngl_ctx *C = R->C;
@@ -2128,6 +2129,7 @@ static void fragment(rstate *R, int x, int y, float z, float invw, int front, co
     long pix = (long)y * R->T.w + x;
     int back = !front;
     C->st.fragments++;
+    if (g_pk_cur) ++*g_pk_cur;
     if (R->rect_tri) { C->st.rect_frags++; if (FS->ncode <= NGL_SIMPLE_FS) C->st.simple_frags++; }
     if (FS->fragcoord_off >= 0) { FR[FS->fragcoord_off] = x + 0.5f; FR[FS->fragcoord_off + 1] = y + 0.5f; FR[FS->fragcoord_off + 2] = z; FR[FS->fragcoord_off + 3] = invw; }
     if (FS->frontfacing_off >= 0) FR[FS->frontfacing_off] = (float)front;
@@ -2289,6 +2291,32 @@ int ngl_rect_report(int i, char *b, int cap) {
         n = rk_put(b, n, cap, " uv*1e4 ");
         for (int q = 0; q < 4; q++) { if (q) n = rk_put(b, n, cap, q == 2 ? " " : ".."); n = rk_sint(b, n, cap, (long)(k->uv[q] * 10000.f)); }
     }
+    return 1;
+}
+
+/* Program census (ngl_prog_report): shaded fragments per fragment program and blend state over
+ * every draw, to size what a fixed-function (MBX texenv) path could take. 48 keys. */
+typedef struct prog_key { const ngsl_shader *fs; uint64_t phash; int ncode, blend; unsigned bs, bd;
+                          unsigned long long frags; unsigned draws; } prog_key;
+static prog_key g_pk[48]; static int g_npk; static unsigned long long g_pk_other;
+static void prog_census_begin(ngl_ctx *C, const ngsl_shader *FS) {
+    unsigned bs = C->en_blend ? C->blend_src[0] : 0, bd = C->en_blend ? C->blend_dst[0] : 0;
+    prog_key *k = NULL;
+    for (int i = 0; i < g_npk; i++) if ((FS->phash ? g_pk[i].phash == FS->phash : g_pk[i].fs == FS) && g_pk[i].blend == C->en_blend && g_pk[i].bs == bs && g_pk[i].bd == bd) { k = &g_pk[i]; break; }
+    if (!k && g_npk < 48) { k = &g_pk[g_npk++]; k->fs = FS; k->phash = FS->phash; k->ncode = FS->ncode; k->blend = C->en_blend; k->bs = bs; k->bd = bd; }
+    if (!k) { g_pk_cur = &g_pk_other; return; }
+    k->draws++; g_pk_cur = &k->frags;
+}
+int ngl_prog_report(int i, char *b, int cap) {
+    if (cap < 2) return 0;
+    if (i == 0) for (int a = 1; a < g_npk; a++) for (int j = a; j > 0 && g_pk[j].frags > g_pk[j - 1].frags; j--) { prog_key t = g_pk[j]; g_pk[j] = g_pk[j - 1]; g_pk[j - 1] = t; }
+    if (i >= g_npk) { if (i == g_npk && g_pk_other) { int n = rk_put(b, 0, cap, "other frags "); rk_num(b, n, cap, g_pk_other, 10); return 1; } return 0; }
+    prog_key *k = &g_pk[i]; int n = 0;
+    n = rk_put(b, n, cap, "frags "); n = rk_num(b, n, cap, k->frags, 10);
+    n = rk_put(b, n, cap, " draws "); n = rk_num(b, n, cap, k->draws, 10);
+    n = rk_put(b, n, cap, " fs "); n = rk_num(b, n, cap, k->phash, 16);
+    n = rk_put(b, n, cap, " ncode "); n = rk_num(b, n, cap, (unsigned)k->ncode, 10);
+    n = rk_put(b, n, cap, k->blend ? " blend " : " noblend"); if (k->blend) { n = rk_num(b, n, cap, k->bs, 16); n = rk_put(b, n, cap, "/"); n = rk_num(b, n, cap, k->bd, 16); }
     return 1;
 }
 
@@ -2538,6 +2566,7 @@ static void do_draw(unsigned mode, int count, unsigned itype, const void *indice
 #ifdef NB05_PROF
         g_nbp_fs = nbp_get(FS->phash);
 #endif
+        prog_census_begin(C, FS);
         R.C = C; R.p = p; R.FS = FS; R.FR = FR; R.env = env; R.E = &E; R.nvary = nv;
         R.x0 = C->vp[0]; R.y0 = C->vp[1]; R.x1 = C->vp[0] + C->vp[2]; R.y1 = C->vp[1] + C->vp[3];
         intersect(&R.x0, &R.y0, &R.x1, &R.y1, 0, 0, R.T.w, R.T.h);

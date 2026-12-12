@@ -70,6 +70,7 @@ void ngl_set_hw(const ngl_hw *hw);
 
 /* Rectangle census line i (0 sorts; largest pixel count first), 0 when there is no line i. */
 int ngl_rect_report(int i, char *buf, int cap);
+int ngl_prog_report(int i, char *buf, int cap);
 
 /* Record a GL error in the current context (first error wins, as glGetError
  * reports). Used by the guest for entry points that are not implemented. */
