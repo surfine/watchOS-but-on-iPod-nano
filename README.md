@@ -23,11 +23,11 @@ The nano was never meant to run watchOS. It has no Digital Crown, no pressure-se
 
 ## What it does
 
-- Runs the watchOS Carousel: watch faces, the App Grid, switching between apps, and Apple's own Settings, Stopwatch, Alarm, Calendar and Music apps.
+- Runs the watchOS Carousel: watch faces, the App Grid, switching between apps, and Apple's own apps. Which app opens on which build is shown by the screenshots and Not done yet below: for example, Alarm was captured only on 2.1 and 2.2.1, and Music on 2.2.2 reaches only its main menu.
 - Uses the nano's five buttons as the watch's controls. Home presses the crown, Volume Up and Volume Down turn it, Play/Pause goes back, and Power sleeps and wakes.
 - On watchOS 2.2.2, tested in NanoEmu so far, a long press changes the watch face. There are 14 faces, including Hermès. A tap wakes the screen, and it stays on for 70 seconds after the last touch.
-- Plays music through the 3.5 mm headphone jack.
-- Syncs music from a Mac with no iPhone. You can copy songs and playlists straight into the disk image, or let Finder sync the nano like an iPod.
+- Plays sound through the 3.5 mm headphone jack, measured in the emulator with the system audio player.
+- Puts songs and playlists from a Mac straight into the disk image, with no iPhone. The Music app opens its main menu; picking and playing a song from the library does not work yet. A tool that lets Finder sync the nano like an iPod is experimental and not tested.
 
 ## Screenshots
 
@@ -83,7 +83,7 @@ All 14 faces in the face library come from one start of watchOS 2.2.2 (13V604). 
   <img src="watchos/screenshots/watchos222/app-photos.png" width="120" alt="Photos">
 </p>
 
-App Grid, Settings, General, Reduce Motion, Nightstand Mode, Music, World Clock, Calendar and Photos, from several starts of the same build. The songs in Music were synced from a Mac, with no iPhone involved. World Clock, Calendar and Photos open on their own empty screens, because nothing has been synced to them yet. Timer, Alarm and Activity did not reach their first screen in the emulator; see Not done yet. The 2.2.1 Stopwatch and Alarm below show what two of them look like.
+App Grid, Settings, General, Reduce Motion, Nightstand Mode, Music, World Clock, Calendar and Photos, from several starts of the same build. Music opens its main menu with no iPhone; picking a song from the library does not work yet. World Clock, Calendar and Photos open on their own empty screens, because nothing has been synced to them yet. Timer, Alarm, Activity, and Music on its first open, did not reach their first screen in the emulator; see Not done yet. The 2.2.1 Stopwatch and Alarm below show what two of them look like.
 
 Sound cannot be screenshotted, so it was measured. On watchOS 2.2.2 in NanoEmu, the system audio player played a 440 Hz WAV and a 660 Hz AAC file to the headphone route. The emulator's audio output recorded tones measured at about 440 Hz and 665 Hz, at the levels in the files.
 
@@ -202,7 +202,7 @@ Each item below is a place to help. You do not need an iPod: NanoEmu runs every 
 - The Photos and Photo Album faces stay on their empty state. Without an iPhone, there is no way yet to add photos.
 - The Motion and Time-Lapse faces do not play their video. Their clips are H.264, and this build of watchOS has no H.264 decoder for the nano; it can decode H.263 and Photo-JPEG. Converting the clips on the Mac is the next step.
 - The dark screen at startup lasts minutes, and frame rate and touch response are not measured yet.
-- Timer, Alarm and Activity do not reach their first screen in the emulator: watchOS stops waiting after 60 seconds and restarts the watch face.
+- Timer, Alarm, Activity and Music do not reach their first screen on 2.2.2 in the emulator: watchOS stops waiting after 60 seconds and restarts the watch face.
 - Apps that need an iPhone, such as Messages, Mail and Maps, do not work.
 - watchOS 3.0 and 4.3.2 do not reach their interface.
 - Lightning headphones are not supported; use the 3.5 mm jack. Supporting them needs USB Audio Class.
