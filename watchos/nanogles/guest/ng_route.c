@@ -789,6 +789,7 @@ static void install_eagl_routes(void) {
 }
 
 /* ---------------------------------------------------------------- gate */
+static void ctex_report(int same);
 static int has_sub(const char *h, const char *n) {
     for (; *h; h++) { const char *a = h, *b = n; while (*a && *b && *a == *b) { a++; b++; } if (!*b) return 1; }
     return 0;
@@ -2120,6 +2121,11 @@ static int flag_on(void) {
         /* D-026: on by default since bi2 (every hardware fill read back equal); "noblit" turns it off */
         g_blitgl = !has_sub(b, "noblit");
         ngb_verify = has_sub(b, "blitchk");
+        {   /* colour x texture fragment fast path: on by default; "noctex" off, "ctexchk" compares every fragment with the VM */
+            extern int ngl_ctex_disable, ngl_ctex_check; extern void (*ngl_ctex_report)(int);
+            ngl_ctex_disable = has_sub(b, "noctex");
+            if (has_sub(b, "ctexchk")) { ngl_ctex_check = 2000000000; ngl_ctex_report = ctex_report; }
+        }
         g_acceltest = has_sub(b, "acceltest");
         g_wdlog = has_sub(b, "wdlog");
         g_vidlog = has_sub(b, "vidlog");
@@ -3031,6 +3037,11 @@ static void aot_report(uint64_t h, int same) {
             for (int i = 15; i >= 0; i--) { char c[2] = { "0123456789abcdef"[(h >> (4 * i)) & 15], 0 }; lb_s(c); } lb_flush(); }
     }
     if (((ok + bad) % 2000) == 0) { g_ln = 0; lb_s("[NGLR] aotcheck same "); lb_d(ok); lb_s(" differ "); lb_d(bad); lb_flush(); }
+}
+static void ctex_report(int same) {
+    static unsigned long long ok, bad;
+    if (same) ok++; else if (bad++ < 8) { g_ln = 0; lb_s("[NGLR] ctexchk MISMATCH #"); lb_d((long)bad); lb_flush(); }
+    if (((ok + bad) % 200000ULL) == 0) { g_ln = 0; lb_s("[NGLR] ctexchk same "); lb_d((long)ok); lb_s(" differ "); lb_d((long)bad); lb_flush(); }
 }
 static void shdump_hook(int stage, const char *src) {
     unsigned long long h = 0xcbf29ce484222325ULL; unsigned long n = 0;

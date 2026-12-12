@@ -105,6 +105,11 @@ extern void (*ngsl_aot_report)(uint64_t hash, int same);
 uint64_t ngsl_program_hash(const ngsl_shader *s);
 int ngsl_exec_ins(const ngsl_ins *I, float *R, const struct ngsl_env *env);
 
+/* out = vec4 * texture2D(unit, uv): register offsets of the one fragment-program shape the
+ * GL layer runs without the VM (ngsl_match_ctex returns 1 and fills m). */
+typedef struct ngsl_ctex { int unit, uv, tex, a, b, out; } ngsl_ctex;
+int ngsl_match_ctex(const ngsl_shader *s, ngsl_ctex *m);
+
 /* Size of one GL type in floats (GL_FLOAT_MAT3 = 9). 0 for unknown. */
 int ngsl_gltype_size(uint32_t gltype);
 

@@ -2258,6 +2258,25 @@ int ngsl_check_loaded(const ngsl_shader *s) {
 int ngsl_aot_check;
 void (*ngsl_aot_report)(uint64_t hash, int same);
 static int exec_interp(const ngsl_shader *s, float *R, const ngsl_env *env);
+/* Shape of the commonest fragment program, out = vec4 x texture2D(sampler, vec2):
+ * TEX2D (no bias/lod) then a 4-wide vector-vector MUL that reads the texel, then END.
+ * The GL layer runs it with the same sampler and the same multiply, without the VM. */
+int ngsl_match_ctex(const ngsl_shader *s, ngsl_ctex *m) {
+    if (!s || !s->ok || s->stage != NGSL_FRAGMENT || s->uses_discard || !s->code) return 0;
+    int e = s->entry;
+    if (e < 0 || e + 3 > s->ncode) return 0;
+    const ngsl_ins *T = &s->code[e], *M = &s->code[e + 1], *Z = &s->code[e + 2];
+    if (T->op != OP_TEX2D || T->fa != 0 || M->op != OP_MUL || M->n != 4 || M->fa != 3 || Z->op != OP_END) return 0;
+    int t = T->d, other;
+    if (M->a == t) other = M->b; else if (M->b == t) other = M->a; else return 0;
+    if (other >= t && other < t + 4) return 0;
+    int out = s->writes_fragdata ? s->fragdata_off : s->fragcolor_off;
+    if (out < 0 || M->d != out) return 0;
+    if (T->b + 1 >= s->nregs || other + 3 >= s->nregs || t + 3 >= s->nregs) return 0;
+    m->unit = T->a; m->uv = T->b; m->tex = t; m->a = M->a; m->b = M->b; m->out = out;
+    return 1;
+}
+
 int ngsl_exec(const ngsl_shader *s, float *R, const ngsl_env *env) {
     if (s->aot) {
         if (ngsl_aot_check > 0 && s->nregs <= 4096) {

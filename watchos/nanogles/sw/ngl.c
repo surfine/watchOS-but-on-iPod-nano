@@ -2084,7 +2084,12 @@ typedef struct rstate {
     int nvary;
     int frag_reads_coord;
     int rect_tri;         /* stats: this triangle is half of a screen-aligned rectangle */
+    int ctex;             /* FS is out = vec4 * texture2D(unit, uv): run without the VM (ngsl_match_ctex) */
+    ngsl_ctex cm; const tex *ct; int clin;   /* its registers, the bound texture (NULL: samples 0,0,0,1), GL_LINEAR */
 } rstate;
+int ngl_ctex_disable;    /* nonzero: always run the VM (A/B) */
+int ngl_ctex_check;      /* > 0: also run the VM on a copy and compare, this many fragments */
+void (*ngl_ctex_report)(int same);
 
 static float bf(unsigned f, int ch, const float *s, const float *d, const float *k) {
     switch (f) {
@@ -2135,6 +2140,23 @@ static void fragment(rstate *R, int x, int y, float z, float invw, int front, co
     if (FS->frontfacing_off >= 0) FR[FS->frontfacing_off] = (float)front;
     if (FS->pointcoord_off >= 0 && pc) { FR[FS->pointcoord_off] = pc[0]; FR[FS->pointcoord_off + 1] = pc[1]; }
     int rc;
+    if (R->ctex) {
+        /* exactly TEX2D then MUL: sampler_cb with lod -1 is sample_level on level 0 with the
+         * magnification filter, or (0,0,0,1) for a missing/incomplete texture */
+        float *t = FR + R->cm.tex, ref[4]; int chk = ngl_ctex_check > 0;
+        if (chk) {   /* reference: the VM on a copy of the register file */
+            ngl_ctex_check--;
+            float *cp = (float *)malloc(sizeof(float) * (size_t)FS->nregs);
+            if (cp) { memcpy(cp, FR, sizeof(float) * (size_t)FS->nregs); (void)ngsl_exec(FS, cp, &R->env); memcpy(ref, cp + R->cm.out, sizeof ref); free(cp); } else chk = 0;
+        }
+        t[0] = t[1] = t[2] = 0; t[3] = 1;
+        if (R->ct) sample_level(R->ct, 0, 0, FR[R->cm.uv], FR[R->cm.uv + 1], R->clin, t);
+        float *o = FR + R->cm.out; const float *a = FR + R->cm.a, *b = FR + R->cm.b;
+        o[0] = a[0] * b[0]; o[1] = a[1] * b[1]; o[2] = a[2] * b[2]; o[3] = a[3] * b[3];
+        if (chk && ngl_ctex_report) ngl_ctex_report(!memcmp(ref, o, sizeof ref));
+        ++g_pf.fs_exec; rc = 0;
+        goto shaded;
+    }
 #ifdef NB05_PROF
     if (g_nbp_fs) g_nbp_fs->frags++;
     if (NB05_TRACE_ON && ngl_fs_trace_hook && g_nbp_fs && (g_pf.fs_exec % 61u) == 7u && g_nbp_ntr[g_nbp_fs - g_nbp] < 128 && R->env.sample) {
@@ -2160,6 +2182,7 @@ static void fragment(rstate *R, int x, int y, float z, float invw, int front, co
 #ifdef NB05_PROF
 nb05_traced:
 #endif
+shaded:
     C->st.shaded++;
     if (rc != 0) { if (rc < 0) ngl_logf_once("fsfault", "[NGL] fragment shader VM fault (runaway loop or bad code)"); C->st.discarded++; return; }
     /* stencil + depth */
@@ -2567,6 +2590,13 @@ static void do_draw(unsigned mode, int count, unsigned itype, const void *indice
         g_nbp_fs = nbp_get(FS->phash);
 #endif
         prog_census_begin(C, FS);
+        R.ctex = 0;
+        if (!ngl_ctex_disable && ngsl_match_ctex(FS, &R.cm)) {
+            int u = (int)FR[R.cm.unit];
+            R.ct = NULL; R.clin = 0;
+            if (u >= 0 && u < MAX_UNITS && E.units[u][0] && E.complete[u][0]) { R.ct = E.units[u][0]; R.clin = R.ct->mag_f == GL_LINEAR; }
+            R.ctex = 1;
+        }
         R.C = C; R.p = p; R.FS = FS; R.FR = FR; R.env = env; R.E = &E; R.nvary = nv;
         R.x0 = C->vp[0]; R.y0 = C->vp[1]; R.x1 = C->vp[0] + C->vp[2]; R.y1 = C->vp[1] + C->vp[3];
         intersect(&R.x0, &R.y0, &R.x1, &R.y1, 0, 0, R.T.w, R.T.h);
