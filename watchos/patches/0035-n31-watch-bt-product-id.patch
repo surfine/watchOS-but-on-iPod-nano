@@ -1,0 +1,39 @@
+--- a/xnu/iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/N31Peripherals.cpp	2026-12-12 21:00:01
++++ b/xnu/iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/N31Peripherals.cpp	2026-12-12 21:00:08
+@@ -2255,8 +2255,36 @@
+                             0x22, 0xeb, 0x40, 0x7b, 0x58, 0x6c, 0xf7, 0xeb, 0xb2, 0xfd
+                         };
+                         OSData *dProd = OSData::withBytes(kBtProdId, sizeof(kBtProdId));
++                        if (dProd) { prod->setProperty("product-id", dProd); dProd->release(); }
++                        prod->release();
++                    }
++                }
++                /* 0035: watchOS (ios_ver 9) boots never got a product-id, so BTServer kept its
++                 * "unknown device" index, PnP vendor-id source 0, and OI_DI_Register failed
++                 * with BM3 STATUS 101 (Core Stack initialization failed, Bluetooth stays Off).
++                 * n31_btprod=<43..46> picks one of BTServer 97.31's Watch-class (device type 38)
++                 * board entries; 0 or absent keeps the old behaviour. */
++                int btprod = 0;
++                if (ver < 10 && PE_parse_boot_argn("n31_btprod", &btprod, sizeof(btprod)) &&
++                    btprod >= 43 && btprod <= 46) {
++                    static const uint8_t kWatchProdId[4][20] = {
++                        { 0x5d, 0x38, 0x84, 0x4d, 0xfd, 0x15, 0x22, 0xfc, 0x8f, 0x99,
++                          0xa3, 0xfe, 0x91, 0x76, 0xc4, 0x99, 0x6d, 0x69, 0x2d, 0x4a },
++                        { 0x71, 0x69, 0xb7, 0x2c, 0xbe, 0xdc, 0x82, 0xa8, 0x1a, 0xdf,
++                          0x3f, 0x75, 0x6a, 0x02, 0x3e, 0x90, 0x3d, 0x94, 0x1f, 0x52 },
++                        { 0xc0, 0x36, 0xd9, 0xe2, 0x67, 0xc2, 0x6b, 0x68, 0x48, 0x7b,
++                          0x0b, 0xe1, 0x8c, 0xdc, 0x29, 0xd8, 0xb3, 0x4f, 0xa9, 0x6d },
++                        { 0x2d, 0xbf, 0xde, 0x47, 0x36, 0x2f, 0xd1, 0x70, 0xe8, 0xe1,
++                          0xe8, 0x52, 0x54, 0x84, 0x6b, 0x23, 0x9b, 0xa9, 0x04, 0xf5 }
++                    };
++                    IORegistryEntry *prod = dtRoot->childFromPath("product", gIODTPlane);
++                    if (prod) {
++                        OSData *dProd = OSData::withBytes(kWatchProdId[btprod - 43], 20);
+                         if (dProd) { prod->setProperty("product-id", dProd); dProd->release(); }
+                         prod->release();
++                        IOLog("N31: product-id = BTServer board %d\n", btprod);
++                    } else {
++                        IOLog("N31: no IODeviceTree:/product node, n31_btprod ignored\n");
+                     }
+                 }
+             }

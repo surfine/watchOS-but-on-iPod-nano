@@ -154,6 +154,9 @@ def main():
     ap.add_argument("--apps", default=os.environ.get("CRAWL_APPS", ""))
     ap.add_argument("--depth", type=int, default=int(os.environ.get("CRAWL_DEPTH", "3")))
     ap.add_argument("--fps", type=float, default=float(os.environ.get("CRAWL_FPS", "4")))
+    # CRAWL_ROUTE="Bluetooth,nano7": at depth i only tap elements whose label matches the i-th
+    # regex (case-insensitive); deeper levels tap everything as usual
+    ap.add_argument("--route", default=os.environ.get("CRAWL_ROUTE", ""))
     args = ap.parse_args()
 
     out = os.path.join(ROOT, "run", "crawl", args.tag)
@@ -308,6 +311,16 @@ def main():
         s = emu.wait_screen(app, after=0, timeout=4, settle=1.0) or emu.front(app)
         if not s:
             return
+        # a route step may name a row that appears late (a Bluetooth device found by inquiry):
+        # keep re-reading the screen until it shows up or CRAWL_ROUTE_WAIT seconds pass
+        route = [r for r in args.route.split(",") if r]
+        if depth < len(route) and depth > 0:
+            t_end = time.time() + float(os.environ.get("CRAWL_ROUTE_WAIT", "60"))
+            while time.time() < t_end and not any(re.search(route[depth], e["text"], re.I) for e in s["els"]):
+                s2 = emu.wait_screen(app, after=time.time(), timeout=5, settle=1.0)
+                s = s2 or s
+            note("route-wait", app=app, path=path, want=route[depth],
+                 found=any(re.search(route[depth], e["text"], re.I) for e in s["els"]))
         key = sig(s)
         if key in seen:
             return
@@ -349,6 +362,9 @@ def main():
             text = e["text"] or e["cls"]
             if DANGER.search(text):
                 note("skip", app=app, path=path, element=text, why="destructive label")
+                continue
+            route = [r for r in args.route.split(",") if r]
+            if depth < len(route) and not re.search(route[depth], text, re.I):
                 continue
             if e["y"] < 50 and e["x"] < 80 and e["w"] < 120:
                 continue                                     # the back button itself
