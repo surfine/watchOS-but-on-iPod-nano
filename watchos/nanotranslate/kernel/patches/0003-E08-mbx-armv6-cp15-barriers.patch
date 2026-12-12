@@ -1,0 +1,41 @@
+--- a/xnu/iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/n31_mbx_hw.c
++++ b/xnu/iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/n31_mbx_hw.c
+@@ -90,7 +90,11 @@
+ 
+ static inline void mbx_dsb(void)
+ {
++    #if defined(BOARD_CONFIG_S5L8720X)   /* ARMv6: CP15 data synchronization barrier */
++    __asm__ volatile("mcr p15, 0, %0, c7, c10, 4" :: "r"(0) : "memory");
++#else
+     __asm__ volatile("dsb sy" ::: "memory");
++#endif
+ }
+ 
+ void n31_mbx_dcache_clean(const void *va, size_t len)
+@@ -141,7 +145,7 @@
+     gDcacheLoc = loc;
+     if (loc >= 1u) {
+         uint32_t csselr = 0u; /* Level 1 data cache */
+-        __asm__ volatile("mcr p15, 2, %0, c0, c0, 0\n\tisb" :: "r"(csselr));
++        __asm__ volatile("mcr p15, 2, %0, c0, c0, 0\n\tmcr p15, 0, %0, c7, c5, 4" :: "r"(csselr));
+         __asm__ volatile("mrc p15, 1, %0, c0, c0, 0" : "=r"(ccsidr));
+         gDcacheLineShift = (ccsidr & 7u) + 4u;
+         gDcacheNumWays = ((ccsidr >> 3) & 0x3ffu) + 1u;
+@@ -175,7 +179,7 @@
+         if (ct < 2u) continue;
+         uint32_t csselr = lvl << 1;
+         uint32_t ccsidr = 0;
+-        __asm__ volatile("mcr p15, 2, %0, c0, c0, 0\n\tisb" :: "r"(csselr));
++        __asm__ volatile("mcr p15, 2, %0, c0, c0, 0\n\tmcr p15, 0, %0, c7, c5, 4" :: "r"(csselr));
+         __asm__ volatile("mrc p15, 1, %0, c0, c0, 0" : "=r"(ccsidr));
+         uint32_t ls = (ccsidr & 7u) + 4u;
+         uint32_t nw = ((ccsidr >> 3) & 0x3ffu) + 1u;
+@@ -215,7 +219,7 @@
+         if (ct < 2u) continue;
+         uint32_t csselr = lvl << 1;
+         uint32_t ccsidr = 0;
+-        __asm__ volatile("mcr p15, 2, %0, c0, c0, 0\n\tisb" :: "r"(csselr));
++        __asm__ volatile("mcr p15, 2, %0, c0, c0, 0\n\tmcr p15, 0, %0, c7, c5, 4" :: "r"(csselr));
+         __asm__ volatile("mrc p15, 1, %0, c0, c0, 0" : "=r"(ccsidr));
+         uint32_t ls = (ccsidr & 7u) + 4u;
+         uint32_t nw = ((ccsidr >> 3) & 0x3ffu) + 1u;

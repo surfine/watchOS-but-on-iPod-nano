@@ -1,0 +1,121 @@
+Subject: [PATCH] NB06: Mach trap 43 = mach_generate_activity_id for iOS 10 userland
+
+WHAT THIS IS
+------------
+Applies after src/watchos/patches/0007 .. 0015 (4.3.2 kernel line).
+BEHAVIOUR change, gated on ios_ver >= 10.  ios_ver < 10 keeps map_fd.
+
+MEASURED (nb06a, kernel sha256 571c2c6a...):
+  the built mach_trap_table[43] points to _map_fd, because the N31 build does
+  not define CONFIG_EMBEDDED and the table takes the macOS branch.  The
+  existing n31_mach_generate_activity_id_trap (repo commit 2407faf) was never
+  reached.  watchOS 4.3.2 libdispatch calls trap -43 as
+  mach_generate_activity_id(mach_task_self(), 1, &u64) (libdispatch+0x454da),
+  map_fd treats the task port name as an fd and returns EBADF (9), and the
+  caller traps: "BUG IN CLIENT OF LIBDISPATCH: Could not generate an activity
+  ID" (fud, pid 21).
+
+BEHAVIOUR (ios_ver >= 10), following xnu-4570 osfmk/ipc/ipc_voucher.c:
+  count <= 0 or count > 16 -> KERN_INVALID_ARGUMENT, output untouched;
+  otherwise OSAddAtomic64(count) on a counter that starts at 1, copy out the
+  first id of the reserved range, return the copyout result (0 or EFAULT).
+  target is ignored, as in xnu-4570.
+
+DIAGNOSTIC: "NB06 activity_id pid= count= ptr= kr=", at most 8 lines.
+TEST: nb06-w432/tests (nb06_probe, cases t43.*).
+
+diff --git a/xnu/osfmk/ipc/mach_kernelrpc.c b/xnu/osfmk/ipc/mach_kernelrpc.c
+index a067ff2..e141c0c 100644
+--- a/xnu/osfmk/ipc/mach_kernelrpc.c
++++ b/xnu/osfmk/ipc/mach_kernelrpc.c
+@@ -166,18 +166,57 @@ int ios7lab_mach_port_unguard_trap(void *saved_registers)
+     return ios7lab_mach_port_context_guard(saved_registers, 1);
+ }
+ 
++/*
++ * Mach trap 43, watchOS 4 / iOS 10 ABI: mach_generate_activity_id.
++ *
++ *   kern_return_t mach_generate_activity_id(mach_port_name_t target,
++ *                                           int count, uint64_t *activity_id);
++ *   r0 = target (ignored, as in xnu-4570), r1 = count, r2 = activity_id.
++ *
++ * xnu-4570 osfmk/ipc/ipc_voucher.c: count <= 0 or count > 16
++ * (MACH_ACTIVITY_ID_COUNT_MAX) -> KERN_INVALID_ARGUMENT; otherwise reserve
++ * `count` ids with one atomic add on a system-wide 64-bit counter that
++ * starts at 1, copy out the first id of the range and return the copyout
++ * result unchanged (0, or EFAULT for a bad pointer).
++ */
++#include <libkern/OSAtomic.h>
++extern int proc_selfpid(void);
++#define NB06_ACTIVITY_ID_COUNT_MAX 16
++static volatile int64_t nb06_voucher_activity_id = 1;
++
+ int n31_mach_generate_activity_id_trap(void *saved_registers)
+ {
+     uint32_t *regs = (uint32_t *)saved_registers;
+-    static uint64_t next_act_id = 0x100ULL;
+-    uint32_t count = regs[1] ? regs[1] : 1U;
+-    uint64_t base = next_act_id;
+-    next_act_id += (uint64_t)count;
+-    if (regs[2]) {
+-        if (copyout(&base, (user_addr_t)regs[2], sizeof(base)))
+-            return KERN_INVALID_ADDRESS;
++    int count = (int)regs[1];
++    uint64_t activity_id;
++    int kr;
++    static unsigned int logged = 0;
++
++    if (count <= 0 || count > NB06_ACTIVITY_ID_COUNT_MAX) {
++        kr = KERN_INVALID_ARGUMENT;
++    } else {
++        activity_id = (uint64_t)OSAddAtomic64((int64_t)count, (volatile SInt64 *)&nb06_voucher_activity_id);
++        kr = copyout(&activity_id, (user_addr_t)regs[2], sizeof(activity_id));
+     }
+-    return KERN_SUCCESS;
++    if (logged < 8) {
++        logged++;
++        printf("NB06 activity_id pid=%d count=%d ptr=0x%x kr=%d\n",
++               proc_selfpid(), count, regs[2], kr);
++    }
++    return kr;
++}
++
++/*
++ * Trap 43 is map_fd() in the Darwin-13 table this kernel inherits (the
++ * table takes the !CONFIG_EMBEDDED branch). iOS 10 / watchOS 4 userland
++ * means mach_generate_activity_id there; older userland (ios_ver < 10,
++ * watchOS 2.x) keeps map_fd unchanged.
++ */
++int nb06_trap43(void *saved_registers)
++{
++    if (ios7_compat_ios_ver() >= 10)
++        return n31_mach_generate_activity_id_trap(saved_registers);
++    return map_fd((struct map_fd_args *)saved_registers);
+ }
+ 
+ int n31_host_create_mach_voucher_trap(void *saved_registers)
+diff --git a/xnu/osfmk/kern/syscall_sw.c b/xnu/osfmk/kern/syscall_sw.c
+index 19bd22f..63e8705 100644
+--- a/xnu/osfmk/kern/syscall_sw.c
++++ b/xnu/osfmk/kern/syscall_sw.c
+@@ -111,6 +111,9 @@ extern int ios7lab_mach_port_destruct_trap(void *saved_registers);
+ extern int ios7lab_mach_port_guard_trap(void *saved_registers);
+ extern int ios7lab_mach_port_unguard_trap(void *saved_registers);
+ extern int n31_mach_generate_activity_id_trap(void *saved_registers);
++#if defined(BOARD_CONFIG_S5L8740_N31)
++extern int nb06_trap43(void *saved_registers);
++#endif
+ extern int n31_host_create_mach_voucher_trap(void *saved_registers);
+ extern int n31_mach_voucher_extract_attr_recipe_trap(void *saved_registers);
+ #endif
+@@ -184,7 +187,9 @@ const mach_trap_t	mach_trap_table[MACH_TRAP_TABLE_COUNT] = {
+ /* 41 */	MACH_TRAP(kern_invalid, 0, NULL, NULL),
+ /* 42 */	MACH_TRAP(kern_invalid, 0, NULL, NULL),
+ #endif
+-#if	!defined(CONFIG_EMBEDDED)
++#if	defined(BOARD_CONFIG_S5L8740_N31)
++/* 43 */	MACH_TRAP(nb06_trap43, 5, munge_wwwww, munge_ddddd),
++#elif	!defined(CONFIG_EMBEDDED)
+ /* 43 */	MACH_TRAP(map_fd, 5, munge_wwwww, munge_ddddd),
+ #elif IOS7_COMPAT_PLATFORM
+ /* 43 */	MACH_TRAP(n31_mach_generate_activity_id_trap, 3, NULL, NULL),

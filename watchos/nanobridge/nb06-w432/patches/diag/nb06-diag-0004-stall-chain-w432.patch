@@ -1,0 +1,161 @@
+Subject: [PATCH] NB06 diagnostic: stall chain at t=60/150 s (not for release)
+
+Prints every waiting thread (NB06-W: wait_event, continuation, VMWAIT or
+the port it receives on and who holds it), every receive right with queued
+messages (NB06-Q), and launchd's EVFILT_MACHPORT knotes (NB06-KN).
+4.3.2 tree, after nb06-diag-0001, nb06-diag-0003 and nb06-0004. Findings
+in STALL.md.
+
+--- a/xnu/osfmk/kern/ipc_tt.c
++++ b/xnu/osfmk/kern/ipc_tt.c
+@@ -2062,4 +2062,110 @@
+ 	*CountCnt = count;
+ 
+ 	return (KERN_SUCCESS);
++}
++
++#if defined(BOARD_CONFIG_S5L8740_N31)
++/*
++ * NB06 diagnostic only (not for release): where is every thread waiting?
++ * One line per waiting thread: pid, thread, state, wait_event, continuation,
++ * and for a thread blocked in a mach_msg receive the port (or port set) it
++ * waits on and the pid that holds that receive right. Then every receive
++ * right that has queued messages (a server that is not draining its port).
++ */
++#include <ipc/ipc_space.h>
++#include <ipc/ipc_port.h>
++#include <ipc/ipc_pset.h>
++#include <ipc/ipc_entry.h>
++#include <kern/processor.h>
++#include <vm/vm_page.h>
++extern int proc_pid(void *);
++extern char *proc_name_address(void *);
++void nb06_dump_stall(unsigned int tsec);
++
++static int nb06_space_pid(ipc_space_t sp)
++{
++	if (sp == IS_NULL || sp->is_task == TASK_NULL || sp->is_task->bsd_info == NULL)
++		return 0;
++	return proc_pid(sp->is_task->bsd_info);
++}
++
++void nb06_dump_stall(unsigned int tsec)
++{
++	task_t task;
++	thread_t th;
++	unsigned int nthr = 0, nwait = 0, nvm = 0, nmsg = 0, nset = 0, lines = 0, nback = 0;
++
++	kprintf("\nNB06-STALL(t=%us) free=%u free_wanted=%u priv_wanted=%u\n", tsec,
++	    vm_page_free_count, vm_page_free_wanted, vm_page_free_wanted_privileged);
++	lck_mtx_lock(&tasks_threads_lock);
++	queue_iterate(&tasks, task, task_t, tasks) {
++		void *bp = task->bsd_info;
++		int pid = bp ? proc_pid(bp) : 0;
++		const char *nm = bp ? proc_name_address(bp) : "kernel_task";
++		queue_iterate(&task->threads, th, thread_t, task_threads) {
++			const char *kind = "-";
++			int rpid = -1;
++			unsigned int rname = 0, cnt = 0;
++			ipc_object_t obj = th->ith_object;
++
++			nthr++;
++			if (!(th->state & TH_WAIT))
++				continue;
++			nwait++;
++			if (th->wait_event == CAST_EVENT64_T(&vm_page_free_count) ||
++			    th->wait_event == CAST_EVENT64_T(&vm_page_free_wanted_privileged)) {
++				kind = "VMWAIT";
++				nvm++;
++			} else if (obj != IO_NULL && th->wait_queue != WAIT_QUEUE_NULL &&
++			    (void *)th->wait_queue == (void *)&((ipc_port_t)obj)->ip_messages) {
++				/* imq_wait_queue and imq_set_queue both sit at offset 0 of
++				 * ip_messages / ips_messages, so the address alone says the
++				 * thread is blocked receiving on obj */
++				if (io_otype(obj) == IOT_PORT) {
++					ipc_port_t port = (ipc_port_t)obj;
++					kind = "MSG";
++					nmsg++;
++					rname = port->ip_receiver_name;
++					rpid = port->ip_receiver_name ? nb06_space_pid(port->ip_receiver) : -1;
++					cnt = port->ip_messages.imq_msgcount;
++				} else {
++					kind = "MSGSET";
++					nset++;
++					rname = ((ipc_pset_t)obj)->ips_local_name;
++				}
++			}
++			if (lines++ < 400)
++				kprintf("NB06-W %s(%d) th=%p st=0x%x ev=0x%llx cont=%p %s name=0x%x rcv=%d q=%u\n",
++				    nm, pid, th, th->state, (unsigned long long)th->wait_event,
++				    th->continuation, kind, rname, rpid, cnt);
++		}
++	}
++	/* receive rights with queued messages */
++	queue_iterate(&tasks, task, task_t, tasks) {
++		ipc_space_t sp = task->itk_space;
++		void *bp = task->bsd_info;
++		unsigned int i;
++		if (sp == IS_NULL || bp == NULL)
++			continue;
++		is_read_lock(sp);
++		if (is_active(sp)) {
++			for (i = 0; i < sp->is_table_size; i++) {
++				ipc_entry_t e = &sp->is_table[i];
++				if ((e->ie_bits & MACH_PORT_TYPE_RECEIVE) && e->ie_object != IO_NULL) {
++					ipc_port_t port = (ipc_port_t)e->ie_object;
++					if (port->ip_messages.imq_msgcount > 0 && nback++ < 120)
++						kprintf("NB06-Q %s(%d) name=0x%x q=%u/%u fullwaiters=%d\n",
++						    proc_name_address(bp), proc_pid(bp),
++						    MACH_PORT_MAKE(i, IE_BITS_GEN(e->ie_bits)),
++						    port->ip_messages.imq_msgcount, port->ip_messages.imq_qlimit,
++						    port->ip_messages.imq_fullwaiters);
++				}
++			}
++		}
++		is_read_unlock(sp);
++	}
++	lck_mtx_unlock(&tasks_threads_lock);
++	kprintf("NB06-STALL(t=%us) threads=%u waiting=%u vmwait=%u msg=%u msgset=%u backlog_ports=%u\n",
++	    tsec, nthr, nwait, nvm, nmsg, nset, nback);
+ }
++#endif
+--- a/xnu/bsd/kern/bsd_init.c
++++ b/xnu/bsd/kern/bsd_init.c
+@@ -1185,6 +1185,37 @@
+ 	{
+ 		static uint32_t lbolt_sec = 0;
+ 		lbolt_sec++;
++		if (lbolt_sec == 60u || lbolt_sec == 150u) {
++			extern void nb06_dump_stall(unsigned int);
++			nb06_dump_stall(lbolt_sec);
++			/* launchd's knotes: EVFILT_MACHPORT ones in full, the rest counted */
++			if (initproc && initproc->p_fd) {
++				struct filedesc *fdp = initproc->p_fd;
++				struct knote *kn;
++				int nother = 0, nmp = 0;
++				u_long hi;
++				int fi;
++				proc_fdlock(initproc);
++				for (fi = 0; fi < fdp->fd_knlistsize; fi++)
++					SLIST_FOREACH(kn, &fdp->fd_knlist[fi], kn_link)
++						nother++;
++				if (fdp->fd_knhash) {
++					for (hi = 0; hi <= fdp->fd_knhashmask; hi++) {
++						SLIST_FOREACH(kn, &fdp->fd_knhash[hi], kn_link) {
++							if (kn->kn_kevent.filter != EVFILT_MACHPORT) { nother++; continue; }
++							nmp++;
++							kprintf("NB06-KN launchd ident=0x%llx flags=0x%x fflags=0x%x status=0x%x hook=%d qos=0x%x ext0=0x%llx ext1=0x%llx data=0x%llx kq=%p\n",
++							    (unsigned long long)kn->kn_kevent.ident, kn->kn_kevent.flags, kn->kn_sfflags,
++							    kn->kn_status, kn->kn_hookid, kn->kn_qos,
++							    (unsigned long long)kn->kn_kevent.ext[0], (unsigned long long)kn->kn_kevent.ext[1],
++							    (unsigned long long)kn->kn_kevent.data, kn->kn_kq);
++						}
++					}
++				}
++				proc_fdunlock(initproc);
++				kprintf("NB06-KN launchd machport=%d other=%d\n", nmp, nother);
++			}
++		}
+ 		if (lbolt_sec == 30u || lbolt_sec == 90u || lbolt_sec == 180u || lbolt_sec == 300u) {
+ 			extern void n31_dump_top_zones(void);
+ 			n31_dump_top_zones();

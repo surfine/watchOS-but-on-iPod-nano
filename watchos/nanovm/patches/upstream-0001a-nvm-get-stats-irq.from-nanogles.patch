@@ -1,0 +1,29 @@
+--- a/xnu/osfmk/vm/n31_zpager.c
++++ b/xnu/osfmk/vm/n31_zpager.c
+@@ -1011,14 +1011,18 @@
+         bzero(out, sizeof(*out));
+         return;
+     }
+-    lck_mtx_lock(&gZpLock);
+-    gZpStats.zero_pages     = gZp.st.slots_same;   /* now: all same-filled pages */
+-    gZpStats.comp_pages     = gZp.st.slots_live - gZp.st.slots_same;
+-    gZpStats.comp_bytes     = gZp.st.payload_bytes;
+-    gZpStats.slab_pages     = gZp.st.pool_pages + gZp.st.meta_pages;
+-    gZpStats.ext_slab_pages = gExtTotalCount - gExtFreeCount;
+-    *out = gZpStats;
+-    lck_mtx_unlock(&gZpLock);
++    /* No lock: the [N31-HB] heartbeat calls this from the timer interrupt
++     * (pe_s5l8740_n31.c), where taking gZpLock blocks and panics with
++     * "thread_invoke: preemption_level 1" whenever the pageout thread holds it
++     * (nvabB2).  The counters are 32-bit words on one CPU, so a copy is a
++     * consistent-enough snapshot for statistics, as in the original n31_zpager. */
++    struct n31_zpager_stats s = gZpStats;
++    s.zero_pages     = gZp.st.slots_same;   /* now: all same-filled pages */
++    s.comp_pages     = gZp.st.slots_live - gZp.st.slots_same;
++    s.comp_bytes     = gZp.st.payload_bytes;
++    s.slab_pages     = gZp.st.pool_pages + gZp.st.meta_pages;
++    s.ext_slab_pages = gExtTotalCount - gExtFreeCount;
++    *out = s;
+ }
+ 
+ boolean_t n31_zpager_can_compress(void)

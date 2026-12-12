@@ -1,0 +1,132 @@
+diff -ruN a/xnu/osfmk/vm/n31_zpager.c b/xnu/osfmk/vm/n31_zpager.c
+--- a/xnu/osfmk/vm/n31_zpager.c	2026-12-12 06:09:00
++++ b/xnu/osfmk/vm/n31_zpager.c	2026-12-12 06:09:00
+@@ -246,6 +246,16 @@
+     return TRUE;
+ }
+ 
++static boolean_t n31_page_same_fill(const uint8_t *src, uint32_t *fill)
++{
++    const uint32_t *w = (const uint32_t *)src;
++    uint32_t v = w[0];
++    for (uint32_t i = 1; i < 1024u; i++)
++        if (w[i] != v) return FALSE;
++    *fill = v;
++    return TRUE;
++}
++
+ /* ============================================================================
+  * 2. Size-Classed 4 KiB Direct-Grabbed Slab Pool + Fixed Entry Hash Table
+  * ============================================================================ */
+@@ -258,6 +268,9 @@
+ #define ZHASH_BUCKETS    8192u   /* Power of 2 */
+ #define ZNONE            0xffffu
+ #define ZHANDLE_ZERO     0xffffffffu
++#define ZHANDLE_SAME     0xfffffffeu   /* NanoVM 0004(b): same-filled page, word in gSameFill[entry] */
++static uint32_t  gNvmSameFill, gNvmRealCap, gNvmSameCount;
++static uint32_t *gSameFill;            /* ZENTRY_MAX words, only when nvm_samefill=1 */
+ 
+ static const uint16_t kClsStride[ZCLS_COUNT] = { 128u, 256u, 512u, 816u, 1360u, 2048u, 4096u };
+ static const uint8_t  kClsCap[ZCLS_COUNT]    = {  32u,  16u,   8u,   5u,    3u,    2u,    1u };
+@@ -427,11 +440,26 @@
+ }
+ 
+ /* Free a previously stored handle. Returns vm_page_t to release OUTSIDE gZpLock if slab emptied. */
++static void nvm_realcap_update(void)
++{
++    if (!gNvmRealCap) return;
++    extern unsigned int dp_pages_free;
++    uint32_t local = gZpStats.slab_pages - gZpStats.ext_slab_pages;
++    uint32_t free_slabs = (local < gZpMaxSlabs ? gZpMaxSlabs - local : 0u) + gExtFreeCount;
++    uint32_t comp = gZpStats.stored_pages - gZpStats.zero_pages;
++    uint32_t ratio16 = gZpStats.slab_pages ? (comp * 16u) / gZpStats.slab_pages : 16u;
++    if (ratio16 < 16u) ratio16 = 16u;
++    uint32_t cap = (free_slabs * ratio16) / 16u;
++    uint32_t ent = ZENTRY_MAX > gZpStats.stored_pages ? ZENTRY_MAX - gZpStats.stored_pages : 0u;
++    dp_pages_free = cap < ent ? cap : ent;
++}
++
+ static vm_page_t zslab_free_handle(uint32_t handle)
+ {
+     if (handle == 0u) return VM_PAGE_NULL;
+-    if (handle == ZHANDLE_ZERO) {
++    if (handle == ZHANDLE_ZERO || handle == ZHANDLE_SAME) {
+         if (gZpStats.zero_pages > 0u) gZpStats.zero_pages--;
++        if (handle == ZHANDLE_SAME && gNvmSameCount > 0u) gNvmSameCount--;
+         return VM_PAGE_NULL;
+     }
+ 
+@@ -765,6 +793,10 @@
+         if (handle == ZHANDLE_ZERO) {
+             bzero(dst, PAGE_SIZE);
+             decomp_rc = 4096;
++        } else if (handle == ZHANDLE_SAME) {
++            uint32_t *w = (uint32_t *)dst, f = gSameFill[ei];
++            for (uint32_t q = 0; q < 1024u; q++) w[q] = f;
++            decomp_rc = 4096;
+         } else {
+             uint16_t si = (uint16_t)((handle >> 16) & 0xfffu);
+             uint32_t slot = (handle >> 11) & 0x1fu;
+@@ -785,6 +817,7 @@
+         rel_page = zslab_free_handle(handle);
+         if (decomp_rc == 4096)
+             gZpStats.pageins++;
++        nvm_realcap_update();
+     }
+     lck_mtx_unlock(&gZpLock);
+ 
+@@ -860,10 +893,14 @@
+             if (only_if_absent && existing != ZNONE) {
+                 stored = TRUE;
+             } else if (existing != ZNONE || gFreeEntryHead != ZNONE) {
+-                uint32_t new_handle = 0u;
++                uint32_t new_handle = 0u, same_word = 0u;
+                 if (n31_page_is_zero(src)) {
+                     new_handle = ZHANDLE_ZERO;
+                     gZpStats.zero_pages++;
++                } else if (gSameFill && n31_page_same_fill(src, &same_word)) {
++                    new_handle = ZHANDLE_SAME;
++                    gZpStats.zero_pages++;
++                    gNvmSameCount++;
+                 } else {
+                     uint32_t clen = n31_lz4_compress_4k(src, gCompTmp, ZMAX_COMP_BYTES);
+                     if (clen > 0u) {
+@@ -900,6 +937,7 @@
+                     if (existing != ZNONE) {
+                         rel_page = zslab_free_handle(gEntries[existing].handle);
+                         gEntries[existing].handle = new_handle;
++                        if (new_handle == ZHANDLE_SAME) gSameFill[existing] = same_word;
+                     } else {
+                         uint16_t ei = gFreeEntryHead;
+                         gFreeEntryHead = gEntries[ei].hash_next;
+@@ -907,6 +945,7 @@
+                         e->obj_id = zp->obj_id;
+                         e->page_idx = page_idx;
+                         e->handle = new_handle;
++                        if (new_handle == ZHANDLE_SAME) gSameFill[ei] = same_word;
+ 
+                         uint32_t b = zhash_idx(zp->obj_id, page_idx);
+                         e->hash_next = gBuckets[b];
+@@ -921,6 +960,7 @@
+                     }
+                     gZpStats.pageouts++;
+                     stored = TRUE;
++                    nvm_realcap_update();
+                 } else {
+                     gZpStats.incomp_skips++;
+                 }
+@@ -1199,6 +1239,14 @@
+     /* Tell vm_fault.c NEED_TO_HARD_THROTTLE_THIS_TASK() that swap space is plentiful! */
+     extern unsigned int dp_pages_free;
+     dp_pages_free = ZENTRY_MAX;
++    PE_parse_boot_argn("nvm_samefill", &gNvmSameFill, sizeof(gNvmSameFill));
++    PE_parse_boot_argn("nvm_realcap", &gNvmRealCap, sizeof(gNvmRealCap));
++    if (gNvmSameFill) {
++        gSameFill = (uint32_t *)kalloc(ZENTRY_MAX * sizeof(uint32_t));
++        if (!gSameFill) gNvmSameFill = 0u;
++    }
++    nvm_realcap_update();
++    kprintf("[NVM-0004] samefill=%u realcap=%u dp_pages_free=%u\n", gNvmSameFill, gNvmRealCap, dp_pages_free);
+ 
+     memory_object_default_t dmm = gZpDmmPort;
+     kern_return_t kr = host_default_memory_manager(host_priv_self(), &dmm, PAGE_SIZE);

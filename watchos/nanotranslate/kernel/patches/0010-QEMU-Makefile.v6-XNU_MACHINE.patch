@@ -1,0 +1,19 @@
+--- a/n31/Makefile.v6
++++ b/n31/Makefile.v6
+@@ -10,6 +10,7 @@
+ CLANG_RES  := $(shell clang -print-resource-dir)
+ CLANG_RT   ?= $(firstword $(wildcard $(CLANG_RES)/lib/darwin/libclang_rt.cc_kext_ios.a $(CLANG_RES)/lib/darwin/libclang_rt.cc_kext.a))
+ NCPU       := $(shell sysctl -n hw.ncpu)
++XNU_MACHINE ?= S5L8720X
+ 
+ KERNEL_BIN := $(BUILD)/xnu-obj/DEVELOPMENT_ARM_S5L8740_N31/mach_kernel
+ BUNDLE_BIN := $(BUILD)/xnu_ios.bin
+@@ -43,7 +44,7 @@
+ 	  LD_KERNEL_LIBS="$(CLANG_RT)" \
+ 	  OTHER_CFLAGS="-Wno-error -Wno-ignored-optimization-argument -Wno-deprecated-non-prototype -Wno-int-conversion -Wno-implicit-function-declaration -Wno-incompatible-function-pointer-types" \
+ 	  OTHER_CXXFLAGS="-std=gnu++98 -Wno-error -Wno-ignored-optimization-argument -Wno-register -Wno-c++11-narrowing" \
+-	  TARGET_CONFIGS="DEVELOPMENT ARM S5L8720X" all
++	  TARGET_CONFIGS="DEVELOPMENT ARM $(XNU_MACHINE)" all
+ 
+ tools: $(LD64_BIN) $(BUILD)/vfdecrypt $(BUILD)/nano_scsi $(BUILD)/n31_bluetool $(BUILD)/n31_bluetool_xpc $(BUILD)/libn31bt_sk.dylib $(BUILD)/libn31ui.dylib $(BUILD)/libn31tls.dylib $(BUILD)/libn31gles2.dylib $(BUILD)/libn31gles2_ios6.dylib $(BUILD)/libn31ui_ios2.dylib $(BUILD)/libn31tls_ios2.dylib $(BUILD)/n31_mac_bt_hotspot $(BUILD)/bootstrap.bin
+ 

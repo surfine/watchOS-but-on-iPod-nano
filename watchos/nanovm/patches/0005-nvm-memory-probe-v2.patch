@@ -1,0 +1,592 @@
+diff -ruN a/xnu/bsd/conf/files b/xnu/bsd/conf/files
+--- a/xnu/bsd/conf/files
++++ b/xnu/bsd/conf/files
+@@ -623,6 +623,7 @@
+ bsd/kern/imageboot.c                  optional config_imageboot
+ bsd/kern/n31_bt_bsd.c                 standard
+ bsd/kern/n31_usbmux.c                 standard
++bsd/kern/nvm_probe_bsd.c              standard
+ bsd/kern/n31_user_ethernet.c          standard
+ 
+ osfmk/kperf/kperfbsd.c			optional kperf
+diff -ruN a/xnu/bsd/kern/bsd_init.c b/xnu/bsd/kern/bsd_init.c
+--- a/xnu/bsd/kern/bsd_init.c	2026-12-09 07:03:07
++++ b/xnu/bsd/kern/bsd_init.c	2026-12-12 09:18:08
+@@ -1173,6 +1173,7 @@
+ 	mac_cred_label_associate_user(p->p_ucred);
+ 	mac_task_label_update_cred (p->p_ucred, (struct task *) p->task);
+ #endif
++	{ extern void nvmp_start(void); nvmp_start(); }	/* NanoVM probe, off unless nvmp=<s> */
+ 	load_init_program(p);
+ 	lock_trace = 1;
+ }
+diff -ruN a/xnu/bsd/kern/nvm_probe_bsd.c b/xnu/bsd/kern/nvm_probe_bsd.c
+--- a/xnu/bsd/kern/nvm_probe_bsd.c
++++ b/xnu/bsd/kern/nvm_probe_bsd.c
+@@ -0,0 +1,194 @@
++/*
++ * nvm_probe_bsd.c -- NanoVM memory probe, process side and output (bsd/kern).
++ * boot-arg nvmp=<seconds> turns it on (0 or absent: no thread, no cost).
++ * Each sample prints:
++ *   [NVMP] t=<s.ms> seq=<n> k=v ...          global page classes (sum = total)
++ *   [NVMP-T] t=<s.ms> seq=<n> pid=<p> comm=<c> ap=<> apd=<> fp=<> sh=<> pss16=<>
++ *   N31-ZONES: ...                            (existing zone dump)
++ *   [NVMP-END] seq=<n> walk_us=<> print_us=<>
++ * tools/nvmp2json.py turns these into memory-profile.jsonl / memory-attribution.csv.
++ */
++#include <sys/param.h>
++#include <sys/systm.h>
++#include <sys/proc_internal.h>
++#include <kern/thread.h>
++#include <kern/sched_prim.h>
++#include <kern/clock.h>
++#include <kern/task.h>
++#include <pexpert/pexpert.h>
++#include <sys/bsdtask_info.h>
++#include <sys/vnode.h>
++#include <sys/vnode_internal.h>
++
++extern pmap_t get_task_pmap(task_t t);
++extern void n31_dump_top_zones(void);
++extern void n31_zpager_get_stats(void *out);
++void nvmp_walk(void *const *pm, uint32_t npm, uint32_t *tacc, uint32_t *g);
++void nvmp_start(void);
++int nvmp_unknown(int i, void **pm, uint32_t *pages, int *refcnt, int *shared, uint32_t *resident);
++uint32_t nvmp_unknown_overflow(void);
++uint32_t nvmp_pmap_pt(void *pm);
++extern uint64_t pmap_nesting_size_min;
++void nvm_ws_get(uint32_t *out14, uint64_t *req_us);
++extern uint32_t nvm_ws_on, nvm_wsback;
++extern int fill_procregioninfo(task_t task, uint64_t arg, struct proc_regioninfo_internal *pinfo, uintptr_t *vnodeaddr, uint32_t *vid);
++
++#define NVMP_MAXT 96u
++#define T_STRIDE  5u
++#define G_N       31u
++static const char *const kGName[G_N] = {
++    "abi", "total", "free", "noobj", "kobj", "wired",
++    "anon_priv", "anon_shared", "anon_unmapped",
++    "file_priv", "file_shared", "file_unmapped",
++    "anon_dirty", "file_dirty", "active", "inactive", "spec", "throttled",
++    "file_clean", "kmapped", "laundry", "mapsum", "mapovf",
++    "vm_free", "vm_wire", "vm_active", "vm_inactive", "vm_spec",
++    "pss16_check", "walk_us", "-"
++};
++
++static uint32_t nvmp_period;          /* seconds */
++static uint32_t nvmp_seq;
++static char     nvmp_comm_target[MAXCOMLEN + 1];   /* nvmp_comm=<name>: region dump of this task */
++static uint32_t nvmp_rdump = 6;                    /* every n-th sample */
++static char     nvmp_path[MAXPATHLEN];
++
++/* v2: region dump of one task, the way proc_pidinfo(PROC_PIDREGIONPATHINFO) / vmmap see it */
++static void nvmp_region_dump(void)
++{
++    if (!nvmp_comm_target[0]) return;
++    proc_t p = PROC_NULL, q;
++    proc_list_lock();
++    LIST_FOREACH(q, &allproc, p_list)
++        if (q->task && strncmp(q->p_comm, nvmp_comm_target, MAXCOMLEN) == 0) { p = q; break; }
++    int pid = p ? p->p_pid : -1;
++    proc_list_unlock();
++    if (pid < 0 || (p = proc_find(pid)) == PROC_NULL) return;
++    uint64_t addr = 0;
++    uint32_t n = 0, tot_res = 0;
++    struct proc_regioninfo_internal pi;
++    while (n < 2000u) {
++        uintptr_t vn = 0; uint32_t vid = 0;
++        bzero(&pi, sizeof(pi));
++        if (fill_procregioninfo(p->task, addr, &pi, &vn, &vid) == 0) break;
++        if (pi.pri_size == 0) break;
++        n++;
++        if (pi.pri_pages_resident) {
++            nvmp_path[0] = 0;
++            if (vn && vnode_getwithvid((vnode_t)vn, vid) == 0) {
++                int len = MAXPATHLEN;
++                vn_getpath((vnode_t)vn, nvmp_path, &len);
++                nvmp_path[MAXPATHLEN - 1] = 0;
++                vnode_put((vnode_t)vn);
++            }
++            tot_res += pi.pri_pages_resident;
++            kprintf("[NVMP-R] seq=%u pid=%d a=0x%08x sz=%u tag=%u res=%u dirty=%u priv=%u shr=%u smode=%u prot=%u path=%s\n",
++                    nvmp_seq, pid, (uint32_t)pi.pri_address, (uint32_t)(pi.pri_size >> 12), pi.pri_user_tag,
++                    pi.pri_pages_resident, pi.pri_pages_dirtied, pi.pri_private_pages_resident,
++                    pi.pri_shared_pages_resident, pi.pri_share_mode, pi.pri_protection, nvmp_path[0] ? nvmp_path : "-");
++        }
++        addr = pi.pri_address + pi.pri_size;
++    }
++    kprintf("[NVMP-RE] seq=%u pid=%d regions=%u res_sum=%u\n", nvmp_seq, pid, n, tot_res);
++    proc_rele(p);
++}
++static void    *nvmp_pm[NVMP_MAXT];
++static int      nvmp_pid[NVMP_MAXT];
++static char     nvmp_comm[NVMP_MAXT][MAXCOMLEN + 1];
++static uint32_t nvmp_tacc[NVMP_MAXT * T_STRIDE];
++static uint32_t nvmp_g[G_N];
++
++static uint64_t nvmp_now_ms(void)
++{
++    uint64_t ns;
++    absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
++    return ns / 1000000u;
++}
++
++static uint32_t nvmp_pt[NVMP_MAXT];
++static void nvmp_sample(void)
++{
++    uint32_t npm = 0, pt_sum = 0;
++    proc_t p;
++    proc_list_lock();
++    LIST_FOREACH(p, &allproc, p_list) {
++        if (!p->task || npm >= NVMP_MAXT) continue;
++        nvmp_pm[npm] = (void *)get_task_pmap(p->task);
++        nvmp_pt[npm] = nvmp_pmap_pt(nvmp_pm[npm]);	/* read under proc_list_lock: the task cannot go away */
++        nvmp_pid[npm] = p->p_pid;
++        strlcpy(nvmp_comm[npm], p->p_comm, sizeof(nvmp_comm[npm]));
++        npm++;
++    }
++    proc_list_unlock();
++
++    uint64_t t = nvmp_now_ms();
++    nvmp_walk(nvmp_pm, npm, nvmp_tacc, nvmp_g);
++    uint64_t p0 = mach_absolute_time(), pns;
++
++    struct { uint32_t enabled, stored, zero, comp, slabs, ext_slabs, cbytes, po, pi, incomp, objs; } z;
++    n31_zpager_get_stats(&z);
++    kprintf("[NVMP] t=%u.%03u seq=%u", (uint32_t)(t / 1000u), (uint32_t)(t % 1000u), nvmp_seq);
++    for (uint32_t i = 0; i + 1 < G_N; i++)
++        kprintf(" %s=%u", kGName[i], nvmp_g[i]);
++    kprintf(" z_stored=%u z_same=%u z_slabs=%u z_ext=%u z_cbytes=%u z_po=%u z_pi=%u z_incomp=%u procs=%u\n",
++            z.stored, z.zero, z.slabs, z.ext_slabs, z.cbytes, z.po, z.pi, z.incomp, npm);
++    for (uint32_t i = 0; i < npm; i++) {
++        uint32_t *a = &nvmp_tacc[i * T_STRIDE];
++        if (!a[4]) continue;
++        uint32_t pt = nvmp_pt[i];
++        pt_sum += pt;
++        kprintf("[NVMP-T] seq=%u pid=%d comm=%s ap=%u apd=%u fp=%u sh=%u pss16=%u pm=%p pt=%u\n",
++                nvmp_seq, nvmp_pid[i], nvmp_comm[i], a[0], a[1], a[2], a[3], a[4], nvmp_pm[i], pt);
++    }
++    for (int k = 0; k < 8; k++) {
++        void *upm; uint32_t upg, ures; int urc, ush;
++        if (!nvmp_unknown(k, &upm, &upg, &urc, &ush, &ures)) break;
++        uint32_t upt = nvmp_pmap_pt(upm);
++        pt_sum += upt;
++        kprintf("[NVMP-U] seq=%u pm=%p pages=%u refcnt=%d shared=%d resident=%u pt=%u\n", nvmp_seq, upm, upg, urc, ush, ures, upt);
++    }
++    kprintf("[NVMP-PT] seq=%u pt_sum=%u nestmin=0x%x\n", nvmp_seq, pt_sum, (uint32_t)pmap_nesting_size_min);
++    if (nvmp_unknown_overflow()) kprintf("[NVMP-U] seq=%u overflow_pages=%u\n", nvmp_seq, nvmp_unknown_overflow());
++    {
++        uint32_t w[14]; uint64_t rus;
++        nvm_ws_get(w, &rus);
++        kprintf("[NVMP-W] seq=%u evict=%u req=%u refault=%u d256=%u d1k=%u d4k=%u d16k=%u d64k=%u dmore=%u req_us=%u"
++                " active=%u rescue=%u rdeny=%u nest=%u unnest=%u wsback=%u\n",
++                nvmp_seq, w[0], w[1], w[2], w[3], w[4], w[5], w[6], w[7], w[8], (uint32_t)rus,
++                w[9], w[10], w[11], w[12], w[13], nvm_wsback);
++    }
++    n31_dump_top_zones();
++    if (nvmp_rdump && nvmp_seq % nvmp_rdump == 0) nvmp_region_dump();
++    absolutetime_to_nanoseconds(mach_absolute_time() - p0, &pns);
++    kprintf("[NVMP-END] seq=%u walk_us=%u print_us=%u\n", nvmp_seq, nvmp_g[G_N - 2], (uint32_t)(pns / 1000u));
++    nvmp_seq++;
++}
++
++static void nvmp_thread(void *param __unused, wait_result_t wr __unused)
++{
++    for (;;) {
++        assert_wait_timeout((event_t)&nvmp_seq, THREAD_UNINT, nvmp_period * 1000u, 1000 * NSEC_PER_USEC);
++        (void)thread_block(THREAD_CONTINUE_NULL);
++        nvmp_sample();
++    }
++}
++
++void nvmp_start(void)
++{
++    thread_t th = THREAD_NULL;
++    {   /* NB-03 item 3 change: unnest granularity in MiB (default 128 = stock). Must run before launchd's exec. */
++        uint32_t mb = 0;
++        if (PE_parse_boot_argn("nvm_nestmin", &mb, sizeof(mb)) && (mb == 1 || mb == 2 || mb == 4 || mb == 8 ||
++                                                                 mb == 16 || mb == 32 || mb == 64))
++            pmap_nesting_size_min = (uint64_t)mb << 20;
++    }
++    if (!PE_parse_boot_argn("nvmp", &nvmp_period, sizeof(nvmp_period)) || nvmp_period == 0)
++        return;
++    PE_parse_boot_argn("nvmp_comm", nvmp_comm_target, sizeof(nvmp_comm_target));
++    PE_parse_boot_argn("nvmp_rdump", &nvmp_rdump, sizeof(nvmp_rdump));
++    PE_parse_boot_argn("nvm_wsback", &nvm_wsback, sizeof(nvm_wsback));
++    nvm_ws_on = 1;
++    if (kernel_thread_start(nvmp_thread, NULL, &th) == KERN_SUCCESS) {
++        thread_deallocate(th);
++        kprintf("[NVMP] probe on, period %us\n", nvmp_period);
++    }
++}
+diff -ruN a/xnu/osfmk/arm/pmap.c b/xnu/osfmk/arm/pmap.c
+--- a/xnu/osfmk/arm/pmap.c
++++ b/xnu/osfmk/arm/pmap.c
+@@ -4785,3 +4785,34 @@
+     *exhaustable = 0;
+     *caller_acct = 1;
+ }
++
++#if defined(BOARD_CONFIG_S5L8740_N31)
++/* NanoVM probe: distinct pmaps mapping physical page pn (first `max` kept in
++ * out[]); returns the distinct count, capped at 64. Read-only, under LOCK_PVH. */
++int n31_pmap_page_mappers(ppnum_t pn, pmap_t *out, int max);
++int n31_pmap_page_mappers(ppnum_t pn, pmap_t *out, int max)
++{
++    pv_rooted_entry_t pv_h, pv_e;
++    int n = 0, steps = 0;
++    if (!pmap_initialized || !pmap_valid_page(pn))
++        return 0;
++    pv_h = pai_to_pvh(pn);
++    LOCK_PVH(pn);
++    if (pv_h->pmap != PMAP_NULL) {
++        pv_e = pv_h;
++        do {
++            pmap_t p = pv_e->pmap;
++            int k, lim = n < max ? n : max;
++            for (k = 0; k < lim; k++)
++                if (out[k] == p) break;
++            if (k == lim) {
++                if (n < max) out[n] = p;
++                n++;
++            }
++            pv_e = (pv_rooted_entry_t) queue_next(&pv_e->qlink);
++        } while (pv_e != pv_h && ++steps < 64);
++    }
++    UNLOCK_PVH(pn);
++    return n;
++}
++#endif
+diff -ruN a/xnu/osfmk/conf/files.arm b/xnu/osfmk/conf/files.arm
+--- a/xnu/osfmk/conf/files.arm
++++ b/xnu/osfmk/conf/files.arm
+@@ -68,4 +68,5 @@
+ osfmk/kdp/ml/arm/kdp_machdep.c         optional        mach_kdp
+ osfmk/kdp/ml/arm/kdp_vm.c              optional        mach_kdp
+ osfmk/vm/n31_zpager.c                  standard
++osfmk/vm/nvm_probe_vm.c                standard
+ 
+diff -ruN a/xnu/osfmk/vm/nvm_probe_vm.c b/xnu/osfmk/vm/nvm_probe_vm.c
+--- a/xnu/osfmk/vm/nvm_probe_vm.c
++++ b/xnu/osfmk/vm/nvm_probe_vm.c
+@@ -0,0 +1,246 @@
++/*
++ * nvm_probe_vm.c -- NanoVM memory probe, physical side (osfmk/vm).
++ *
++ * One pass over vm_pages[] puts every managed physical page in exactly one
++ * global class, so the classes add up to the managed page count. Pages that
++ * user pmaps map are also attributed to tasks: a page mapped by one pmap is
++ * that task's private page; a page mapped by n > 1 pmaps is counted once in
++ * the "shared" class and contributes 16/n to each mapper's pss16 (PSS in
++ * 1/16 pages), so the per-task numbers never double count.
++ *
++ * Reads are done in chunks under vm_page_queue_lock (pages cannot be freed
++ * meanwhile); pv lists are read under the pmap's own LOCK_PVH. Off unless the
++ * boot-arg nvmp=<seconds> is set (see nvm_probe_bsd.c).
++ */
++#include <mach/mach_types.h>
++#include <kern/clock.h>
++#include <vm/vm_page.h>
++#include <vm/vm_object.h>
++#include <vm/pmap.h>
++
++#define NVMP_ABI      4u
++/* global slots -- keep in sync with nvm_probe_bsd.c */
++enum {
++    G_ABI, G_TOTAL, G_FREE, G_NOOBJ, G_KOBJ, G_WIRED,
++    G_ANON_PRIV, G_ANON_SHARED, G_ANON_UNMAPPED,
++    G_FILE_PRIV, G_FILE_SHARED, G_FILE_UNMAPPED,
++    G_ANON_DIRTY, G_FILE_DIRTY, G_ACTIVE, G_INACTIVE, G_SPEC, G_THROTTLED,
++    G_FILE_CLEAN, G_KMAPPED, G_LAUNDRY, G_MAPSUM, G_MAPOVF,
++    G_VM_FREE, G_VM_WIRE, G_VM_ACTIVE, G_VM_INACTIVE, G_VM_SPEC,
++    G_PSS16_CHECK, G_WALK_US, G_N
++};
++#define T_STRIDE 5u   /* anon_priv, anon_priv_dirty, file_priv, shared_pages, pss16 */
++
++extern vm_page_t    vm_pages;
++extern unsigned int vm_pages_count;
++extern unsigned int vm_page_free_count, vm_page_wire_count, vm_page_active_count,
++                    vm_page_inactive_count, vm_page_speculative_count;
++extern int n31_pmap_page_mappers(ppnum_t pn, pmap_t *out, int max);
++
++#define NVMP_MAXMAP 8
++
++/* v2: user pmaps seen in pv lists that are no listed task's pmap (NB-03 item 3) */
++#define NVMP_UNK 8
++static struct { pmap_t p; uint32_t pages; } nvmp_unk[NVMP_UNK];
++static uint32_t nvmp_unk_overflow;
++static void nvmp_unk_add(pmap_t p)
++{
++    for (int i = 0; i < NVMP_UNK; i++) {
++        if (nvmp_unk[i].p == p) { nvmp_unk[i].pages++; return; }
++        if (nvmp_unk[i].p == NULL) { nvmp_unk[i].p = p; nvmp_unk[i].pages = 1; return; }
++    }
++    nvmp_unk_overflow++;
++}
++/* v2.2: page-table pages of one pmap (its pm_obj: L1 growth + one page per pmap_expand) */
++uint32_t nvmp_pmap_pt(void *pm);
++uint32_t nvmp_pmap_pt(void *pm)
++{
++    pmap_t p = (pmap_t)pm;
++    return (p && p->pm_obj) ? p->pm_obj->resident_page_count : 0;
++}
++int nvmp_unknown(int i, void **pm, uint32_t *pages, int *refcnt, int *shared, uint32_t *resident);
++int nvmp_unknown(int i, void **pm, uint32_t *pages, int *refcnt, int *shared, uint32_t *resident)
++{
++    if (i < 0 || i >= NVMP_UNK || nvmp_unk[i].p == NULL) return 0;
++    pmap_t p = nvmp_unk[i].p;
++    *pm = (void *)p; *pages = nvmp_unk[i].pages;
++    *refcnt = p->pm_refcnt; *shared = (int)p->pm_shared; *resident = (uint32_t)p->pm_stats.resident_count;
++    return 1;
++}
++uint32_t nvmp_unknown_overflow(void);
++uint32_t nvmp_unknown_overflow(void) { return nvmp_unk_overflow; }
++
++/* v2: working-set shadow table for clean file pages (NB-03 item 2). Direct-mapped, 4096 slots.
++ * Evict: store hash(object, page) and the eviction sequence. File page-in: look it up. */
++#define NVM_WS_SLOTS 4096u
++static struct { uint32_t key, seq; } nvm_ws_tab[NVM_WS_SLOTS];
++uint32_t nvm_ws_on;
++struct nvm_ws_stats { uint32_t evict, req, refault, req_us_lo, hist[6]; uint64_t req_us;
++                      uint32_t rescue, rdeny, nest, unnest; };
++/* NB-03 item 2 change, off unless nvm_wsback=1: a clean file page that refaulted once gets one
++ * second chance (reactivate instead of reclaim) while the refault share of the last 512 file
++ * page-ins is >= 25%. Rescues spend tokens earned by evictions (cap 512), so at least half of the
++ * reclaim decisions still free a page. */
++uint32_t nvm_wsback;
++static uint32_t nvm_ws_hot[NVM_WS_SLOTS];
++static uint32_t nvm_ws_tokens, nvm_ws_wreq, nvm_ws_wref, nvm_ws_active;
++static struct nvm_ws_stats nvm_ws;
++static inline uint32_t nvm_ws_key(const void *o, uint64_t off)
++{
++    uint32_t h = (uint32_t)(uintptr_t)o * 2654435761u ^ (uint32_t)(off >> 12) * 2246822519u;
++    h ^= h >> 15;
++    return h | 1u;
++}
++void nvm_ws_evict(const void *object, uint64_t offset);
++void nvm_ws_evict(const void *object, uint64_t offset)
++{
++    if (!nvm_ws_on) return;
++    uint32_t k = nvm_ws_key(object, offset);
++    uint32_t i = (k >> 1) & (NVM_WS_SLOTS - 1u);
++    nvm_ws_tab[i].key = k;
++    nvm_ws_tab[i].seq = ++nvm_ws.evict;
++    if (nvm_ws_tokens < 512u) nvm_ws_tokens++;
++}
++int nvm_ws_rescue(const void *object, uint64_t offset);
++int nvm_ws_rescue(const void *object, uint64_t offset)
++{
++    if (!nvm_wsback || !nvm_ws_active) return 0;
++    uint32_t k = nvm_ws_key(object, offset);
++    uint32_t i = (k >> 1) & (NVM_WS_SLOTS - 1u);
++    if (nvm_ws_hot[i] != k) return 0;
++    if (nvm_ws_tokens == 0) { nvm_ws.rdeny++; return 0; }
++    nvm_ws_tokens--;
++    nvm_ws_hot[i] = 0;
++    nvm_ws.rescue++;
++    return 1;
++}
++void nvm_nest_note(void *pm);
++void nvm_nest_note(void *pm) { (void)pm; nvm_ws.nest++; }
++void nvm_unnest_note(void *pm, uint64_t s, uint64_t e);
++void nvm_unnest_note(void *pm, uint64_t s, uint64_t e)
++{
++    nvm_ws.unnest++;
++    if (nvm_ws_on && nvm_ws.unnest <= 400u)
++        kprintf("[NVMP-N] unnest n=%u pm=%p s=0x%08x e=0x%08x\n", nvm_ws.unnest, pm, (uint32_t)s, (uint32_t)e);
++}
++void nvm_ws_fault(const void *object, uint64_t offset, uint64_t t0);
++void nvm_ws_fault(const void *object, uint64_t offset, uint64_t t0)
++{
++    if (!nvm_ws_on) return;
++    uint64_t ns;
++    absolutetime_to_nanoseconds(mach_absolute_time() - t0, &ns);
++    nvm_ws.req++;
++    nvm_ws.req_us += ns / 1000u;
++    uint32_t k = nvm_ws_key(object, offset);
++    uint32_t i = (k >> 1) & (NVM_WS_SLOTS - 1u);
++    if (nvm_ws_tab[i].key == k) {
++        uint32_t d = nvm_ws.evict - nvm_ws_tab[i].seq;
++        nvm_ws.refault++;
++        nvm_ws.hist[d < 256u ? 0 : d < 1024u ? 1 : d < 4096u ? 2 : d < 16384u ? 3 : d < 65536u ? 4 : 5]++;
++        nvm_ws_tab[i].key = 0;
++        nvm_ws_hot[i] = k;
++        nvm_ws_wref++;
++    }
++    if (++nvm_ws_wreq >= 512u) {
++        nvm_ws_active = (nvm_ws_wref * 4u >= nvm_ws_wreq);
++        nvm_ws_wreq = nvm_ws_wref = 0;
++    }
++}
++void nvm_ws_get(uint32_t *out10, uint64_t *req_us);
++void nvm_ws_get(uint32_t *out10, uint64_t *req_us)
++{
++    out10[0] = nvm_ws.evict; out10[1] = nvm_ws.req; out10[2] = nvm_ws.refault;
++    for (int i = 0; i < 6; i++) out10[3 + i] = nvm_ws.hist[i];
++    out10[9] = nvm_ws_active;
++    out10[10] = nvm_ws.rescue; out10[11] = nvm_ws.rdeny; out10[12] = nvm_ws.nest; out10[13] = nvm_ws.unnest;
++    *req_us = nvm_ws.req_us;
++}
++
++static int nvmp_task_index(void *const *pm, uint32_t npm, pmap_t p)
++{
++    for (uint32_t i = 0; i < npm; i++)
++        if (pm[i] == (void *)p) return (int)i;
++    return -1;
++}
++
++void nvmp_walk(void *const *pm, uint32_t npm, uint32_t *tacc, uint32_t *g);
++void nvmp_walk(void *const *pm, uint32_t npm, uint32_t *tacc, uint32_t *g)
++{
++    uint64_t t0 = mach_absolute_time(), ns;
++    for (uint32_t i = 0; i < G_N; i++) g[i] = 0;
++    for (uint32_t i = 0; i < npm * T_STRIDE; i++) tacc[i] = 0;
++    g[G_ABI] = NVMP_ABI;
++    g[G_TOTAL] = vm_pages_count;
++    for (int k = 0; k < NVMP_UNK; k++) { nvmp_unk[k].p = NULL; nvmp_unk[k].pages = 0; }
++    nvmp_unk_overflow = 0;
++
++    pmap_t mp[NVMP_MAXMAP];
++    for (unsigned int base = 0; base < vm_pages_count; base += 256u) {
++        unsigned int end = base + 256u < vm_pages_count ? base + 256u : vm_pages_count;
++        vm_page_lock_queues();
++        for (unsigned int i = base; i < end; i++) {
++            vm_page_t m = &vm_pages[i];
++            if (m->free) { g[G_FREE]++; continue; }
++            vm_object_t o = m->object;
++            if (o == VM_OBJECT_NULL) { g[G_NOOBJ]++; continue; }
++            if (o == kernel_object) { g[G_KOBJ]++; continue; }
++
++            boolean_t anon = o->internal ? TRUE : FALSE;
++            boolean_t dirty = (m->dirty || (m->pmapped && pmap_is_modified(m->phys_page))) ? TRUE : FALSE;
++            int n = m->pmapped ? n31_pmap_page_mappers(m->phys_page, mp, NVMP_MAXMAP) : 0;
++            int u = 0, kmap = 0;
++            pmap_t up[NVMP_MAXMAP];
++            for (int k = 0; k < n && k < NVMP_MAXMAP; k++) {
++                if (mp[k] == kernel_pmap) kmap = 1;
++                else up[u++] = mp[k];
++            }
++            if (n > NVMP_MAXMAP) g[G_MAPOVF]++;
++            if (kmap) g[G_KMAPPED]++;
++            g[G_MAPSUM] += (uint32_t)u;
++
++            if (m->active) g[G_ACTIVE]++;
++            else if (m->inactive) g[G_INACTIVE]++;
++            else if (m->speculative) g[G_SPEC]++;
++            else if (m->throttled) g[G_THROTTLED]++;
++            if (m->laundry || m->pageout_queue) g[G_LAUNDRY]++;
++            if (dirty) g[anon ? G_ANON_DIRTY : G_FILE_DIRTY]++;
++
++            if (m->wire_count) g[G_WIRED]++;
++            else if (anon) g[u == 0 ? G_ANON_UNMAPPED : u == 1 ? G_ANON_PRIV : G_ANON_SHARED]++;
++            else {
++                g[u == 0 ? G_FILE_UNMAPPED : u == 1 ? G_FILE_PRIV : G_FILE_SHARED]++;
++                if (!dirty && !m->laundry && !m->busy) g[G_FILE_CLEAN]++;
++            }
++
++            for (int k = 0; k < u; k++)
++                if (nvmp_task_index(pm, npm, up[k]) < 0) nvmp_unk_add(up[k]);
++            if (u == 1) {
++                int t = nvmp_task_index(pm, npm, up[0]);
++                if (t >= 0) {
++                    uint32_t *a = &tacc[(uint32_t)t * T_STRIDE];
++                    if (anon) { a[0]++; if (dirty) a[1]++; } else a[2]++;
++                    a[4] += 16u;
++                    g[G_PSS16_CHECK] += 16u;
++                }
++            } else if (u > 1) {
++                uint32_t share = 16u / (uint32_t)u, rem = 16u - share * (uint32_t)u;
++                for (int k = 0; k < u; k++) {
++                    int t = nvmp_task_index(pm, npm, up[k]);
++                    if (t < 0) continue;
++                    uint32_t *a = &tacc[(uint32_t)t * T_STRIDE];
++                    a[3]++;
++                    a[4] += share + (k == 0 ? rem : 0u);   /* page totals stay exact */
++                    g[G_PSS16_CHECK] += share + (k == 0 ? rem : 0u);
++                }
++            }
++        }
++        vm_page_unlock_queues();
++    }
++    g[G_VM_FREE] = vm_page_free_count;
++    g[G_VM_WIRE] = vm_page_wire_count;
++    g[G_VM_ACTIVE] = vm_page_active_count;
++    g[G_VM_INACTIVE] = vm_page_inactive_count;
++    g[G_VM_SPEC] = vm_page_speculative_count;
++    absolutetime_to_nanoseconds(mach_absolute_time() - t0, &ns);
++    g[G_WALK_US] = (uint32_t)(ns / 1000u);
++}
+diff -ruN a/xnu/osfmk/vm/vm_fault.c b/xnu/osfmk/vm/vm_fault.c
+--- a/xnu/osfmk/vm/vm_fault.c	2026-12-09 07:03:07
++++ b/xnu/osfmk/vm/vm_fault.c	2026-12-12 09:18:08
+@@ -1536,12 +1536,17 @@
+ 			/*
+ 			 * Call the memory manager to retrieve the data.
+ 			 */
++			uint64_t nvm_t0 = mach_absolute_time();	/* NanoVM probe v2 */
+ 			rc = memory_object_data_request(
+ 				pager,
+ 				offset + object->paging_offset,
+ 				PAGE_SIZE,
+ 				access_required | wants_copy_flag,
+ 				(memory_object_fault_info_t)fault_info);
++			if (!object->internal) {
++				extern void nvm_ws_fault(const void *, uint64_t, uint64_t);
++				nvm_ws_fault(object, offset, nvm_t0);
++			}
+ 
+ 			if (data_already_requested == TRUE) {
+ 				fault_info->behavior = orig_behavior;
+diff -ruN a/xnu/osfmk/vm/vm_map.c b/xnu/osfmk/vm/vm_map.c
+--- a/xnu/osfmk/vm/vm_map.c
++++ b/xnu/osfmk/vm/vm_map.c
+@@ -2084,6 +2084,7 @@
+ 						       kr);
+ 					} else {
+ 						/* we're now nested ! */
++						{ extern void nvm_nest_note(void *); nvm_nest_note(map->pmap); }	/* NanoVM probe */
+ 						new_entry->use_pmap = TRUE;
+ 						pmap_empty = FALSE;
+ 					}
+@@ -3095,6 +3096,8 @@
+ 			entry->offset);
+ 	}
+ 	entry->use_pmap = FALSE;
++	{ extern void nvm_unnest_note(void *, uint64_t, uint64_t);	/* NanoVM probe */
++	  nvm_unnest_note(map->pmap, entry->vme_start, entry->vme_end); }
+ 	if (entry->alias == VM_MEMORY_SHARED_PMAP) {
+ 		entry->alias = VM_MEMORY_UNSHARED_PMAP;
+ 	}
+@@ -8197,6 +8200,7 @@
+ 					   (uint64_t)(old_entry->vme_end - old_entry->vme_start));
+ 			if(result)
+ 				panic("vm_map_fork_share: pmap_nest failed!");
++			{ extern void nvm_nest_note(void *); nvm_nest_note(new_map->pmap); }	/* NanoVM probe */
+ 		}
+ #endif	/* NO_NESTED_PMAP */
+ 	} else if (object == VM_OBJECT_NULL) {
+diff -ruN a/xnu/osfmk/vm/vm_pageout.c b/xnu/osfmk/vm/vm_pageout.c
+--- a/xnu/osfmk/vm/vm_pageout.c	2026-12-09 07:03:07
++++ b/xnu/osfmk/vm/vm_pageout.c	2026-12-12 09:18:08
+@@ -2147,6 +2147,10 @@
+ 			}
+ 			assert(!m->cleaning);
+ 			assert(!m->laundry);
++			if (!object->internal && !m->absent) {	/* NanoVM probe v2 */
++				extern void nvm_ws_evict(const void *, uint64_t);
++				nvm_ws_evict(object, m->offset);
++			}
+ 
+ 			m->busy = TRUE;
+ 
+@@ -2595,6 +2599,11 @@
+ 				}
+ 			}
+ #endif /* !CONFIG_EMBEDDED */
++			if (!object->internal && page_prev_state != PAGE_STATE_SPECULATIVE) {	/* NanoVM nvm_wsback */
++				extern int nvm_ws_rescue(const void *, uint64_t);
++				if (nvm_ws_rescue(object, m->offset))
++					goto reactivate_page;
++			}
+ 
+ 			goto reclaim_page;
+ 		}

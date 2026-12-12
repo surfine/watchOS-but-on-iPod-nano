@@ -1,0 +1,59 @@
+Subject: [PATCH] NB06: the 0011 hunk that does not apply to cd32132+0007..0010
+
+0011 (workloop thread request filter) has 5 hunks; the one that adds the
+filt_n31_wl* functions after filt_n31_memstatustouch fails on whitespace.
+This is that hunk, regenerated against the tree after 0007..0011 (with the
+reject left out). Apply right after 0011. No semantic change to 0011.
+
+--- a/xnu/bsd/kern/kern_event.c	2026-12-12 05:07:59
++++ b/xnu/bsd/kern/kern_event.c	2026-12-12 05:07:59
+@@ -1151,8 +1151,49 @@
+ 
+ static void
+ filt_n31_memstatustouch(__unused struct knote *kn, __unused struct kevent64_s *kev, __unused long type)
++{
++}
++
++#define N31_NOTE_WL_THREAD_REQUEST 0x1
++
++
++static int
++filt_n31_wlattach(struct knote *kn)
++{
++	kn->kn_hook = NULL;
++	kn->kn_hookid = (kn->kn_sfflags & N31_NOTE_WL_THREAD_REQUEST) ? 1 : 0;
++	return 0;
++}
++
++static void
++filt_n31_wldetach(__unused struct knote *kn)
+ {
+ }
++
++static int
++filt_n31_wl(struct knote *kn, __unused long hint)
++{
++	return kn->kn_hookid;
++}
++
++static void
++filt_n31_wltouch(struct knote *kn, struct kevent64_s *kev, long type)
++{
++	if (type == EVENT_REGISTER) {
++		if (kev->fflags & N31_NOTE_WL_THREAD_REQUEST)
++			kn->kn_hookid = 1;
++		kn->kn_sfflags = kev->fflags;
++		kn->kn_sdata = kev->data;
++		return;
++	}
++	if (type == EVENT_PROCESS) {
++		*kev = kn->kn_kevent;
++		kev->fflags = kn->kn_sfflags;
++		kev->data = kn->kn_sdata;
++		kn->kn_hookid = 0;
++		kn->kn_fflags = 0;
++	}
++}
+ #endif
+ 
+ 

@@ -1,0 +1,12 @@
+# local environment and build output (rebuilt by tests/run_all.sh / tools/*/build.sh)
+.venv/
+build/
+__pycache__/
+*.pyc
+tools/qemu-plugin/libntblocks.so
+results/coverage.done
+results/merged.done
+# upstream clones: commits and licences are pinned in docs/SOURCES.md; re-clone from there
+prior-art/*
+!prior-art/musl-v1.2.5/
+.DS_Store

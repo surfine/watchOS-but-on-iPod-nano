@@ -1,0 +1,17 @@
+--- a/xnu/pexpert/arm/pe_realview.h
++++ b/xnu/pexpert/arm/pe_realview.h
+@@ -37,7 +37,14 @@
+ #define AMBA_UART_DR(base)      (*(volatile unsigned char *)((base) + 0x00))
+ 
+ #define REALVIEW_UART0_BASE     0x10009000
++#if defined(BOARD_CONFIG_ARM_RVEB_V6)
++/* RealView EB with a single (non-MPCore) core tile, as QEMU's realview-eb
++ * models it: GIC CPU interface at 0x10040000, distributor at +0x1000
++ * (qemu hw/arm/realview.c). The PB-A8 GIC sits at 0x1E000000. */
++#define REALVIEW_PIC0_BASE      0x10040000
++#else
+ #define REALVIEW_PIC0_BASE      0x1E000000
++#endif
+ #define REALVIEW_TIMER0_BASE    0x10011000
+ #define REALVIEW_SYSCTL_BASE    0x10000000
+ #define REALVIEW_PL111_BASE     0x10020000

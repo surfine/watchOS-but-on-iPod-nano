@@ -1,0 +1,62 @@
+--- a/xnu/osfmk/arm/armv/cpufunc-v6.s
++++ b/xnu/osfmk/arm/armv/cpufunc-v6.s
+@@ -199,6 +199,59 @@
+ END(arm_dcache_wbinv_all)
+ END(arm_idcache_wbinv_all)
+ 
++/*
++ * WO-K1: whole-cache invalidate entry points for ARM1176JZF-S (S5L8720X/S5L8723).
++ * Upstream darwin-on-arm only provides these in cpufunc-v7.s; traps_lo.s
++ * (icache_inv_trap / dcache_inv_trap, reachable from user space) and
++ * cache.s (invalidate_dcache) call them on every config.
++ *
++ * A pure "invalidate entire D cache" (c7,c6,0) would drop dirty kernel lines
++ * (including the current kernel stack), so like the N31 build we implement the
++ * D-side as clean+invalidate (c7,c14,0). No stale line survives either way.
++ */
++
++/* LINTSTUB: void arm_icache_inv_all(void); */
++ENTRY_NP(arm_icache_inv_all)
++	mov	r0, #0
++	mcr	p15, 0, r0, c7, c10, 0	/* clean entire D cache (new code may be dirty) */
++	mcr	p15, 0, r0, c7, c10, 4	/* drain write buffer */
++	/* ARM erratum 411920 (ARM1136/1156/1176): "invalidate entire I cache"
++	 * may fail to invalidate some lines; workaround from Linux
++	 * arch/arm/mm/cache-v6.S v6_icache_inval_all: IRQ/FIQ off, 4x c7,c5,0,
++	 * then 11 NOPs. */
++	mrs	r1, cpsr
++	cpsid	ifa
++	mcr	p15, 0, r0, c7, c5, 0
++	mcr	p15, 0, r0, c7, c5, 0
++	mcr	p15, 0, r0, c7, c5, 0
++	mcr	p15, 0, r0, c7, c5, 0
++	msr	cpsr_cx, r1
++	/* 11 NOPs as mov r0,r0 (what Linux's nop assembles to for -march=armv6;
++	 * avoids relying on the ARMv6K NOP-hint encoding). */
++	mov	r0, r0
++	mov	r0, r0
++	mov	r0, r0
++	mov	r0, r0
++	mov	r0, r0
++	mov	r0, r0
++	mov	r0, r0
++	mov	r0, r0
++	mov	r0, r0
++	mov	r0, r0
++	mov	r0, r0
++	mcr	p15, 0, r0, c7, c5, 6	/* flush branch target cache */
++	mcr	p15, 0, r0, c7, c5, 4	/* flush prefetch buffer */
++	RET
++END(arm_icache_inv_all)
++
++/* LINTSTUB: void arm_dcache_inv_all(void); */
++ENTRY_NP(arm_dcache_inv_all)
++	mov	r0, #0
++	mcr	p15, 0, r0, c7, c14, 0	/* clean & invalidate entire D cache */
++	mcr	p15, 0, r0, c7, c10, 4	/* drain write buffer */
++	RET
++END(arm_dcache_inv_all)
++
+ ENTRY(arm_set_context_id)
+ 	mcr p15, 0, r0, c13, c0, 1
+ 	mcr p15, 0, r0, c7, c5, 4

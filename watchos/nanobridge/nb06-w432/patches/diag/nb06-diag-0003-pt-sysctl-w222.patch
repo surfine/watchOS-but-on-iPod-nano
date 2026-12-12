@@ -1,0 +1,47 @@
+Subject: [PATCH] NB06 diagnostic: page-table sysctls and l2s counters (not for release)
+
+Applies after nb06-diag-0002 (2.1-kernel tree) or nb06-diag-0001 (4.3.2 tree)
+and nb06-0004. Adds kern.nb06_ptpages (inuse_ptepages_count),
+kern.nb06_l2s_shared, kern.nb06_l2s_fresh and kern.nb06_self_pt (page-table
+pages of the calling process; read by tests/nb06_probe.c C7), and prints the
+live count and the l2s counters on the NB06-PT line.
+
+--- a/xnu/bsd/kern/bsd_init.c
++++ b/xnu/bsd/kern/bsd_init.c
+@@ -1175,7 +1175,26 @@
+ #endif
+ 	load_init_program(p);
+ 	lock_trace = 1;
++}
++
++#if defined(BOARD_CONFIG_S5L8740_N31)
++/* NB06 diagnostic only: live page-table pages (pmap.c inuse_ptepages_count)
++ * and the nb06_l2s counters, readable from the guest. */
++#include <sys/sysctl.h>
++extern unsigned int inuse_ptepages_count;
++extern uint32_t nb06_l2s_shared, nb06_l2s_fresh;
++SYSCTL_UINT(_kern, OID_AUTO, nb06_ptpages, CTLFLAG_RD | CTLFLAG_LOCKED, &inuse_ptepages_count, 0, "");
++SYSCTL_UINT(_kern, OID_AUTO, nb06_l2s_shared, CTLFLAG_RD | CTLFLAG_LOCKED, &nb06_l2s_shared, 0, "");
++SYSCTL_UINT(_kern, OID_AUTO, nb06_l2s_fresh, CTLFLAG_RD | CTLFLAG_LOCKED, &nb06_l2s_fresh, 0, "");
++/* page-table pages held by the calling process's pmap */
++extern uint32_t nb06_pmap_pt_pages(pmap_t);
++static int nb06_sysctl_self_pt(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused int arg2, struct sysctl_req *req)
++{
++	uint32_t v = nb06_pmap_pt_pages(get_task_pmap(current_task()));
++	return SYSCTL_OUT(req, &v, sizeof(v));
+ }
++SYSCTL_PROC(_kern, OID_AUTO, nb06_self_pt, CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_LOCKED, 0, 0, nb06_sysctl_self_pt, "I", "");
++#endif
+ 
+ void
+ lightning_bolt(__unused void *dummy)
+@@ -1211,7 +1230,8 @@
+ 				}
+ 			}
+ 			proc_list_unlock();
+-			kprintf("\nNB06-PT(t=%us): procs=%u pt_pages=%u (%uK)\n", lbolt_sec, nb06_np, nb06_pt_total, nb06_pt_total * 4u);
++			{ extern uint32_t nb06_l2s_shared, nb06_l2s_fresh, nb06_l2s_raced;
++			kprintf("\nNB06-PT(t=%us): procs=%u pt_pages=%u (%uK) live=%u l2s fresh=%u shared=%u raced=%u\n", lbolt_sec, nb06_np, nb06_pt_total, nb06_pt_total * 4u, inuse_ptepages_count, nb06_l2s_fresh, nb06_l2s_shared, nb06_l2s_raced); }
+ 		}
+ 	}
+ #endif

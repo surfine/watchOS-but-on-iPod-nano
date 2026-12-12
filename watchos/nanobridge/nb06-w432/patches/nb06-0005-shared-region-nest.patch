@@ -1,0 +1,253 @@
+Subject: [PATCH] nb06-0005 pmap: nest the whole shared region (boot-arg nb06_nest=1)
+
+N31 already nests the shared region, but only over SHARED_REGION_NESTING_
+BASE/SIZE_ARM (0x30000000..0x40000000). The watchOS 4 dyld cache starts
+near 0x1a000000 (watchOS 2: 0x20000000), so most of it lies below that
+window and every process builds its own L2 tables for it.
+
+With nb06_nest=1 (default off):
+ - vm_shared_region nests base..base+size (ios_ver>=10: 0x1a000000..
+   0x40000000; ios_ver 8/9: 0x20000000..0x40000000) in chunks of
+   pmap_nesting_size_max, as before;
+ - pmap_nesting_size_min becomes 1 MB, so vm_map_clip_unnest() unnests at
+   L1-section granularity (the region is not 128 MB aligned);
+ - pmap_nest records the nested range and the subord pmap, flushes the
+   grand pmap's TLB after copying L1 entries (xnu-4570 does the same);
+ - pmap_unnest flushes the range it cleared (it flushed vaddr..vaddr+size,
+   past the end of the loop);
+ - pmap_remove/pmap_protect on a grand pmap skip still-nested sections,
+   pmap_enter redirects a still-nested VA to the subord pmap;
+ - nb06-0004 never packs a grand pmap's page-table page inside a nested
+   range.
+
+Applies after nb06-0004 to both the 2.1 tree and the 4.3.2 tree.
+
+--- a/xnu/osfmk/arm/pmap.c
++++ b/xnu/osfmk/arm/pmap.c
+@@ -3257,11 +3257,11 @@
+  * Pages stay in pm_obj and are freed with the pmap (pmap_destroy), as
+  * before; nothing frees a single L2 table, so sharing needs no refcount.
+  *
+- * Once pmap_nest() has run, groups that overlap the shared-region nesting
+- * window are not shared any more: pmap_nest() copies another pmap's L1
+- * entries there, and their pages are not ours. Before that (and on the
+- * measured boots pmap_nest() is never called) the window is shared like any
+- * other VA. The kernel pmap is not changed.
++ * Once pmap_nest() has run, groups that overlap a nested range (the union
++ * of all pmap_nest() calls) are not shared any more in grand pmaps:
++ * pmap_nest() copies another pmap's L1 entries there, and their pages are
++ * not ours. The subord (pm_shared) pmap shares as usual. The kernel pmap
++ * is not changed.
+  *
+  * Boot-arg nb06_l2s=0|1; default on for ios_ver >= 10, off below.
+  */
+@@ -3270,7 +3270,82 @@
+ #define NB06_L2_PER_PAGE (PAGE_SIZE / L2_SIZE)
+ uint32_t nb06_l2s_shared, nb06_l2s_fresh, nb06_l2s_raced;
+ static volatile int nb06_pmap_nest_seen;
++
++/*
++ * NB06: shared-region pmap nesting (boot-arg nb06_nest=1, default off).
++ *
++ * N31 does not select the no_nested_pmap attribute of MASTER.arm, so the
++ * shared region is already nested, but only over SHARED_REGION_NESTING_
++ * BASE/SIZE_ARM (0x30000000..0x40000000). On watchOS 4 the dyld cache
++ * starts near 0x1a000000, so almost all of it lies below that window and
++ * every process built its own L2 tables for it. With nb06_nest=1
++ * vm_shared_region.c nests the whole shared region instead; pmap_nest()
++ * copies the shared region pmap's ("subord") L1 entries into each process
++ * pmap ("grand"), as xnu-4570 pmap_nest_internal() does for
++ * __ARM_VMSA__ == 7.
++ *
++ * What the pmap must guarantee, and how:
++ *  - Faults in a nested range are entered into the subord pmap
++ *    (vm_map_lookup_locked returns the submap as real_map). If any caller
++ *    still passes the grand pmap for a nested VA, pmap_enter redirects it
++ *    to the subord, so the PV entry names the pmap that owns the table.
++ *  - pmap_remove/pmap_protect on a grand pmap skip nested 1 MB sections:
++ *    the VM unnests before it clips or deletes (vm_map_clip_unnest), so
++ *    a grand-level remove there would only destroy other processes'
++ *    translations.
++ *  - The subord pmap is pm_shared, so every TLB flush on it flushes all
++ *    ASIDs (pmap_flush_tlbs); user PTEs are nG.
++ *  - Unnesting (copy-on-write in a nested range, mprotect, munmap) clears
++ *    the grand's L1 entries for that range at 1 MB granularity:
++ *    pmap_nesting_size_min becomes 1 MB, the L1 section size.
++ *  - nb06-0004 never shares a grand's page-table page inside the nested
++ *    range (its L1 entries there point into the subord's pages); the
++ *    subord itself still packs four tables per page.
++ */
++int nb06_nest_on = -1;    /* exported read-only as kern.nb06_nest_on (diag) */
++static vm_offset_t nb06_nest_lo = (vm_offset_t)-1, nb06_nest_hi = 0;
++#define NB06_NEST_MAX 4
++static pmap_t nb06_nest_subord[NB06_NEST_MAX];
++uint32_t nb06_nest_calls, nb06_unnest_calls, nb06_nest_redirects, nb06_nest_skips;
+ 
++int nb06_pmap_nest_enabled(void);
++int nb06_pmap_nest_enabled(void)
++{
++    if (nb06_nest_on < 0) {
++        int b = 0;
++        if (!PE_parse_boot_argn("nb06_nest", &b, sizeof(b)))
++            b = 0;
++        if (b)
++            pmap_nesting_size_min = _1MB;   /* unnest at L1-section granularity */
++        nb06_nest_on = b ? 1 : 0;
++        printf("NB06 pmap_nest=%d nesting_size_min=0x%llx max=0x%llx\n", nb06_nest_on,
++               (unsigned long long)pmap_nesting_size_min, (unsigned long long)pmap_nesting_size_max);
++    }
++    return nb06_nest_on;
++}
++
++/* The subord pmap whose L1 entry this grand pmap holds at va, or NULL. */
++static pmap_t nb06_nest_owner(pmap_t map, vm_offset_t va)
++{
++    uint32_t e;
++    int i;
++
++    if (nb06_nest_on <= 0 || map == kernel_pmap || map->pm_shared)
++        return PMAP_NULL;
++    if (va < nb06_nest_lo || va >= nb06_nest_hi || tte_offset(va) >= map->pm_l1_size)
++        return PMAP_NULL;
++    e = *(uint32_t *)pmap_tte(map, va);
++    if ((e & ARM_PAGE_MASK_VALUE) != ARM_PAGE_PAGE_TABLE)
++        return PMAP_NULL;
++    for (i = 0; i < NB06_NEST_MAX; i++) {
++        pmap_t s = nb06_nest_subord[i];
++        if (s != PMAP_NULL && tte_offset(va) < s->pm_l1_size &&
++            *(uint32_t *)pmap_tte(s, va) == e)
++            return s;
++    }
++    return PMAP_NULL;
++}
++
+ int nb06_l2share_enabled(void);
+ int nb06_l2share_enabled(void)
+ {
+@@ -3295,9 +3370,8 @@
+     vm_offset_t gend = group + NB06_L2_PER_PAGE * _1MB;
+     unsigned int i;
+ 
+-    if (nb06_pmap_nest_seen &&
+-        gend > (vm_offset_t)SHARED_REGION_NESTING_BASE_ARM &&
+-        group < (vm_offset_t)(SHARED_REGION_NESTING_BASE_ARM + SHARED_REGION_NESTING_SIZE_ARM))
++    if (nb06_pmap_nest_seen && !map->pm_shared &&
++        gend > nb06_nest_lo && group < nb06_nest_hi)
+         return 0;
+     for (i = 0; i < NB06_L2_PER_PAGE; i++) {
+         vm_offset_t sv = group + i * _1MB;
+@@ -3472,6 +3546,15 @@
+         kprintf("pmap_enter_options: low address 0x%08X is invalid for pmap %p\n", va, pmap);
+         return KERN_INVALID_ARGUMENT;
+     }
++#if defined(BOARD_CONFIG_S5L8740_N31)
++    if (nb06_nest_on > 0) {
++        pmap_t owner = nb06_nest_owner(pmap, va);
++        if (owner != PMAP_NULL) {
++            nb06_nest_redirects++;
++            pmap = owner;
++        }
++    }
++#endif
+ 
+     if ((prot & VM_PROT_EXECUTE) && pmap_valid_page(pa))
+         n31_sync_exec_page(pa);
+@@ -4140,6 +4223,13 @@
+             lva = eva;
+         tte = (pt_entry_t *)pmap_tte(map, sva);
+         assert(tte);
++#if defined(BOARD_CONFIG_S5L8740_N31)
++        if (nb06_nest_on > 0 && nb06_nest_owner(map, sva) != PMAP_NULL) {
++            nb06_nest_skips++;          /* nested: the subord owns these PTEs */
++            sva = lva;
++            continue;
++        }
++#endif
+         if (tte && ((*tte & ARM_PAGE_MASK_VALUE) == ARM_PAGE_PAGE_TABLE)) {
+             pt_entry_t *spte_begin;
+             spte_begin = (pt_entry_t *) (phys_to_virt(L1_PTE_ADDR(*tte)));
+@@ -4602,6 +4692,13 @@
+             lva = eva;
+         tte = (pt_entry_t *)pmap_tte(map, sva);
+         assert(tte);
++#if defined(BOARD_CONFIG_S5L8740_N31)
++        if (nb06_nest_on > 0 && nb06_nest_owner(map, sva) != PMAP_NULL) {
++            nb06_nest_skips++;          /* nested: the subord owns these PTEs */
++            sva = lva;
++            continue;
++        }
++#endif
+         if (tte && ((*tte & ARM_PAGE_MASK_VALUE) == ARM_PAGE_PAGE_TABLE)) {
+             pt_entry_t *spte_begin;
+             spte_begin = (pt_entry_t *) (phys_to_virt(L1_PTE_ADDR(*tte)));
+@@ -4682,7 +4779,25 @@
+      */
+     kprintf("pmap_nest: %p[0x%08llx] => %p[0x%08llx], %d tte entries\n", subord, va_start, grand, nstart, size >> L1SHIFT);
+ #if defined(BOARD_CONFIG_S5L8740_N31)
+-    nb06_pmap_nest_seen = 1;    /* before any L1 entry is copied: see nb06_sibling_l2_page() */
++    /* before any L1 entry is copied: see nb06_sibling_l2_page() and nb06_nest_owner() */
++    {
++        int k, slot = -1;
++        if ((va_start | size) & (_1MB - 1))
++            panic("pmap_nest: 0x%llx+0x%llx is not 1 MB aligned", va_start, size);
++        if ((vm_offset_t)va_start < nb06_nest_lo)
++            nb06_nest_lo = (vm_offset_t)va_start;
++        if ((vm_offset_t)(va_start + size) > nb06_nest_hi)
++            nb06_nest_hi = (vm_offset_t)(va_start + size);
++        for (k = 0; k < NB06_NEST_MAX; k++) {
++            if (nb06_nest_subord[k] == subord) { slot = k; break; }
++            if (slot < 0 && nb06_nest_subord[k] == PMAP_NULL) slot = k;
++        }
++        if (slot < 0)
++            panic("pmap_nest: more than %d subordinate pmaps", NB06_NEST_MAX);
++        nb06_nest_subord[slot] = subord;
++        nb06_pmap_nest_seen = 1;
++        nb06_nest_calls++;
++    }
+ #endif
+ 
+     /*
+@@ -4763,6 +4878,9 @@
+         n31_clean_pt_range(tte, sizeof(*tte));
+         vaddr += (_1MB);
+     }
++#if defined(BOARD_CONFIG_S5L8740_N31)
++    pmap_flush_tlbs(grand, (vm_map_offset_t)va_start, (vm_map_offset_t)(va_start + size));
++#endif
+     PMAP_UNLOCK(grand);
+ 
+     /*
+@@ -4818,7 +4936,12 @@
+     /*
+      * The operation has now completed.
+      */
++#if defined(BOARD_CONFIG_S5L8740_N31)
++    nb06_unnest_calls++;
++    pmap_flush_tlbs(grand, vstart, vend);
++#else
+     pmap_flush_tlbs(grand, vaddr, vaddr + size);
++#endif
+ 
+     PMAP_UNLOCK(grand);
+ 
+--- a/xnu/osfmk/vm/vm_shared_region.c
++++ b/xnu/osfmk/vm/vm_shared_region.c
+@@ -645,6 +645,18 @@
+                     base_address = 0x2C000000U;
+                     size = 0x14000000U;
+                     printf("IOS7LAB shared region 0x2c000000..0x40000000; stack below 0x2be00000\n");
++                }
++            }
++#endif
++#if defined(BOARD_CONFIG_S5L8740_N31)
++            {
++                /* NB06: nest the whole shared region (boot-arg nb06_nest=1). */
++                extern int nb06_pmap_nest_enabled(void);
++                if (nb06_pmap_nest_enabled()) {
++                    pmap_nesting_start = base_address;
++                    pmap_nesting_size = size;
++                    printf("NB06 shared region nesting 0x%llx..0x%llx\n",
++                           (unsigned long long)base_address, (unsigned long long)(base_address + size));
+                 }
+             }
+ #endif

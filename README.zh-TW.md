@@ -221,6 +221,12 @@ watchOS 2.1。它有完整的手錶介面，也在真機上測試過。watchOS 1
 
 兩個 watchOS 1.0 版本都是 NonUI 版本，也就是 Apple 做工程測試和產線測試用的工廠韌體。它們開機後沒有手錶介面，只有一個啟動測試 App 的啟動器。`12S12130e` 開的是 SwitchBoard，也就是 Apple NonUI 版本的啟動器。它為 armv7 建置，不是 armv7k，這是它成為第一個在 nano 上啟動的手錶系統的原因。`12S34501f` 開的是 Sightglass，Apple 的診斷啟動器，介面比 SwitchBoard 更適合手錶的螢幕。Sightglass 列出測試 App 和腳本，也能重新開機或讓螢幕保持常亮。`12S12130e` 裡沒有 Sightglass，`12S34501f` 則兩個啟動器都有。在 nano 上跑 Sightglass 時，用[一個小替身](watchos/shims/sg_avstub.c)代替 nano 上沒有的音訊服務。根據 [BetaWiki](https://betawiki.net/wiki/WatchOS_1)，`12S12130e` 是已知最早的 watchOS 版本，出現在 2013 年 12 月的 Apple Watch 原型機上；它收錄的 `12S34500n` 照片也顯示同樣的 Sightglass。
 
+另有三條支線，各放在自己的資料夾：
+
+- [watchos/nanovm/](watchos/nanovm/) 量測 nano 7 的記憶體用到哪裡，並嘗試修改壓縮記憶體的分頁器。它的修補都還沒收進預設核心。
+- [watchos/nanobridge/](watchos/nanobridge/) 放預編譯著色器、可重現的基線執行，以及 watchOS 4.3.2 的第一批核心工作。它的頁表修補已收進 2.2.2 的預設核心。
+- [watchos/nanotranslate/](watchos/nanotranslate/) 為較舊的 iPod nano 6 事先翻譯 watchOS 程式碼，因為 nano 6 的處理器不能直接執行。它是實驗性的，已暫停，也還沒在真 iPod 上跑過。
+
 ## 從原始碼建置
 
 ### 產生真機用的檔案

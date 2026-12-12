@@ -1,0 +1,20 @@
+--- a/xnu/osfmk/arm/armv/vfp.s
++++ b/xnu/osfmk/arm/armv/vfp.s
+@@ -98,6 +98,8 @@
+     and     r1, r1, #0xf
+     cmp     r1, #2
+     vstmiaeq r0, {d16-d31}
++#elif defined(BOARD_CONFIG_S5L8720X)
++    /* ARMv6 VFPv2: d0-d15 only; NanoTranslate keeps d16-d31 in a user-space bank */
+ #else
+     vstmia  r0, {d16-d31}
+ #endif
+@@ -131,6 +133,8 @@
+     and     r1, r1, #0xf
+     cmp     r1, #2
+     vldmiaeq r0, {d16-d31}
++#elif defined(BOARD_CONFIG_S5L8720X)
++    /* ARMv6 VFPv2: d0-d15 only; NanoTranslate keeps d16-d31 in a user-space bank */
+ #else
+     vldmia  r0, {d16-d31}
+ #endif

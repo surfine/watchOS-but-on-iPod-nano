@@ -1,0 +1,229 @@
+Subject: [PATCH] NB06: Mach trap 50 = thread_get_special_reply_port, MACH_RCV_SYNC_WAIT check
+
+WHAT THIS IS
+------------
+Applies after src/watchos/patches/0007 .. 0015, nb06-0000, nb06-0001 and
+nb06-0002 (4.3.2 kernel line). All new behaviour is under
+BOARD_CONFIG_S5L8740_N31 and, at run time, ios_ver >= 10.
+
+watchOS 4.3.2 libdispatch (dispatch_mach / _dispatch_get_thread_reply_port)
+calls Mach trap -50, thread_get_special_reply_port(). Darwin-13 has
+kern_invalid there, so the trap went to swi_mach_error -> EXC_SYSCALL and
+fud died with "BUG IN CLIENT OF LIBDISPATCH: Unable to allocate reply port,
+possible port leak" (udf at libdispatch+0x3d11c, r12 = 0xffffffce).
+
+Semantics follow xnu-4570 osfmk/kern/ipc_tt.c and osfmk/ipc/mach_msg.c:
+
+* trap 50: drop any previous binding (the old receive right keeps its name
+  in the task), ipc_port_alloc() a new receive right in the caller's space,
+  take one kernel reference, store it in thread->ith_special_reply_port and
+  return the name. MACH_PORT_NULL if allocation fails.
+* the binding is dropped in ipc_thread_terminate and ipc_thread_reset.
+* mach_msg receive with MACH_RCV_SYNC_WAIT (0x4000) and without
+  MACH_SEND_SYNC_OVERRIDE (0x100000): the receive port must be the calling
+  thread's special reply port and the override (the notify slot, 7th
+  argument word) must be a valid name, else MACH_RCV_INVALID_NOTIFY
+  (0x10004007).
+* not implemented: the sync-IPC QoS link between the special reply port and
+  the destination (ipc_port_link_special_reply_port_with_qos). In 4570 a
+  failure of that link is ignored, so its absence has no visible result
+  beyond priority inheritance.
+
+ios_ver < 10: trap 50 raises EXC_SYSCALL(50, 1) exactly as the old
+kern_invalid entry did, and mach_msg ignores the new bits as before.
+
+The new thread field is appended at the end of struct thread, so no
+existing offset moves.
+
+diff --git a/xnu/osfmk/ipc/mach_msg.c b/xnu/osfmk/ipc/mach_msg.c
+index 0b1a5c0..2e4c503 100644
+--- a/xnu/osfmk/ipc/mach_msg.c
++++ b/xnu/osfmk/ipc/mach_msg.c
+@@ -85,6 +85,12 @@
+ #include <kern/ipc_mig.h>
+ #include <kern/task.h>
+ #include <kern/thread.h>
++#if defined(BOARD_CONFIG_S5L8740_N31)
++#include <arm/ios7_compat.h>
++/* xnu-4570 <mach/message.h> option bits (not in the Darwin-13 header). */
++#define NB06_MACH_RCV_SYNC_WAIT		0x00004000
++#define NB06_MACH_SEND_SYNC_OVERRIDE	0x00100000
++#endif
+ #include <kern/lock.h>
+ #include <kern/sched_prim.h>
+ #include <kern/exception.h>
+@@ -725,6 +731,26 @@ mach_msg_overwrite_trap(
+ 		}
+ 		/* hold ref for object */
+ 
++#if defined(BOARD_CONFIG_S5L8740_N31)
++		/*
++		 * NB06: xnu-4570 MACH_RCV_SYNC_WAIT contract
++		 * (mach_msg_rcv_link_special_reply_port). The receive port must be
++		 * the calling thread's special reply port and the override
++		 * (notify slot) must be a valid name, else MACH_RCV_INVALID_NOTIFY.
++		 * The QoS linking to the destination is not implemented: in 4570
++		 * its failure is ignored, so skipping it has no visible result.
++		 */
++		if (ios7_compat_ios_ver() >= 10 &&
++		    (option & NB06_MACH_RCV_SYNC_WAIT) &&
++		    !(option & NB06_MACH_SEND_SYNC_OVERRIDE)) {
++			if (self->ith_special_reply_port != (ipc_port_t)object ||
++			    !MACH_PORT_VALID(notify)) {
++				io_release(object);
++				return MACH_RCV_INVALID_NOTIFY;
++			}
++		}
++#endif
++
+ 		/*
+ 		 * 1. MACH_RCV_OVERWRITE is on, and rcv_msg is our scatter list
+ 		 *    and receive buffer
+diff --git a/xnu/osfmk/kern/ipc_tt.c b/xnu/osfmk/kern/ipc_tt.c
+index 8d8d9f5..e438f57 100644
+--- a/xnu/osfmk/kern/ipc_tt.c
++++ b/xnu/osfmk/kern/ipc_tt.c
+@@ -431,7 +431,29 @@ ipc_thread_init(
+ 	ipc_kmsg_queue_init(&thread->ith_messages);
+ 
+ 	thread->ith_rpc_reply = IP_NULL;
++#if defined(BOARD_CONFIG_S5L8740_N31)
++	thread->ith_special_reply_port = IP_NULL;
++#endif
++}
++
++#if defined(BOARD_CONFIG_S5L8740_N31)
++/*
++ * NB06: drop the thread's special-reply-port binding (xnu-4570
++ * ipc_port_unbind_special_reply_port). Only the kernel reference taken at
++ * bind time is released; the receive right stays in the task's space under
++ * the same name, exactly as in 4570.
++ */
++static void
++nb06_thread_unbind_special_reply_port(thread_t thread)
++{
++	ipc_port_t port = thread->ith_special_reply_port;
++
++	if (!IP_VALID(port))
++		return;
++	thread->ith_special_reply_port = IP_NULL;
++	ip_release(port);
+ }
++#endif
+ 
+ void
+ ipc_thread_disable(
+@@ -479,6 +501,9 @@ ipc_thread_terminate(
+ 		ipc_port_dealloc_reply(thread->ith_rpc_reply);
+ 
+ 	thread->ith_rpc_reply = IP_NULL;
++#if defined(BOARD_CONFIG_S5L8740_N31)
++	nb06_thread_unbind_special_reply_port(thread);
++#endif
+ }
+ 
+ /*
+@@ -547,7 +572,65 @@ ipc_thread_reset(
+ 
+ 	/* destroy the kernel port */
+ 	ipc_port_dealloc_kernel(old_kport);
++
++#if defined(BOARD_CONFIG_S5L8740_N31)
++	/* xnu-4570 ipc_thread_reset: unbind the special reply port too. */
++	nb06_thread_unbind_special_reply_port(thread);
++#endif
++}
++
++#if defined(BOARD_CONFIG_S5L8740_N31)
++#include <arm/ios7_compat.h>
++extern void doexception(int exc, mach_exception_code_t code,
++                        mach_exception_subcode_t sub);
++extern int proc_selfpid(void);
++
++/*
++ *	Routine:	nb06_thread_get_special_reply_port [mach trap 50]
++ *	Purpose:
++ *		xnu-4570 thread_get_special_reply_port(): allocate a new receive
++ *		right in the caller's space, bind it to the calling thread (one
++ *		kernel reference) and return its name. Any previous binding is
++ *		dropped first; its receive right keeps its name in the space.
++ *	Returns:
++ *		Port name on success, MACH_PORT_NULL if allocation failed.
++ *		ios_ver < 10: unchanged legacy behaviour (EXC_SYSCALL, as the
++ *		kern_invalid table entry did through swi_mach_error).
++ */
++int
++nb06_thread_get_special_reply_port(__unused void *saved_registers)
++{
++	static int logged = 0;
++	thread_t thread = current_thread();
++	ipc_port_t port;
++	mach_port_name_t name;
++	kern_return_t kr;
++
++	if (ios7_compat_ios_ver() < 10) {
++		doexception(EXC_SYSCALL, 50, 1);
++		/* not reached */
++		return MACH_PORT_NULL;
++	}
++
++	nb06_thread_unbind_special_reply_port(thread);
++
++	kr = ipc_port_alloc(current_task()->itk_space, &name, &port);
++	if (kr == KERN_SUCCESS) {
++		/* port is locked and active */
++		ip_reference(port);
++		thread->ith_special_reply_port = port;
++		ip_unlock(port);
++	} else {
++		name = MACH_PORT_NULL;
++	}
++	if (logged < 8) {
++		logged++;
++		printf("NB06 special_reply_port pid=%d kr=%d name=0x%x\n",
++		       proc_selfpid(), kr, name);
++	}
++	return (int)name;
+ }
++#endif
+ 
+ /*
+  *	Routine:	retrieve_task_self_fast
+diff --git a/xnu/osfmk/kern/thread.h b/xnu/osfmk/kern/thread.h
+index 74f2cba..0f4a904 100644
+--- a/xnu/osfmk/kern/thread.h
++++ b/xnu/osfmk/kern/thread.h
+@@ -438,6 +438,11 @@ struct thread {
+ 					callout_woken_from_platform_idle:1,
+ 					thread_bitfield_unused:14;
+ 
++#if defined(BOARD_CONFIG_S5L8740_N31)
++	/* NB06: xnu-4570 thread_get_special_reply_port() binding (trap 50,
++	 * ios_ver>=10 only). Holds one port reference; not a right. */
++	struct ipc_port			*ith_special_reply_port;
++#endif
+ };
+ 
+ #define ith_state		saved.receive.state
+--- a/xnu/osfmk/kern/syscall_sw.c
++++ b/xnu/osfmk/kern/syscall_sw.c
+@@ -113,6 +113,7 @@
+ extern int n31_mach_generate_activity_id_trap(void *saved_registers);
+ #if defined(BOARD_CONFIG_S5L8740_N31)
+ extern int nb06_trap43(void *saved_registers);
++extern int nb06_thread_get_special_reply_port(void *saved_registers);
+ #endif
+ extern int n31_host_create_mach_voucher_trap(void *saved_registers);
+ extern int n31_mach_voucher_extract_attr_recipe_trap(void *saved_registers);
+@@ -202,7 +203,11 @@
+ /* 47 */	MACH_TRAP(kern_invalid, 0, NULL, NULL),
+ /* 48 */	MACH_TRAP(macx_swapon, 5, munge_lwww, munge_dddd),
+ /* 49 */	MACH_TRAP(macx_swapoff, 3, munge_lw, munge_dd),
++#if defined(BOARD_CONFIG_S5L8740_N31)
++/* 50 */	MACH_TRAP(nb06_thread_get_special_reply_port, 0, NULL, NULL),
++#else
+ /* 50 */	MACH_TRAP(kern_invalid, 0, NULL, NULL),
++#endif
+ /* 51 */	MACH_TRAP(macx_triggers, 4, munge_wwww, munge_dddd),
+ /* 52 */	MACH_TRAP(macx_backing_store_suspend, 1, munge_w, munge_d),
+ /* 53 */	MACH_TRAP(macx_backing_store_recovery, 1, munge_w, munge_d),

@@ -1,0 +1,7 @@
+corpus/*.bin
+corpus/*.pages
+build/
+third_party/*/build/
+*.o
+*.elf
+__pycache__/

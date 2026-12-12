@@ -1,0 +1,19 @@
+--- a/xnu/osfmk/arm/arm_init.c
++++ b/xnu/osfmk/arm/arm_init.c
+@@ -45,6 +45,16 @@
+ extern uint8_t *irqstack;
+ 
+ extern int disableConsoleOutput, serialmode;
++
++#if !defined(BOARD_CONFIG_S5L8740_N31)
++/*
++ * WO-K1: shared code (vm_map.c, kern_exec.c, kern_mman.c, arm_init below) tests
++ * this for the iPhone OS 1.x userland ABI (== 1). On N31 it is defined in
++ * IOS7LeoDisplay.cpp; other boards get the same non-1 default, i.e. stock
++ * XNU behaviour unless the "ios_ver=1" boot-arg is given.
++ */
++volatile uint32_t gN31DetectedIOSMajor = 4;
++#endif
+ 
+ /**
+  * arm_processor_identify

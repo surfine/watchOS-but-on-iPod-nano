@@ -1,0 +1,28 @@
+--- a/xnu/iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/AppleMBXDevice.cpp
++++ b/xnu/iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/AppleMBXDevice.cpp
+@@ -1,3 +1,6 @@
++/* WO-K1: S5L8740 (N31) PowerVR MBX driver; only instantiated by AppleARMPE on N31
++ * (n31_register_mbx) and hard-codes S5L8740 MMIO, so keep it out of other boards. */
++#if defined(BOARD_CONFIG_S5L8740_N31)
+ /*
+  * AppleMBXDevice.cpp -- PowerVR MBX Lite IOKit driver for S5L8740 (iPod nano 7G).
+  *
+@@ -2413,3 +2416,4 @@
+         return;
+     }
+ }
++#endif /* BOARD_CONFIG_S5L8740_N31 */
+--- a/xnu/iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/n31_mbx_hw.c
++++ b/xnu/iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/n31_mbx_hw.c
+@@ -1,3 +1,6 @@
++/* WO-K1: S5L8740 (N31) PowerVR MBX driver; only instantiated by AppleARMPE on N31
++ * (n31_register_mbx) and hard-codes S5L8740 MMIO, so keep it out of other boards. */
++#if defined(BOARD_CONFIG_S5L8740_N31)
+ /*
+  * n31_mbx_hw.c -- S5L8740 PowerVR MBX Lite hardware driver for XNU (N31).
+  *
+@@ -1510,3 +1513,4 @@
+     if (scenes_fail) *scenes_fail = gScenesFail;
+     if (rearms) *rearms = gRearms;
+ }
++#endif /* BOARD_CONFIG_S5L8740_N31 */

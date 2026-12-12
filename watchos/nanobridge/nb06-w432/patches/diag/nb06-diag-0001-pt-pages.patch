@@ -1,0 +1,55 @@
+Subject: [DIAG] NB06: per-process page-table page count in N31-PROCS (diagnostic only, not a fix)
+
+Applies after nb06-0003. Adds nb06_pmap_pt_pages() and prints /ptN per process and an NB06-PT total at t=30/90/180/300 s.
+
+diff --git a/xnu/bsd/kern/bsd_init.c b/xnu/bsd/kern/bsd_init.c
+index bc6062a..49bee5e 100644
+--- a/xnu/bsd/kern/bsd_init.c
++++ b/xnu/bsd/kern/bsd_init.c
+@@ -1167,11 +1167,15 @@ lightning_bolt(__unused void *dummy)
+ 			kprintf("N31-PROCS(t=%us):", lbolt_sec);
+ 			proc_list_lock();
+ 			proc_t pp;
++			extern uint32_t nb06_pmap_pt_pages(pmap_t);
++			uint32_t nb06_pt_total = 0, nb06_np = 0;
+ 			LIST_FOREACH(pp, &allproc, p_list) {
+ 				if (pp->task) {
+ 					uint32_t rkb = (uint32_t)(get_task_resident_size(pp->task) >> 10);
++					uint32_t ptp = (pp->p_pid > 0) ? nb06_pmap_pt_pages(get_task_pmap(pp->task)) : 0;
++					nb06_pt_total += ptp; nb06_np++;
+ 					if (rkb >= 256u) {
+-						kprintf(" %s(%d)=%uK", pp->p_comm, pp->p_pid, rkb);
++						kprintf(" %s(%d)=%uK/pt%u", pp->p_comm, pp->p_pid, rkb, ptp);
+ 						if (pp->p_pid > 1) {
+ 							uthread_t uth;
+ 							int nt = 0;
+@@ -1188,7 +1192,7 @@ lightning_bolt(__unused void *dummy)
+ 				}
+ 			}
+ 			proc_list_unlock();
+-			kprintf("\n");
++			kprintf("\nNB06-PT(t=%us): procs=%u pt_pages=%u (%uK)\n", lbolt_sec, nb06_np, nb06_pt_total, nb06_pt_total * 4u);
+ 		}
+ 	}
+ #endif
+diff --git a/xnu/osfmk/arm/pmap.c b/xnu/osfmk/arm/pmap.c
+index 81e87d6..8dd8393 100644
+--- a/xnu/osfmk/arm/pmap.c
++++ b/xnu/osfmk/arm/pmap.c
+@@ -2886,6 +2886,16 @@ void pmap_enter(pmap_t pmap, vm_map_offset_t va, ppnum_t pa, vm_prot_t prot, vm_
+  *
+  * Get a page from the global pmap object.
+  */
++#if defined(BOARD_CONFIG_S5L8740_N31)
++/* NB06 diagnostic only: pages held by this pmap's page-table object
++ * (L1 expansion + one wired page per pmap_expand). */
++uint32_t nb06_pmap_pt_pages(pmap_t pmap);
++uint32_t nb06_pmap_pt_pages(pmap_t pmap)
++{
++    return (pmap && pmap->pm_obj) ? pmap->pm_obj->resident_page_count : 0;
++}
++#endif
++
+ vm_page_t pmap_grab_page(pmap_t pmap)
+ {
+     vm_page_t page;

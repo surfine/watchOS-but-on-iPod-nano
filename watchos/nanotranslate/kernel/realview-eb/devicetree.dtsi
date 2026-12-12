@@ -1,0 +1,109 @@
+/*
+ * ARM RealView EB + ARM1176 DeviceTree (QEMU). Derived from darwin-on-arm/DeviceTrees ARM/RealView-PB-A8; only CPU, compatible strings and EB GIC base (0x10040000, QEMU hw/arm/realview.c) changed.
+ */
+
+#include "Skeleton.dtsi"
+
+/ {
+    compatible = "arm,realview-eb", "AppleARM";
+    model = "ARM RealView Emulation Baseboard with ARM1176 (QEMU realview-eb)";
+    #address-cells = <1>;
+    #size-cells = <1>;
+    interrupt-parent = <&intc>;
+
+    /*
+     * CPU nodes. (Cortex-A8)
+     */
+    cpus {
+        #address-cells = <1>;
+        #size-cells = <0>;
+        cpu0 {
+            device_type = "cpu";
+            compatible = "ARM,v6", "ARM,arm1176jzf-s";
+            reg = <0>;
+        };
+    };
+
+    /*
+     * ARM IO bus.
+     */
+    arm-io {
+        device_type = "arm-io";
+        compatible = "arm-io,arm-rveb";
+        #address-cells = <1>;
+        #size-cells = <1>;
+        
+        intc: interrupt-controller {
+            compatible = "arm,realview-gic", "arm,primecell";
+            device_type = "interrupt-controller";
+            interrupt-controller;
+            reg = <0x10040000 0x2000>;
+            #interrupt-cells = <1>;
+        };
+
+        /*
+         * System UARTs
+         */
+        uart0 {
+            compatible = "arm,pl011", "arm,primecell";
+            device_type = "uart";
+            reg = <0x10009000 0x1000>;
+            baud-rate = <115200>;
+            AAPL,interrupts = <44>;
+        }; 
+
+        /*
+         * System timers.
+         */
+        timer0 {
+            compatible = "arm,sp804", "arm,primecell";
+            device_type = "timer";
+            reg = <0x10011000 0x1000>;
+            clock-frequency = <32768>;
+            AAPL,interrupts = <36>;
+        };
+
+        /*
+         * Display controller.
+         */
+        lcd-controller {
+            device_type = "lcd-controller";
+            compatible = "arm,pl110", "arm,primecell";
+            reg = <0x10020000 0x1000>;
+            AAPL,interrupts = <55>;
+        };
+
+        lcd-panel {
+            device_type = "lcd-panel";
+            compatible = "lcd,generic";
+        };
+
+        /*
+         * Misc devices.
+         */
+        sctl {
+            compatible = "arm,sysctl";
+            reg = <0x10001000 0x1000>;
+        };
+
+        gpio0 {
+            device_type = "gpio";
+            compatible = "arm,pl061", "arm,primecell";
+            reg = <0x10013000 0x1000>;
+            gpio-controller;
+            #gpio-cells = <2>;
+            interrupt-controller;
+            #interrupt-cells = <2>;
+            AAPL,interrupts = <38>;
+        };
+
+        /*
+         * CoreTile FPGA.
+         */        
+        coretile-fpga {
+            #address-cells = <1>;
+            #size-cells = <1>;
+            ranges = <0 0x10000000 0x10000>;
+        };
+    };
+};

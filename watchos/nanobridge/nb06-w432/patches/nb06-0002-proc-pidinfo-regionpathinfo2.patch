@@ -1,0 +1,230 @@
+Subject: [PATCH] NB06: proc_pidinfo PROC_PIDREGIONPATHINFO2 (22) for iOS 10 userland
+
+WHAT THIS IS
+------------
+Applies after src/watchos/patches/0007 .. 0015 (4.3.2 kernel line).
+BEHAVIOUR change, gated on ios_ver >= 10.  ios_ver < 10 still gets EINVAL.
+
+MEASURED (nb06a): launchd asks flavor 22 for itself (L202) and for every
+child it spawns, with buffersize 1272.  The kernel had no flavor 22, and the
+0009 default branch zero-filled the buffer and returned success, so launchd
+got address 0, size 0 and an empty path.  The same zero-fill also returned
+success for an unknown pid and for a too-short buffer.
+
+BEHAVIOUR (ios_ver >= 10), ported from xnu-4570:
+  bsd/kern/proc_info.c   proc_pidregionpathinfo2
+  osfmk/vm/bsd_vm.c      fill_procregioninfo_onlymappedvnodes
+The first non-submap entry at or after `arg` whose bottom object has a vnode
+pager; vnode info and path filled; page counters 0 as in xnu-4570; EINVAL
+when there is no such entry or the vnode is gone.  The usual pid lookup
+(ESRCH) and size check (ENOMEM below 1272) now run before it.
+struct proc_regionwithpathinfo is 1272 bytes in this kernel and in armv7k
+userland (every 64-bit member is naturally 8-byte aligned).
+
+DIAGNOSTIC: "NB06 regionpathinfo2 pid= arg= error=", at most 16 lines.
+TEST: nb06-w432/tests (nb06_probe, cases rpi2.*).
+
+diff --git a/xnu/bsd/kern/proc_info.c b/xnu/bsd/kern/proc_info.c
+index 14d329c..d9619d2 100644
+--- a/xnu/bsd/kern/proc_info.c
++++ b/xnu/bsd/kern/proc_info.c
+@@ -829,6 +829,51 @@ proc_pidregionpathinfo(proc_t p, uint64_t arg, user_addr_t buffer, __unused uint
+ 	return(error);
+ }
+ 
++#if defined(BOARD_CONFIG_S5L8740_N31)
++/*
++ * PROC_PIDREGIONPATHINFO2 (22), iOS 10 / watchOS 4 ABI, ported from
++ * xnu-4570 bsd/kern/proc_info.c: the first vnode-backed region at or after
++ * `arg`, with its vnode info and path.  EINVAL when there is none or the
++ * vnode went away.  Struct proc_regionwithpathinfo is 1272 bytes in both
++ * this kernel and armv7k userland (all 64-bit members are 8-byte aligned).
++ */
++#define NB06_PROC_PIDREGIONPATHINFO2	22
++static int
++nb06_proc_pidregionpathinfo2(proc_t p, uint64_t arg, user_addr_t buffer, __unused uint32_t buffersize, int32_t *retval)
++{
++	struct proc_regionwithpathinfo preginfo;
++	int ret, error = 0;
++	uintptr_t vnodeaddr = 0;
++	uint32_t vnodeid = 0;
++	vnode_t vp;
++	int count;
++
++	bzero(&preginfo, sizeof(struct proc_regionwithpathinfo));
++
++	ret = fill_procregioninfo_onlymappedvnodes(p->task, arg, (struct proc_regioninfo_internal *)&preginfo.prp_prinfo, (uintptr_t *)&vnodeaddr, (uint32_t *)&vnodeid);
++	if (ret == 0)
++		return(EINVAL);
++	if (!vnodeaddr)
++		return(EINVAL);
++
++	vp = (vnode_t)vnodeaddr;
++	if ((vnode_getwithvid(vp, vnodeid)) == 0) {
++		error = fill_vnodeinfo(vp, &preginfo.prp_vip.vip_vi);
++		count = MAXPATHLEN;
++		vn_getpath(vp, &preginfo.prp_vip.vip_path[0], &count);
++		preginfo.prp_vip.vip_path[MAXPATHLEN-1] = 0;
++		vnode_put(vp);
++	} else {
++		return(EINVAL);
++	}
++
++	error = copyout(&preginfo, buffer, sizeof(struct proc_regionwithpathinfo));
++	if (error == 0)
++		*retval = sizeof(struct proc_regionwithpathinfo);
++	return(error);
++}
++#endif
++
+ /*
+  * Path is relative to current process directory; may different from current
+  * thread directory.
+@@ -1038,6 +1083,14 @@ proc_pidinfo(int pid, int flavor, uint64_t arg, user_addr_t buffer, uint32_t  bu
+ 		case PROC_PIDT_BSDINFOWITHUNIQID:
+ 			size = PROC_PIDT_BSDINFOWITHUNIQID_SIZE;
+ 			break;
++#endif
++#if defined(BOARD_CONFIG_S5L8740_N31)
++		case NB06_PROC_PIDREGIONPATHINFO2:
++			if (ios7_compat_ios_ver() >= 10) {
++				size = PROC_PIDREGIONPATHINFO_SIZE;
++				break;
++			}
++			return(EINVAL);
+ #endif
+ 		default:
+ #if defined(BOARD_CONFIG_S5L8740_N31)
+@@ -1260,6 +1313,19 @@ proc_pidinfo(int pid, int flavor, uint64_t arg, user_addr_t buffer, uint32_t  bu
+ 		}
+ 		break;
+ 
++#if defined(BOARD_CONFIG_S5L8740_N31)
++		case NB06_PROC_PIDREGIONPATHINFO2:{
++			static int nb06_rp2_logged = 0;
++			error = nb06_proc_pidregionpathinfo2(p, arg, buffer, buffersize, retval);
++			if (nb06_rp2_logged < 16) {
++				nb06_rp2_logged++;
++				printf("NB06 regionpathinfo2 pid=%d arg=0x%llx error=%d\n",
++				       pid, (unsigned long long)arg, error);
++			}
++		}
++		break;
++#endif
++
+ 		case PROC_PIDVNODEPATHINFO:{
+ 			error =  proc_pidvnodepathinfo(p, arg, buffer, buffersize, retval);
+ 		}
+diff --git a/xnu/bsd/sys/bsdtask_info.h b/xnu/bsd/sys/bsdtask_info.h
+index e768c4a..3bf1734 100644
+--- a/xnu/bsd/sys/bsdtask_info.h
++++ b/xnu/bsd/sys/bsdtask_info.h
+@@ -107,6 +107,9 @@ extern uint32_t vnode_vid(void *vp);
+ #endif /* MACH_KERNEL_PRIVATE */
+ 
+ extern int fill_procregioninfo(task_t t, uint64_t arg, struct proc_regioninfo_internal *pinfo, uintptr_t *vp, uint32_t *vid);
++#if defined(BOARD_CONFIG_S5L8740_N31)
++extern int fill_procregioninfo_onlymappedvnodes(task_t t, uint64_t arg, struct proc_regioninfo_internal *pinfo, uintptr_t *vp, uint32_t *vid);
++#endif
+ void fill_taskprocinfo(task_t task, struct proc_taskinfo_internal * ptinfo);
+ int fill_taskthreadinfo(task_t task, uint64_t thaddr, int thuniqueid, struct proc_threadinfo_internal * ptinfo, void *, int *);
+ int fill_taskthreadlist(task_t task, void * buffer, int thcount);
+diff --git a/xnu/osfmk/vm/bsd_vm.c b/xnu/osfmk/vm/bsd_vm.c
+index 688908d..8d2a5ff 100644
+--- a/xnu/osfmk/vm/bsd_vm.c
++++ b/xnu/osfmk/vm/bsd_vm.c
+@@ -1312,6 +1312,94 @@ fill_vnodeinfoforaddr(
+ 	return(1);
+ }
+ 
++#if defined(BOARD_CONFIG_S5L8740_N31)
++/*
++ * proc_pidinfo(PROC_PIDREGIONPATHINFO2 = 22) helper, ported from xnu-4570
++ * osfmk/vm/bsd_vm.c.  Starting at the entry that contains `arg` (or the next
++ * entry when `arg` is unmapped), return the first non-submap entry whose
++ * bottom VM object is backed by a vnode pager.  Only the static entry fields
++ * are reported; the page counters stay 0 exactly as in xnu-4570.
++ * Returns 1 with *vnodeaddr/*vid set, or 0 when no such entry exists.
++ */
++int
++fill_procregioninfo_onlymappedvnodes(task_t task, uint64_t arg, struct proc_regioninfo_internal *pinfo, uintptr_t *vnodeaddr, uint32_t *vid)
++{
++	vm_map_t map;
++	vm_map_offset_t address = (vm_map_offset_t)arg;
++	vm_map_entry_t tmp_entry;
++	vm_map_entry_t entry;
++
++	task_lock(task);
++	map = task->map;
++	if (map == VM_MAP_NULL) {
++		task_unlock(task);
++		return(0);
++	}
++	vm_map_reference(map);
++	task_unlock(task);
++
++	vm_map_lock_read(map);
++
++	if (!vm_map_lookup_entry(map, address, &tmp_entry)) {
++		if ((entry = tmp_entry->vme_next) == vm_map_to_entry(map)) {
++			vm_map_unlock_read(map);
++			vm_map_deallocate(map);
++			return(0);
++		}
++	} else {
++		entry = tmp_entry;
++	}
++
++	while (entry != vm_map_to_entry(map)) {
++		*vnodeaddr = 0;
++		*vid = 0;
++
++		if (entry->is_sub_map == 0) {
++			if (fill_vnodeinfoforaddr(entry, vnodeaddr, vid)) {
++				pinfo->pri_offset = entry->offset;
++				pinfo->pri_protection = entry->protection;
++				pinfo->pri_max_protection = entry->max_protection;
++				pinfo->pri_inheritance = entry->inheritance;
++				pinfo->pri_behavior = entry->behavior;
++				pinfo->pri_user_wired_count = entry->user_wired_count;
++				pinfo->pri_user_tag = entry->alias;
++
++				if (entry->is_shared)
++					pinfo->pri_flags |= PROC_REGION_SHARED;
++
++				pinfo->pri_pages_resident = 0;
++				pinfo->pri_pages_shared_now_private = 0;
++				pinfo->pri_pages_swapped_out = 0;
++				pinfo->pri_pages_dirtied = 0;
++				pinfo->pri_ref_count = 0;
++				pinfo->pri_shadow_depth = 0;
++				pinfo->pri_share_mode = 0;
++
++				pinfo->pri_private_pages_resident = 0;
++				pinfo->pri_shared_pages_resident = 0;
++				pinfo->pri_obj_id = 0;
++
++				pinfo->pri_address = (uint64_t)entry->vme_start;
++				pinfo->pri_size = (uint64_t)(entry->vme_end - entry->vme_start);
++				pinfo->pri_depth = 0;
++
++				vm_map_unlock_read(map);
++				vm_map_deallocate(map);
++				return(1);
++			}
++		}
++
++		/* Keep searching for a vnode-backed mapping */
++		entry = entry->vme_next;
++	}
++
++	vm_map_unlock_read(map);
++	vm_map_deallocate(map);
++	return(0);
++}
++#endif /* BOARD_CONFIG_S5L8740_N31 */
++
++
+ kern_return_t 
+ vnode_pager_get_object_vnode (
+ 	memory_object_t		mem_obj,

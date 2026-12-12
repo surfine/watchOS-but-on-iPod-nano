@@ -1,0 +1,113 @@
+diff -ruN a/xnu/osfmk/vm/n31_zpager.c b/xnu/osfmk/vm/n31_zpager.c
+--- a/xnu/osfmk/vm/n31_zpager.c	2026-12-12 06:05:56
++++ b/xnu/osfmk/vm/n31_zpager.c	2026-12-12 06:05:56
+@@ -330,9 +330,26 @@
+ /* Page provider for nvm_zpool. Called with gZpLock held; vm_page_grab and
+  * vm_page_release only take the free-queue spin lock, the same order the
+  * old slab code used for vm_page_grab. */
++/* ---- NanoVM 0003: self-checks (boot-args nvm_zcheck, nvm_zfail) ---- */
++extern uint32_t crc32(uint32_t crc, const void *buf, size_t size);
++static uint32_t  gChkOn, gChkFailN, gChkGrabs, gChkGrabFail;
++static uint32_t *gChkCrc;                 /* per entry, ZENTRY_MAX */
++static uint8_t   gChkBuf[4096], gChkLoad[4096];   /* store-time decode, under gZpCompLock (not gLoadTmp: page-in owns that) */
++static struct { uint32_t st_ok, st_bad, st_skip_dirty, st_fail, pi_ok, pi_bad, pi_miss, pi_err, kept_dirty; } gChk;
++static void nvm_chk_print(const char *why)
++{
++    kprintf("[NVM-CHK] %s on=%u failN=%u grabs=%u grabfail=%u st_ok=%u st_bad=%u st_skipdirty=%u st_fail=%u kept_dirty=%u pi_ok=%u pi_bad=%u pi_miss=%u pi_err=%u slots=%u pool=%u meta=%u\n",
++            why, gChkOn, gChkFailN, gChkGrabs, gChkGrabFail, gChk.st_ok, gChk.st_bad, gChk.st_skip_dirty,
++            gChk.st_fail, gChk.kept_dirty, gChk.pi_ok, gChk.pi_bad, gChk.pi_miss, gChk.pi_err,
++            gZp.st.slots_live, gZp.st.pool_pages, gZp.st.meta_pages);
++}
++
+ static void *zp_grab(void *ctx)
+ {
+     (void)ctx;
++    if (gChkFailN) {
++        if (++gChkGrabs % gChkFailN == 0u) { gChkGrabFail++; return NULL; }
++    }
+     if (gExtFreeCount > 0u)
+         return gExtPool[--gExtFreeCount];
+     /* Keep a tiny free-page floor so the pool never starves VM interrupts */
+@@ -702,6 +719,7 @@
+     enum nvm_codec codec = NVM_C_RAW;
+     uint32_t fill = 0u;
+     int32_t clen_in = -1;
++    uint32_t chk_crc = 0u;
+ 
+     lck_mtx_lock(&gZpLoadLock);
+     lck_mtx_lock(&gZpLock);
+@@ -711,6 +729,7 @@
+         decomp_rc = 0; /* vanished concurrently -> unavailable (zero-fill) */
+     } else {
+         uint32_t handle = gEntries[ei].handle;
++        chk_crc = gChkCrc ? gChkCrc[ei] : 0u;
+         clen_in = nvm_zpool_load(&gZp, handle - 1u, gLoadTmp, &codec, &fill);
+         zentry_unlink_and_free(zp, ei, prev_hash);
+         rel_page = zslab_free_handle(handle);
+@@ -734,6 +753,13 @@
+         if (decomp_rc == 4096)
+             gZpStats.pageins++;   /* page-ins are serialised by gZpLoadLock */
+     }
++    if (gChkOn) {
++        if (decomp_rc == 4096) {
++            if (crc32(0u, dst, 4096u) == chk_crc) gChk.pi_ok++;
++            else { gChk.pi_bad++; kprintf("[NVM-CHK] page-in CRC mismatch obj=%u pg=%u\n", zp->obj_id, page_idx); nvm_chk_print("bad"); }
++        } else if (decomp_rc == 0) gChk.pi_miss++;
++        else gChk.pi_err++;
++    }
+     lck_mtx_unlock(&gZpLoadLock);
+ 
+     if (rel_page != VM_PAGE_NULL)
+@@ -856,7 +882,22 @@
+                         rel_page = zslab_free_handle(old_h);
+                     }
+                 } else if (new_handle != 0u) {
++                    uint32_t chk_c = 0u;
++                    if (gChkOn) {
++                        uint32_t f2 = 0u; enum nvm_codec c2 = NVM_C_RAW;
++                        int32_t l2 = nvm_zpool_load(&gZp, new_handle - 1u, gChkLoad, &c2, &f2);
++                        int ok = 0;
++                        if (l2 >= 0 && c2 == NVM_C_SAME) { uint32_t *w = (uint32_t *)gChkBuf; for (uint32_t q = 0; q < 1024u; q++) w[q] = f2; ok = 1; }
++                        else if (l2 == 4096 && c2 == NVM_C_RAW) { memcpy(gChkBuf, gChkLoad, 4096u); ok = 1; }
++                        else if (l2 > 0 && c2 == NVM_C_LZ4) ok = (n31_lz4_decompress_4k(gChkLoad, (uint32_t)l2, gChkBuf) == 4096);
++                        chk_c = crc32(0u, src, 4096u);
++                        if (ok && memcmp(gChkBuf, src, 4096u) == 0) gChk.st_ok++;
++                        else if (pmap_is_modified(pnum)) gChk.st_skip_dirty++;
++                        else { gChk.st_bad++; kprintf("[NVM-CHK] store round-trip mismatch obj=%u pg=%u codec=%d len=%d\n", zp->obj_id, page_idx, (int)c2, (int)l2); nvm_chk_print("bad"); }
++                        if ((gChk.st_ok & 511u) == 0u) nvm_chk_print("tick");
++                    }
+                     if (existing != ZNONE) {
++                        if (gChkCrc) gChkCrc[existing] = chk_c;
+                         rel_page = zslab_free_handle(gEntries[existing].handle);
+                         gEntries[existing].handle = new_handle;
+                     } else {
+@@ -866,6 +907,7 @@
+                         e->obj_id = zp->obj_id;
+                         e->page_idx = page_idx;
+                         e->handle = new_handle;
++                        if (gChkCrc) gChkCrc[ei] = chk_c;
+ 
+                         uint32_t b = zhash_idx(zp->obj_id, page_idx);
+                         e->hash_next = gBuckets[b];
+@@ -882,6 +924,7 @@
+                     stored = TRUE;
+                 } else {
+                     gZpStats.incomp_skips++;
++                    if (gChkOn && (codec == NVM_C_SAME || payload != NULL)) { gChk.st_fail++; gChk.kept_dirty++; }
+                 }
+             } else {
+                 gZpStats.incomp_skips++;
+@@ -1159,6 +1202,13 @@
+         if (gNvmMaxComp < 512u) gNvmMaxComp = 512u;
+         if (gNvmMaxComp > 3072u) gNvmMaxComp = 3072u;
+     }
++    PE_parse_boot_argn("nvm_zcheck", &gChkOn, sizeof(gChkOn));
++    PE_parse_boot_argn("nvm_zfail", &gChkFailN, sizeof(gChkFailN));
++    if (gChkOn) {
++        gChkCrc = (uint32_t *)kalloc(ZENTRY_MAX * sizeof(uint32_t));
++        if (gChkCrc) bzero(gChkCrc, ZENTRY_MAX * sizeof(uint32_t)); else gChkOn = 0u;
++    }
++    if (gChkOn || gChkFailN) nvm_chk_print("init");
+     static const struct nvm_page_ops kZpOps = { zp_grab, zp_release, NULL };
+     nvm_zpool_init(&gZp, &kZpOps, gZpMaxSlabs + gExtTotalCount);
+ 

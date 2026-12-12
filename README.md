@@ -221,6 +221,12 @@ Music sync has two parts. On the Mac, [sync_music.py](watchos/tools/sync_music.p
 
 Both watchOS 1.0 builds are NonUI builds: the factory firmware Apple uses for engineering and production tests. Instead of the watch interface, they open a launcher for test apps. `12S12130e` opens SwitchBoard, the launcher of Apple's NonUI builds. It is built for armv7, not armv7k, which is why it was the first watch system to start on the nano. `12S34501f` opens Sightglass, Apple's diagnostics launcher, whose interface suits a watch screen better than SwitchBoard's. Sightglass lists test apps and scripts, and can restart the device or keep the display on. `12S12130e` does not contain Sightglass; `12S34501f` has both launchers. On the nano, Sightglass runs with [a small stand-in](watchos/shims/sg_avstub.c) for an audio service the nano does not have. [BetaWiki](https://betawiki.net/wiki/WatchOS_1) lists `12S12130e` as the earliest known watchOS build, seen on a December 2013 Apple Watch prototype, and its photos of `12S34500n` show Sightglass as well.
 
+Three side projects live in their own folders:
+
+- [watchos/nanovm/](watchos/nanovm/) measures where the nano 7's memory goes and tries changes to the compressed-memory pager. None of its patches is in the default kernel yet.
+- [watchos/nanobridge/](watchos/nanobridge/) holds precompiled shaders, repeatable baseline runs, and the first kernel work for watchOS 4.3.2. Its page-table patch is now in the default 2.2.2 kernel.
+- [watchos/nanotranslate/](watchos/nanotranslate/) translates watchOS code ahead of time for the older iPod nano 6, whose CPU cannot run it directly. It is experimental, paused, and has never run on a real iPod.
+
 ## Building from source
 
 ### Build the files for a real nano

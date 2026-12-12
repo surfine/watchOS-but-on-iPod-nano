@@ -1,0 +1,31 @@
+Subject: [PATCH] NB06 diagnostic: nest counters (not for release, w222 tree)
+
+kern.nb06_nest_on, kern.nb06_nest_calls, kern.nb06_unnest_calls,
+kern.nb06_nest_redirects, kern.nb06_nest_skips; the NB06-PT line gains
+nest/unnest/redir/skip. Applies after nb06-diag-0003 and nb06-0005.
+
+--- a/xnu/bsd/kern/bsd_init.c
++++ b/xnu/bsd/kern/bsd_init.c
+@@ -1186,6 +1186,13 @@
+ SYSCTL_UINT(_kern, OID_AUTO, nb06_ptpages, CTLFLAG_RD | CTLFLAG_LOCKED, &inuse_ptepages_count, 0, "");
+ SYSCTL_UINT(_kern, OID_AUTO, nb06_l2s_shared, CTLFLAG_RD | CTLFLAG_LOCKED, &nb06_l2s_shared, 0, "");
+ SYSCTL_UINT(_kern, OID_AUTO, nb06_l2s_fresh, CTLFLAG_RD | CTLFLAG_LOCKED, &nb06_l2s_fresh, 0, "");
++extern uint32_t nb06_nest_calls, nb06_unnest_calls, nb06_nest_redirects, nb06_nest_skips;
++extern int nb06_nest_on;
++SYSCTL_INT(_kern, OID_AUTO, nb06_nest_on, CTLFLAG_RD | CTLFLAG_LOCKED, &nb06_nest_on, 0, "");
++SYSCTL_UINT(_kern, OID_AUTO, nb06_nest_calls, CTLFLAG_RD | CTLFLAG_LOCKED, &nb06_nest_calls, 0, "");
++SYSCTL_UINT(_kern, OID_AUTO, nb06_unnest_calls, CTLFLAG_RD | CTLFLAG_LOCKED, &nb06_unnest_calls, 0, "");
++SYSCTL_UINT(_kern, OID_AUTO, nb06_nest_redirects, CTLFLAG_RD | CTLFLAG_LOCKED, &nb06_nest_redirects, 0, "");
++SYSCTL_UINT(_kern, OID_AUTO, nb06_nest_skips, CTLFLAG_RD | CTLFLAG_LOCKED, &nb06_nest_skips, 0, "");
+ /* page-table pages held by the calling process's pmap */
+ extern uint32_t nb06_pmap_pt_pages(pmap_t);
+ static int nb06_sysctl_self_pt(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused int arg2, struct sysctl_req *req)
+@@ -1231,7 +1238,7 @@
+ 			}
+ 			proc_list_unlock();
+ 			{ extern uint32_t nb06_l2s_shared, nb06_l2s_fresh, nb06_l2s_raced;
+-			kprintf("\nNB06-PT(t=%us): procs=%u pt_pages=%u (%uK) live=%u l2s fresh=%u shared=%u raced=%u\n", lbolt_sec, nb06_np, nb06_pt_total, nb06_pt_total * 4u, inuse_ptepages_count, nb06_l2s_fresh, nb06_l2s_shared, nb06_l2s_raced); }
++			kprintf("\nNB06-PT(t=%us): procs=%u pt_pages=%u (%uK) live=%u l2s fresh=%u shared=%u raced=%u nest=%u unnest=%u redir=%u skip=%u\n", lbolt_sec, nb06_np, nb06_pt_total, nb06_pt_total * 4u, inuse_ptepages_count, nb06_l2s_fresh, nb06_l2s_shared, nb06_l2s_raced, nb06_nest_calls, nb06_unnest_calls, nb06_nest_redirects, nb06_nest_skips); }
+ 		}
+ 	}
+ #endif
