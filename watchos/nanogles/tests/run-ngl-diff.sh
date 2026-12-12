@@ -12,7 +12,7 @@ BUILD="$ng/host/build"; mkdir -p "$BUILD"
 out="${NGL_DIFF_OUT:-$BUILD/ngl-diff-out}"; mkdir -p "$out"
 clang -x objective-c -target arm64-apple-ios17.0-simulator -isysroot "$SDK" \
     -fobjc-arc -O2 -g -Wall -Wextra -Wno-unused-parameter -DGLES_SILENCE_DEPRECATION=1 \
-    -I "$ng/sw" "$ng/tests/ngl_diff.m" -x c "$ng/sw/ngl.c" "$ng/sw/ngsl.c" \
+    -I "$ng/sw" "$ng/tests/ngl_diff.m" -x c "$ng/sw/ngl.c" "$ng/sw/ngsl.c" "$ng/sw/ngsl_cache.c" \
     -framework OpenGLES -framework Foundation -o "$BUILD/ngl_diff"
 state="$(xcrun simctl list devices | grep "$DEVICE" | grep -o '(Booted)\|(Shutdown)' | tr -d '()' || true)"
 if [ "$state" != "Booted" ]; then xcrun simctl boot "$DEVICE" >/dev/null 2>&1 || true; xcrun simctl bootstatus "$DEVICE" -b >/dev/null 2>&1 || true; fi
