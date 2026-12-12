@@ -50,6 +50,7 @@
 #include "nano7_i2s.h"
 #include "nano7_adsp.h"
 #include "nano7_mbx.h"
+#include "nano7_avc.h"
 #include "nano7_gpio.h"
 #include "nano7_i2c.h"
 #include "nano7_pmu.h"
@@ -931,6 +932,9 @@ static void nano7_init(MachineState *machine)
     /* PowerVR MBX GPU (0x3b000000 core, FIFO apertures, planes 0x391-3,
      * IRQ 53): job completion only, nothing is rendered (nano7_mbx.c) */
     nano7_mbx_attach(get_system_memory(), s->vic_in[NANO7_IRQ_MBX]);
+    /* H.264 engine (0x38f00000, IRQ 35): slices decoded by host libavcodec into
+     * the guest's NV12 buffers (nano7_avcdec.c, tools/avcdec-test.sh) */
+    nano7_avc_attach(get_system_memory(), NANO7_AVC_BASE, s->vic_in[NANO7_IRQ_AVC]);
     /* I2C buses: bus 0 slave 0x08; bus 1 PMU 0x73 (buttons) + 0x1a, 0x18 */
     {
         Nano7I2CBus *i2c0 = nano7_i2c_attach(get_system_memory(), 0x3c600000,
