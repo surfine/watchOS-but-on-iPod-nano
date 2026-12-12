@@ -1,0 +1,242 @@
+--- a/xnu/osfmk/arm/pmap.c	2026-12-12 22:10:22
++++ b/xnu/osfmk/arm/pmap.c	2026-12-12 22:10:34
+@@ -2028,6 +2028,11 @@
+     return pmap_next_page(pnum);
+ }
+ 
++#if defined(BOARD_CONFIG_S5L8740_N31)
++extern int n31_dma_zero_page(uint32_t pa, vm_offset_t va);
++extern int n31_dma_copy_page(uint32_t src_pa, vm_offset_t src_va, uint32_t dst_pa, vm_offset_t dst_va);
++#endif
++
+ /**
+  * pmap_zero_page
+  *
+@@ -2043,6 +2048,11 @@
+     if (((p << PAGE_SHIFT) < avail_start) || ((p << PAGE_SHIFT) > avail_end))
+         panic("pmap_zero_page: zeroing a non-managed page, ppnum %d", p);
+ 
++#if defined(BOARD_CONFIG_S5L8740_N31)
++    /* 0036: DMA engine 2 when n31_dma is set; counted either way (D-030) */
++    if (n31_dma_zero_page(p << PAGE_SHIFT, phys_to_virt(p << PAGE_SHIFT)))
++        return;
++#endif
+     bzero((void *)phys_to_virt(p << PAGE_SHIFT), PAGE_SIZE);
+ }
+ 
+@@ -2365,6 +2375,11 @@
+  */
+ void pmap_copy_page(ppnum_t src, ppnum_t dst)
+ {
++#if defined(BOARD_CONFIG_S5L8740_N31)
++    if (n31_dma_copy_page(src << PAGE_SHIFT, phys_to_virt(src << PAGE_SHIFT),
++                          dst << PAGE_SHIFT, phys_to_virt(dst << PAGE_SHIFT)))
++        return;
++#endif
+     ovbcopy((void *)phys_to_virt(src << PAGE_SHIFT), (void *)phys_to_virt(dst << PAGE_SHIFT), PAGE_SIZE);
+ }
+ 
+--- a/xnu/iokit/conf/files.arm	2026-12-12 22:10:22
++++ b/xnu/iokit/conf/files.arm	2026-12-12 22:10:34
+@@ -55,6 +55,7 @@
+ iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/N31PMU.cpp optional iokitcpp
+ iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/n31_mbx_hw.c standard
+ iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/n31_blit_hw.c standard
++iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/n31_dma_hw.c standard
+ iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/AppleMBXDevice.cpp optional iokitcpp
+ iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/N31Peripherals.cpp optional iokitcpp
+ iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/N31BlitService.cpp optional iokitcpp
+--- a/xnu/iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/n31_dma_hw.c	2026-12-12 22:11:27
++++ b/xnu/iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/n31_dma_hw.c	2026-12-12 22:11:27
+@@ -0,0 +1,191 @@
++/*
++ * n31_dma_hw.c - page zero and page copy through DMA engine 2 (iPod nano 7, D-030).
++ *
++ * Engine 2 at 0x38700000 (IRQ 17, left disabled: polled). Channel 0 registers at
++ * +0x100: SRC +0x00, DST +0x04, NEXT +0x08, CFG +0x0c, CTRL +0x10 (written last,
++ * bit0 = run), COUNT +0x14 (elements). Engine +0x04 completion status (bit n),
++ * +0x08 ack (write 1 clears). The stock iPod OS start routine 0x080b1cb4 programs a
++ * memory-to-memory transfer as type 0 with CFG bit26 (source increment) and bit27
++ * (destination increment); that is the only mode used here. Zeroing copies from a
++ * page of zeros instead of reading one word repeatedly (no stock evidence for a
++ * non-incrementing memory source).
++ *
++ * Boot-arg n31_dma: 0 (default) CPU only, counters still kept; 1 DMA; 2 DMA and the
++ * CPU compares every page afterwards (zero, or equal to the source). Any DMA error,
++ * timeout or busy channel falls back to the CPU and is counted. Below
++ * N31_DMA_MIN_BYTES the CPU is used (pmap only asks for whole pages today).
++ *
++ * Cache: before the transfer the source is cleaned and the destination cleaned and
++ * invalidated; after it the destination is invalidated again (lines the CPU fetched
++ * speculatively during the transfer). Each step sets a bit in a per-transfer sequence
++ * word; a transfer that completes without all bits is counted as a sequence error.
++ * QEMU does not model the data cache, so a missing cache operation never changes the
++ * bytes in the emulator: the sequence word is what catches it there.
++ *
++ * Synchronous: the caller spins until the page is done, so this step does not take
++ * work off the CPU yet. It is the verified transport for the pre-zeroed page pool.
++ */
++#include <mach/vm_types.h>
++#include <mach/vm_param.h>
++#include <kern/clock.h>
++#include <pexpert/pexpert.h>
++#include <libkern/OSAtomic.h>
++#include <string.h>
++
++extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
++extern void clean_dcache_region(vm_offset_t va, unsigned length);
++extern void cleanflush_dcache_region(vm_offset_t va, unsigned length);
++extern void invalidate_dcache_region(vm_offset_t va, unsigned length);
++extern void delay(int usec);
++extern void kprintf(const char *fmt, ...);
++
++#define N31_DMA2_PHYS       0x38700000u
++#define N31_DMA_MIN_BYTES   PAGE_SIZE
++#define N31_DMA_TIMEOUT_US  5000u
++#define CH                  0u
++#define R(off)              (*(volatile uint32_t *)(gDma + (off)))
++#define CR(off)             R(0x100u + 0x20u * CH + (off))
++#define CFG_SRC_INC         (1u << 26)
++#define CFG_DST_INC         (1u << 27)
++#define CFG_ESZ_32          (2u << 21)
++#define CTRL_RUN_MEM2MEM    0x8001u
++
++#define SEQ_SRC_CLEAN       1u
++#define SEQ_DST_FLUSH       2u
++#define SEQ_DST_INVAL       4u
++#define SEQ_ALL             7u
++
++int n31_dma_mode;
++static vm_offset_t gDma;
++static int gDmaInit;
++static volatile UInt32 gDmaBusy;
++static uint8_t gZeroPage[PAGE_SIZE] __attribute__((aligned(PAGE_SIZE)));
++static uint32_t gZeroPhys;
++
++static struct {
++	uint32_t cpu_zero, cpu_copy;        /* pages done by the CPU (DMA off or not used) */
++	uint32_t dma_zero, dma_copy;        /* pages done by DMA */
++	uint32_t fb_busy, fb_timeout, fb_err; /* fell back to the CPU */
++	uint32_t verify_bad, seq_bad;       /* data mismatches, cache sequence errors */
++	uint32_t last_s;
++} gSt;
++
++extern addr64_t kvtophys(vm_offset_t va);
++
++static void n31_dma_init(void)
++{
++	if (gDmaInit) return;
++	gDmaInit = 1;
++	if (!PE_parse_boot_argn("n31_dma", &n31_dma_mode, sizeof(n31_dma_mode)))
++		n31_dma_mode = 0;
++	if (!n31_dma_mode) return;
++	gDma = ml_io_map(N31_DMA2_PHYS, 0x1000u);
++	gZeroPhys = (uint32_t)kvtophys((vm_offset_t)gZeroPage);
++	if (!gDma || !gZeroPhys) {
++		kprintf("[N31-DMA] init failed (regs 0x%lx, zero page phys 0x%x): CPU only\n",
++		        (unsigned long)gDma, gZeroPhys);
++		n31_dma_mode = 0;
++		return;
++	}
++	memset(gZeroPage, 0, sizeof(gZeroPage));
++	clean_dcache_region((vm_offset_t)gZeroPage, PAGE_SIZE);
++	CR(0x10) = 0u;
++	R(0x08) = 1u << CH;
++	kprintf("[N31-DMA] engine 2 ch %u, mode %d (%s), zero page phys 0x%08x\n", CH, n31_dma_mode,
++	        n31_dma_mode >= 2 ? "verify" : "dma", gZeroPhys);
++}
++
++
++static void n31_dma_tick(void)
++{
++	clock_sec_t secs; clock_usec_t usecs;
++	clock_get_system_microtime(&secs, &usecs);
++	if (!gSt.last_s) { gSt.last_s = (uint32_t)secs; return; }
++	if ((uint32_t)secs - gSt.last_s < 10u) return;
++	gSt.last_s = (uint32_t)secs;
++	kprintf("[N31-DMA] 10s: cpu zero %u copy %u | dma zero %u copy %u | fallback busy %u timeout %u err %u"
++	        " | verify bad %u seq bad %u (pages of %u B)\n",
++	        gSt.cpu_zero, gSt.cpu_copy, gSt.dma_zero, gSt.dma_copy, gSt.fb_busy, gSt.fb_timeout,
++	        gSt.fb_err, gSt.verify_bad, gSt.seq_bad, (unsigned)PAGE_SIZE);
++	gSt.cpu_zero = gSt.cpu_copy = gSt.dma_zero = gSt.dma_copy = 0;
++	gSt.fb_busy = gSt.fb_timeout = gSt.fb_err = 0;
++}
++
++/* one page, synchronous. 1 = done by DMA, 0 = caller must use the CPU */
++static int dma_page(uint32_t src_pa, vm_offset_t src_va, int src_is_zero, uint32_t dst_pa, vm_offset_t dst_va)
++{
++	uint32_t seq = 0;
++	if (!OSCompareAndSwap(0, 1, &gDmaBusy)) { gSt.fb_busy++; return 0; }
++	if (CR(0x10) & 1u) { gSt.fb_busy++; gDmaBusy = 0; return 0; }
++	if (!src_is_zero) { clean_dcache_region(src_va, PAGE_SIZE); }
++	seq |= SEQ_SRC_CLEAN;   /* the zero page was cleaned once at init and is never written */
++	cleanflush_dcache_region(dst_va, PAGE_SIZE); seq |= SEQ_DST_FLUSH;
++	R(0x08) = 1u << CH;
++	CR(0x00) = src_pa & 0x7fffffffu;
++	CR(0x04) = dst_pa & 0x7fffffffu;
++	CR(0x08) = 0u;
++	CR(0x0c) = CFG_SRC_INC | CFG_DST_INC | CFG_ESZ_32;
++	CR(0x14) = PAGE_SIZE / 4u;
++	CR(0x10) = CTRL_RUN_MEM2MEM;
++	uint32_t us = 0;
++	while (!(R(0x04) & (1u << CH))) {
++		if (us >= N31_DMA_TIMEOUT_US) {
++			CR(0x10) = 0u;
++			R(0x08) = 1u << CH;
++			gSt.fb_timeout++;
++			gDmaBusy = 0;
++			return 0;
++		}
++		delay(2); us += 2;
++	}
++	R(0x08) = 1u << CH;
++	int ok = !(CR(0x10) & 1u);
++	invalidate_dcache_region(dst_va, PAGE_SIZE); seq |= SEQ_DST_INVAL;
++	gDmaBusy = 0;
++	if (!ok) { gSt.fb_err++; return 0; }
++	if (seq != SEQ_ALL) gSt.seq_bad++;
++	return 1;
++}
++
++static void verify(vm_offset_t dst_va, vm_offset_t src_va, int zero, uint32_t dst_pa)
++{
++	const uint32_t *d = (const uint32_t *)dst_va, *s = (const uint32_t *)src_va;
++	for (unsigned i = 0; i < PAGE_SIZE / 4u; i++) {
++		if (d[i] != (zero ? 0u : s[i])) {
++			if (gSt.verify_bad++ < 8)
++				kprintf("[N31-DMA] VERIFY %s mismatch pa 0x%08x word %u: 0x%08x\n",
++				        zero ? "zero" : "copy", dst_pa, i, d[i]);
++			return;
++		}
++	}
++}
++
++/* pmap_zero_page: 1 if the page was zeroed here */
++int n31_dma_zero_page(uint32_t pa, vm_offset_t va)
++{
++	n31_dma_init();
++	n31_dma_tick();
++	if (n31_dma_mode && PAGE_SIZE >= N31_DMA_MIN_BYTES &&
++	    dma_page(gZeroPhys, (vm_offset_t)gZeroPage, 1, pa, va)) {
++		gSt.dma_zero++;
++		if (n31_dma_mode >= 2) verify(va, 0, 1, pa);
++		return 1;
++	}
++	gSt.cpu_zero++;
++	return 0;
++}
++
++/* pmap_copy_page: 1 if the page was copied here */
++int n31_dma_copy_page(uint32_t src_pa, vm_offset_t src_va, uint32_t dst_pa, vm_offset_t dst_va)
++{
++	n31_dma_init();
++	n31_dma_tick();
++	if (n31_dma_mode && PAGE_SIZE >= N31_DMA_MIN_BYTES &&
++	    dma_page(src_pa, src_va, 0, dst_pa, dst_va)) {
++		gSt.dma_copy++;
++		if (n31_dma_mode >= 2) verify(dst_va, src_va, 0, dst_pa);
++		return 1;
++	}
++	gSt.cpu_copy++;
++	return 0;
++}
