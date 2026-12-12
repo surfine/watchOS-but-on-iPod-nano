@@ -505,6 +505,40 @@ static void compare_case(const char *name, const Quad *q, int w, int h, int kind
     free(img);
 }
 
+#include "ngl_mbx_ta.h"
+
+/* [G] guest self-test reference: the exact words guest/ng_mbx.c submits (untagged, as the
+ * kernel streams them), rendered by the model; prints the hash the guest must log */
+static void guest_ref(void)
+{
+    static uint8_t img[314 * 314 * 4];
+    static uint32_t tex[512 * 512];
+    uint32_t s[64], w0, w1, mark = pa_next, pa, out[FB_W * FB_H];
+    ngm_quad q;
+    unsigned n, i;
+
+    ngm_selftest_image(img);
+    ngm_selftest_quad(&q);
+    ngm_pot_copy(tex, img, 314, 314);
+    pa = pa_alloc(sizeof tex);
+    mmu_map(TEX_VA, pa, sizeof tex);
+    for (i = 0; i < 512 * 512; i++) wr32(pa + i * 4, tex[i]);
+    ngm_layer_pot(314, 314, TEX_VA, &w0, &w1);
+    n = ngm_build_ta(s, &q, w0, w1, 314.f / 512, 314.f / 512, 0);
+    for (i = 0; i < FB_W * FB_H; i++) wr32(tgt_pa + i * 4, 0xdeadbeefu);
+    mbxr_scene_begin(mbx);
+    for (i = 0; i < n; i++) mbxr_fifo_word(mbx, s[i]);
+    mbxr_doorbell(mbx, 1);
+    mbxr_fifo_word(mbx, 0xf0000000u);
+    mbxr_doorbell(mbx, 1);
+    mbxr_render(mbx, core);
+    for (i = 0; i < FB_W * FB_H; i++) out[i] = rd32(tgt_pa + i * 4);
+    printf("[G] guest self-test reference: words %u w0 %08x w1 %08x fnv %08x px(0,0) %08x px(120,120) %08x px(239,239) %08x\n",
+           n, w0, w1, ngm_fnv(out, FB_W * FB_H), out[0], out[120 * FB_W + 120], out[FB_W * FB_H - 1]);
+    core[(0x1000 >> 2) + ((TEX_VA >> 22) & 7)] = 0;
+    pa_next = mark;
+}
+
 int main(void)
 {
     /* the ngl_ctex_test face quad: 241 x 241 px at (-2, -2), uv 0..1 */
@@ -556,6 +590,7 @@ int main(void)
     compare_case("[5] POT copy, random, white colour, MBX nearest vs ngl bilinear", &white, 314, 314, IMG_RANDOM, 13, MBX_POT_COPY, 0);
     control_w1_clear = 0;
 
+    guest_ref();
     printf("\nRESULT: %s (%d failed)\n", failures ? "FAIL" : "DONE", failures);
     return failures != 0;
 }

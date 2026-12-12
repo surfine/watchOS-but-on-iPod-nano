@@ -285,6 +285,8 @@ static void (*p_dispatch_async_f)(void *, void *, void (*)(void *));
 static void *p_main_q;
 static int g_vidlog, g_novidfix;      /* probe word "vidlog": AVPlayerItem status/error for the Motion and Time-Lapse faces */
 static int g_wdlog;       /* probe word "wdlog": log what Carousel's transaction watchdog fires on (F-030) */
+static int g_mbxq;        /* probe word "mbxq": MBX scene self-test (MBX-PLAN M2a) */
+extern void ngm_selftest(void (*log)(const char *));
 static int g_acceltest;   /* probe word "acceltest": ask the accelerometer for 50 ms samples (0032 check) */
 static int g_blitgl;      /* probe word "blitgl": NanoGLES drawables and glClear on the blitter */
 static int g_blitu;       /* probe word "blitu": user-space N31Blit self-test (ng_blit.c) */
@@ -2133,6 +2135,7 @@ static int flag_on(void) {
             if (has_sub(b, "neonchk")) { ngl_neon_check = 2000000000; ngl_neon_report = neon_report; }
         }
         g_acceltest = has_sub(b, "acceltest");
+        g_mbxq = has_sub(b, "mbxq");
         g_wdlog = has_sub(b, "wdlog");
         g_vidlog = has_sub(b, "vidlog");
         g_novidfix = has_sub(b, "novidfix");
@@ -3810,6 +3813,7 @@ __attribute__((constructor)) static void ng_route_init(void) {
     if (flags & 134217728) install_crownlog();
     if (g_audiotest) install_audiotest();
     if (g_blitu) ngb_selftest(ngl_log_sink);
+    if (g_mbxq) ngm_selftest(ngl_log_sink);
     if (g_acceltest) {
         /* The accelerometer service (0xff00/3, IOS7LeoHIDTouch) gets an explicit ReportInterval,
          * as locationd's step counter would ask through the HID event system. */
