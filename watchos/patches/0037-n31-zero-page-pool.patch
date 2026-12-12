@@ -1,0 +1,258 @@
+--- a/xnu/osfmk/vm/vm_fault.c	2026-12-13 01:09:16
++++ b/xnu/osfmk/vm/vm_fault.c	2026-12-13 01:10:27
+@@ -179,6 +179,7 @@
+ unsigned long vm_cs_bitmap_validated = 0;
+ #if CONFIG_ENFORCE_SIGNED_CODE
+ #if defined(BOARD_CONFIG_S5L8740_N31)
++extern vm_page_t n31_zpool_alloc(vm_object_t object, vm_object_offset_t offset);	/* 0037, vm_resident.c */
+ int cs_enforcement_disable=1;
+ #else
+ int cs_enforcement_disable=0;
+@@ -655,7 +656,7 @@
+  * page queue lock must NOT be held
+  */
+ static int
+-vm_fault_zero_page(vm_page_t m, boolean_t no_zero_fill)
++vm_fault_zero_page(vm_page_t m, boolean_t no_zero_fill, boolean_t prezeroed)
+ {
+         int my_fault = DBG_ZERO_FILL_FAULT;
+ 
+@@ -682,7 +683,9 @@
+ 	if (no_zero_fill == TRUE) {
+ 		my_fault = DBG_NZF_PAGE_FAULT;
+ 	} else {
+-		vm_page_zero_fill(m);
++		/* 0037: a page from the N31 pre-zeroed pool is already zero */
++		if (!prezeroed)
++			vm_page_zero_fill(m);
+ 
+ 		VM_STAT_INCR(zero_fill_count);
+ 		DTRACE_VM2(zfod, int, 1, (uint64_t *), NULL);
+@@ -1144,7 +1147,7 @@
+ 					 * zero-fill the page and put it on
+ 					 * the correct paging queue
+ 					 */
+-					my_fault = vm_fault_zero_page(m, no_zero_fill);
++					my_fault = vm_fault_zero_page(m, no_zero_fill, FALSE);
+ 
+ 					if (fault_info->mark_zf_absent && no_zero_fill == TRUE)
+ 						m->absent = TRUE;
+@@ -1680,7 +1683,7 @@
+ 				}
+ 				vm_page_insert(m, object, offset);
+ 			}
+-			my_fault = vm_fault_zero_page(m, no_zero_fill);
++			my_fault = vm_fault_zero_page(m, no_zero_fill, FALSE);
+ 
+ 			if (fault_info->mark_zf_absent && no_zero_fill == TRUE)
+ 				m->absent = TRUE;
+@@ -2776,6 +2779,7 @@
+ 	struct vm_object_fault_info fault_info;
+ 	boolean_t		need_collapse = FALSE;
+ 	boolean_t		need_retry = FALSE;
++	boolean_t		prezeroed = FALSE;	/* 0037 */
+ 	int			object_lock_type = 0;
+ 	int			cur_object_lock_type;
+ 	vm_object_t		top_object = VM_OBJECT_NULL;
+@@ -3574,6 +3578,13 @@
+ 						goto RetryFault;
+ 					}
+ 				}
++				prezeroed = FALSE;
++#if defined(BOARD_CONFIG_S5L8740_N31)
++				/* 0037: take an already zeroed page when the pool has one */
++				m = map->no_zero_fill ? VM_PAGE_NULL : n31_zpool_alloc(object, offset);
++				prezeroed = (m != VM_PAGE_NULL);
++				if (m == VM_PAGE_NULL)
++#endif
+ 				m = vm_page_alloc(object, offset);
+ 
+ 				if (m == VM_PAGE_NULL) {
+@@ -3593,7 +3604,7 @@
+ 				 *   NOTE: This code holds the map
+ 				 *   lock across the zero fill.
+ 				 */
+-				type_of_fault = vm_fault_zero_page(m, map->no_zero_fill);
++				type_of_fault = vm_fault_zero_page(m, map->no_zero_fill, prezeroed);
+ 
+ 				goto FastPmapEnter;
+ 		        }
+--- a/xnu/osfmk/vm/vm_pageout.c	2026-12-13 01:09:16
++++ b/xnu/osfmk/vm/vm_pageout.c	2026-12-13 01:10:27
+@@ -3270,6 +3270,12 @@
+ 
+ 	if (result != KERN_SUCCESS)
+ 		panic("vm_pressure_thread: create failed");
++#if defined(BOARD_CONFIG_S5L8740_N31)
++	{
++		extern void n31_zpool_start(void);	/* 0037, vm_resident.c */
++		n31_zpool_start();
++	}
++#endif
+ 
+ 	thread_deallocate(thread);
+ 
+--- a/xnu/osfmk/vm/vm_resident.c	2026-12-13 01:09:16
++++ b/xnu/osfmk/vm/vm_resident.c	2026-12-13 01:19:24
+@@ -2186,6 +2186,161 @@
+ 	return(mem);
+ }
+ 
++#if defined(BOARD_CONFIG_S5L8740_N31)
++/*
++ * 0037: pre-zeroed page pool (D-030 2a). Boot-arg n31_zpool=<pages> (at most
++ * N31_ZPOOL_MAX); 0, the default, leaves it off.
++ *
++ * A thread at throttle priority takes pages off the free list while memory is
++ * plentiful, zeroes them with pmap_zero_page (DMA engine 2 when n31_dma is set,
++ * patch 0036) and keeps them in n31_zp[], off the free list. The anonymous
++ * zero-fill fast path in vm_fault takes one with n31_zpool_alloc instead of
++ * grabbing a page and zeroing it while the faulting thread waits.
++ *
++ * A page leaves the pool in one of two ways only: n31_zpool_alloc inserts it into
++ * the faulting object, which then maps it; or the thread gives it back with
++ * vm_page_release when free memory falls below vm_page_free_min. Nobody can write
++ * a pool page between its zeroing and its use. With n31_dma=2 each page is read
++ * back as it leaves the pool; a page that is not all zero is counted, printed and
++ * zeroed again on the CPU before use.
++ */
++#define N31_ZPOOL_MAX	128
++static vm_page_t	n31_zp[N31_ZPOOL_MAX];
++static unsigned int	n31_zp_n, n31_zp_target;
++static int		n31_zp_verify;
++decl_simple_lock_data(static, n31_zp_lock);
++static struct { uint32_t hit, miss, fill, drain, bad; } n31_zs;
++static uint32_t		n31_zp_last;	/* seconds of the last report */
++
++static int
++n31_zpool_page_is_zero(vm_page_t m)
++{
++	const uint32_t *w = (const uint32_t *)phys_to_virt((vm_offset_t)m->phys_page << PAGE_SHIFT);
++	for (unsigned int i = 0; i < PAGE_SIZE / 4u; i++)
++		if (w[i] != 0)
++			return 0;
++	return 1;
++}
++
++vm_page_t
++n31_zpool_alloc(vm_object_t object, vm_object_offset_t offset)
++{
++	vm_page_t	m = VM_PAGE_NULL;
++	unsigned int	left;
++
++	if (n31_zp_target == 0)
++		return VM_PAGE_NULL;
++	vm_object_lock_assert_exclusive(object);
++
++	simple_lock(&n31_zp_lock);
++	if (n31_zp_n > 0) {
++		m = n31_zp[--n31_zp_n];
++		n31_zp[n31_zp_n] = VM_PAGE_NULL;
++		n31_zs.hit++;
++	} else
++		n31_zs.miss++;
++	left = n31_zp_n;
++	simple_unlock(&n31_zp_lock);
++
++	if (left < n31_zp_target / 2)
++		thread_wakeup((event_t)&n31_zp_n);
++	if (m == VM_PAGE_NULL)
++		return VM_PAGE_NULL;
++
++	if (n31_zp_verify && !n31_zpool_page_is_zero(m)) {
++		if (n31_zs.bad++ < 8)
++			kprintf("[N31-ZPOOL] VERIFY page 0x%x not zero on issue\n", m->phys_page);
++		bzero((void *)phys_to_virt((vm_offset_t)m->phys_page << PAGE_SHIFT), PAGE_SIZE);
++	}
++	vm_page_insert(m, object, offset);
++	return m;
++}
++
++static void
++n31_zpool_thread(void)
++{
++	vm_page_t	m;
++	clock_sec_t	secs;
++	clock_usec_t	usecs;
++
++	/* fill while memory is plentiful */
++	while (n31_zp_n < n31_zp_target &&
++	       vm_page_free_count > vm_page_free_target + n31_zp_target) {
++		m = vm_page_grab();
++		if (m == VM_PAGE_NULL)
++			break;
++		/*
++		 * No preemption while zeroing: 0036 polls one DMA channel, and a
++		 * throttle-priority thread preempted mid-transfer would keep the
++		 * channel busy, sending every fault-path zero back to the CPU (zp1).
++		 */
++		disable_preemption();
++		pmap_zero_page(m->phys_page);
++		enable_preemption();
++		simple_lock(&n31_zp_lock);
++		if (n31_zp_n < n31_zp_target) {
++			n31_zp[n31_zp_n++] = m;
++			m = VM_PAGE_NULL;
++			n31_zs.fill++;
++		}
++		simple_unlock(&n31_zp_lock);
++		if (m != VM_PAGE_NULL) {	/* raced to full: cannot happen with one filler */
++			vm_page_release(m);
++			break;
++		}
++	}
++	/* give pages back when memory runs short */
++	while (vm_page_free_count < vm_page_free_min) {
++		m = VM_PAGE_NULL;
++		simple_lock(&n31_zp_lock);
++		if (n31_zp_n > 0) {
++			m = n31_zp[--n31_zp_n];
++			n31_zp[n31_zp_n] = VM_PAGE_NULL;
++			n31_zs.drain++;
++		}
++		simple_unlock(&n31_zp_lock);
++		if (m == VM_PAGE_NULL)
++			break;
++		vm_page_release(m);
++	}
++
++	clock_get_system_microtime(&secs, &usecs);
++	if ((uint32_t)secs - n31_zp_last >= 10u) {
++		n31_zp_last = (uint32_t)secs;
++		kprintf("[N31-ZPOOL] 10s: pool %u/%u | hit %u miss %u | filled %u returned %u | verify bad %u\n",
++		        n31_zp_n, n31_zp_target, n31_zs.hit, n31_zs.miss, n31_zs.fill, n31_zs.drain, n31_zs.bad);
++	}
++
++	assert_wait_timeout((event_t)&n31_zp_n, THREAD_UNINT, 100, 1000 * NSEC_PER_USEC);
++	thread_block((thread_continue_t)n31_zpool_thread);
++	/*NOTREACHED*/
++}
++
++void
++n31_zpool_start(void)
++{
++	unsigned int	n = 0, dma = 0;
++	thread_t	thread;
++
++	if (!PE_parse_boot_argn("n31_zpool", &n, sizeof (n)) || n == 0)
++		return;
++	if (n > N31_ZPOOL_MAX)
++		n = N31_ZPOOL_MAX;
++	if (PE_parse_boot_argn("n31_dma", &dma, sizeof (dma)) && dma >= 2)
++		n31_zp_verify = 1;
++	simple_lock_init(&n31_zp_lock, 0);
++	n31_zp_target = n;
++	kprintf("[N31-ZPOOL] %u pages, verify %d\n", n, n31_zp_verify);
++	if (kernel_thread_start_priority((thread_continue_t)n31_zpool_thread, NULL,
++	                                 MAXPRI_THROTTLE, &thread) != KERN_SUCCESS) {
++		n31_zp_target = 0;
++		kprintf("[N31-ZPOOL] thread create failed, pool off\n");
++		return;
++	}
++	thread_deallocate(thread);
++}
++#endif /* BOARD_CONFIG_S5L8740_N31 */
++
+ vm_page_t
+ vm_page_alloclo(
+ 	vm_object_t		object,
