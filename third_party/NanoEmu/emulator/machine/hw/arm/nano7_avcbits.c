@@ -95,7 +95,7 @@ int avcb_write(AvcBits *s, uint32_t off, uint32_t val)
 {
     switch (off) {
     case 0x1004: s->r1004 = val; return 1;
-    case 0x1078: exp_golomb(s, val); return 1;
+    case 0x1078: if ((val & 3) == 1 || (val & 3) == 3) exp_golomb(s, val); return 1;   /* 0 = hand the stream to the engine */
     case 0x1200: s->page = val & 0x3fffff; return 1;
     case 0x180c: s->start = val & 0x7fffff; return 1;
     case 0x1810: s->end = val & 0x7fffff; return 1;

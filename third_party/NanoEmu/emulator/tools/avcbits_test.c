@@ -160,6 +160,9 @@ static int selftest(void) {
     uint32_t a = u(24, NULL), b = u(8, NULL), c = u(24, NULL), d = u(8, NULL);
     int ok = a == 0x000001 && b == 0xaa && c == 0x000003 && d == 0x55;
     printf("%s epb: %06x %02x %06x %02x\n", ok ? "ok  " : "FAIL", a, b, c, d); fails += !ok;
+    /* writing 0 to +0x1078 (driver, before the decode kick) must not consume bits */
+    feed(n1, sizeof n1); Wr(0x1078, 0); uint32_t z0 = u(24, NULL);
+    printf("%s 1078=0 keeps position: %06x\n", z0 == 0x000001 ? "ok  " : "FAIL", z0); fails += z0 != 0x000001;
     /* every ue/se code number 0..70000 round-trips, short and long forms, bit counts exact */
     static uint8_t buf[1 << 18]; int bad = 0;
     for (int sg = 0; sg < 2; sg++) {

@@ -6,7 +6,8 @@
  * the stock RetailOS driver (decompiled with Ghidra):
  *
  *   +0x1004 W  reset bits; R bit0 = reset busy             (measured: driver polls bit0 == 0)
- *   +0x1078 W  Exp-Golomb command: 1 = ue(v), 3 = se(v)    (measured)
+ *   +0x1078 W  Exp-Golomb command: 1 = ue(v), 3 = se(v)    (measured);
+ *              0 is written just before the decode kick and reads nothing     (measured)
  *   +0x107c R  bit7 done, bit6 long code, [5:0] length;     (measured: driver's decoding)
  *              short code: value in [20:8] (ue) / [31:8] signed (se), [5:0] = bits used;
  *              long code: [5:0] = n leading zeros consumed, the caller then reads
