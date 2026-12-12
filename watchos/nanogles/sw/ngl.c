@@ -1398,6 +1398,7 @@ void ngl_glClear(unsigned mask) {
     if (C->en_scissor) intersect(&x0, &y0, &x1, &y1, C->sc[0], C->sc[1], C->sc[2], C->sc[3]);
     if (x0 >= x1 || y0 >= y1) return;
     if ((mask & GL_COLOR_BUFFER_BIT) && T.color) {
+        C->st.clear_px += (unsigned long long)(x1 - x0) * (unsigned long long)(y1 - y0);
         uint8_t v[4]; for (int k = 0; k < 4; k++) v[k] = f2u8(C->clear_c[k]);
         for (int y = y0; y < y1; y++) {
             uint8_t *p = T.color + ((long)y * T.w + x0) * 4;
@@ -2071,6 +2072,7 @@ typedef struct rstate {
     int x0, y0, x1, y1;   /* clip rect: viewport ∩ fb ∩ scissor */
     int nvary;
     int frag_reads_coord;
+    int rect_tri;         /* stats: this triangle is half of a screen-aligned rectangle */
 } rstate;
 
 static float bf(unsigned f, int ch, const float *s, const float *d, const float *k) {
@@ -2115,6 +2117,7 @@ static void fragment(rstate *R, int x, int y, float z, float invw, int front, co
     long pix = (long)y * R->T.w + x;
     int back = !front;
     C->st.fragments++;
+    if (R->rect_tri) { C->st.rect_frags++; if (FS->ncode <= NGL_SIMPLE_FS) C->st.simple_frags++; }
     if (FS->fragcoord_off >= 0) { FR[FS->fragcoord_off] = x + 0.5f; FR[FS->fragcoord_off + 1] = y + 0.5f; FR[FS->fragcoord_off + 2] = z; FR[FS->fragcoord_off + 3] = invw; }
     if (FS->frontfacing_off >= 0) FR[FS->frontfacing_off] = (float)front;
     if (FS->pointcoord_off >= 0 && pc) { FR[FS->pointcoord_off] = pc[0]; FR[FS->pointcoord_off + 1] = pc[1]; }
@@ -2223,6 +2226,11 @@ static void raster_tri(rstate *R, const vout *v0, const vout *v1, const vout *v2
     int front = C->front_face == GL_CCW ? ccw : !ccw;
     if (C->en_cull && (C->cull_mode == GL_FRONT_AND_BACK || (C->cull_mode == GL_FRONT && front) || (C->cull_mode == GL_BACK && !front))) return;
     C->st.triangles++;
+    {   /* stats: two distinct x, two distinct y, same 1/w at every vertex */
+        int dx = (X[0] != X[1]) + (X[0] != X[2]) + (X[1] != X[2]);
+        int dy = (Y[0] != Y[1]) + (Y[0] != Y[2]) + (Y[1] != Y[2]);
+        R->rect_tri = dx == 2 && dy == 2 && iw[0] == iw[1] && iw[1] == iw[2];
+    }
     if (!ccw) {
         const vout *t = v[1]; v[1] = v[2]; v[2] = t; float f; int64_t q;
         f = x[1]; x[1] = x[2]; x[2] = f; f = y[1]; y[1] = y[2]; y[2] = f; f = z[1]; z[1] = z[2]; z[2] = f; f = iw[1]; iw[1] = iw[2]; iw[2] = f;

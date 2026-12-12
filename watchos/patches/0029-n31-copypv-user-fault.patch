@@ -1,0 +1,32 @@
+--- a/xnu/osfmk/arm/loose_ends.c
++++ b/xnu/osfmk/arm/loose_ends.c
+@@ -434,16 +434,20 @@
+         snk64 = phys_to_virt(snk64);
+ 
+     /*
+-     * If it's a kernel copy, use ovbcopy. 
++     * N31 (0029): the virtual side is a user address unless cppvKmap is set.
++     * Reach it through copyout/copyin, which set TH_RECOVER: a page that is
++     * not resident (or is copy-on-write) is faulted in, and a bad address
++     * returns EFAULT. The old code sent physical->user through bcopy, so a
++     * file read into an untouched user buffer was a kernel data abort, and
++     * user->physical went through copyout with the arguments swapped.
+      */
+-    if (!(which & (cppvKmap | cppvPsrc)))
+-        copyout(src64, snk64, size);
+-    else if (!(which & (cppvKmap | cppvPsrc)))
+-        copyin(src64, snk64, size);
+-    else
+-        bcopy(src64, snk64, size);
+-
+-    return KERN_SUCCESS;
++    if (bothphys || (which & cppvKmap)) {
++        bcopy((void *) (uintptr_t) src64, (void *) (uintptr_t) snk64, size);
++        return KERN_SUCCESS;
++    }
++    if (which & cppvPsrc)
++        return copyout((void *) (uintptr_t) src64, (user_addr_t) snk64, size) ? KERN_FAILURE : KERN_SUCCESS;
++    return copyin((user_addr_t) src64, (void *) (uintptr_t) snk64, size) ? KERN_FAILURE : KERN_SUCCESS;
+ }
+ 
+ void bzero_phys_nc(addr64_t src64, uint32_t bytes)

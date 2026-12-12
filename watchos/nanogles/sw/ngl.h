@@ -48,7 +48,12 @@ const uint8_t *ngl_rb_pixels(ngl_ctx *c, unsigned rb, int *w, int *h);
 unsigned ngl_bound_renderbuffer(ngl_ctx *c);
 
 /* Statistics for evidence: counts since context creation. */
-typedef struct ngl_stats { unsigned draws, triangles, fragments, shaded, discarded, compiles, compile_fail, links, link_fail; } ngl_stats;
+/* clear_px: colour pixels written by glClear. rect_frags: fragments of triangles that are
+ * halves of a screen-aligned rectangle with no perspective (what the 2D blitter could draw);
+ * simple_frags: those of them whose fragment shader has at most NGL_SIMPLE_FS instructions. */
+#define NGL_SIMPLE_FS 6
+typedef struct ngl_stats { unsigned draws, triangles, fragments, shaded, discarded, compiles, compile_fail, links, link_fail;
+                           unsigned long long clear_px, rect_frags, simple_frags; } ngl_stats;
 ngl_stats ngl_get_stats(ngl_ctx *c);
 
 /* Record a GL error in the current context (first error wins, as glGetError

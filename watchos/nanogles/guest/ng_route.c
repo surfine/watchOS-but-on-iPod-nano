@@ -563,6 +563,7 @@ static signed char imp_present(id self, SEL _cmd, unsigned target) {
         g_ln = 0; lb_s("[NGLR] present #"); lb_d((long)d->presents); lb_s(" rb "); lb_d(rb); lb_s(" "); lb_d(w); lb_s("x"); lb_d(h);
         lb_s(" centreRGBA "); lb_x(centre); lb_s(" nonblack/7 "); lb_d((long)nz);
         lb_s(" draws "); lb_d(st.draws); lb_s(" tris "); lb_d(st.triangles); lb_s(" frags "); lb_d(st.fragments);
+        lb_s(" clearpx "); lb_d((long)st.clear_px); lb_s(" rectfr "); lb_d((long)st.rect_frags); lb_s(" simplefr "); lb_d((long)st.simple_frags);
         unsigned long pk; unsigned long hb = ngl_heap_bytes(&pk);
         lb_s(" heapKB "); lb_d((long)(hb >> 10)); lb_s(" peakKB "); lb_d((long)(pk >> 10));
         long vk = 0, rk = rss_kb(&vk); lb_s(" rssKB "); lb_d(rk); lb_s(" vszKB "); lb_d(vk);
@@ -2185,7 +2186,7 @@ static void install_bbsw(void) {
 #define RS(var, name) var = (__typeof__(var))dlsym(RTLD_DEFAULT, name)
 
 
-/* orblp: long press in place of Force Touch, through Apple's own fallback.
+/* orblp: long press in place of Force Touch, through Apple's own fallback (INTENT-LEDGER U37).
  * PepperUICore 13V604 already has it: -[ORBTapGestureRecognizer touchesBegan:withEvent:] reads a
  * once-computed flag = !+[PUICApplication supportsOrb]; when set it runs
  * -_updateLongPressForTouchesBegan:event:, which drives the Orb progress from a 0.65 s timer
