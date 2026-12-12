@@ -27,6 +27,19 @@ static void check(int ok, const char *what, unsigned long long got, unsigned lon
     if (!ok) failed++;
 }
 
+/* fake 2D hardware: owns the memory it allocated, fills on the CPU, records calls */
+#include <stdlib.h>
+static void *hw_mem; static int hw_allocs, hw_fills, hw_releases; static uint32_t hw_last; static int hw_rect[4];
+static void *fh_alloc(int w, int h) { hw_allocs++; return hw_mem = calloc((size_t)w * h, 4); }
+static void fh_release(void *b) { if (b == hw_mem) { hw_releases++; free(b); hw_mem = NULL; } }
+static int fh_fill(void *b, int w, int h, int x0, int y0, int x1, int y1, uint32_t px) {
+    (void)h; if (b != hw_mem) return 0;
+    hw_fills++; hw_last = px; hw_rect[0] = x0; hw_rect[1] = y0; hw_rect[2] = x1; hw_rect[3] = y1;
+    for (int y = y0; y < y1; y++) for (int x = x0; x < x1; x++) memcpy((uint8_t *)b + ((long)y * w + x) * 4, &px, 4);
+    return 1;
+}
+static const ngl_hw fake_hw = { fh_alloc, fh_release, fh_fill };
+
 static const char *VS = "attribute vec4 p; void main(){ gl_Position = p; }";
 static const char *FS_SIMPLE = "precision mediump float; uniform vec4 c; void main(){ gl_FragColor = c; }";
 static const char *FS_LONG =
@@ -91,6 +104,34 @@ int main(void) {
     check(s.rect_frags == b.rect_frags, "perspective quad rect_frags", s.rect_frags - b.rect_frags, 0);
 
     ngl_destroy(c);
+
+    /* ngl_hw: drawables come from hw->alloc, glClear goes to hw->fill with the RGBA bytes
+     * as one 32-bit value, a masked clear and a non-hw renderbuffer stay on the CPU */
+    ngl_set_hw(&fake_hw);
+    c = ngl_create(NULL); ngl_make_current(c);
+    ngl_glGenFramebuffers(1, &fb); ngl_glBindFramebuffer(GL_FRAMEBUFFER, fb);
+    ngl_glGenRenderbuffers(1, &rb); ngl_glBindRenderbuffer(GL_RENDERBUFFER, rb);
+    check(ngl_rb_storage_drawable(c, W, H) == 1 && hw_allocs == 1, "drawable from hw alloc", hw_allocs, 1);
+    ngl_glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_RENDERBUFFER, rb);
+    ngl_glClearColor(1, 0, 0.5f, 1); ngl_glClear(GL_COLOR_BUFFER_BIT);
+    int pw, ph; const uint8_t *px = ngl_rb_pixels(c, rb, &pw, &ph);
+    check(hw_fills == 1 && hw_last == 0xff8000ffu, "clear via hw fill, value", hw_last, 0xff8000ffu);
+    check(px && px[0] == 255 && px[1] == 0 && px[2] == 128 && px[3] == 255, "pixel bytes RGBA", px ? px[2] : 0, 128);
+    ngl_glEnable(GL_SCISSOR_TEST); ngl_glScissor(3, 4, 10, 7); ngl_glClear(GL_COLOR_BUFFER_BIT); ngl_glDisable(GL_SCISSOR_TEST);
+    check(hw_fills == 2 && hw_rect[0] == 3 && hw_rect[1] == 4 && hw_rect[2] == 13 && hw_rect[3] == 11, "scissored rect", hw_rect[2], 13);
+    ngl_glColorMask(1, 1, 1, 0); ngl_glClear(GL_COLOR_BUFFER_BIT); ngl_glColorMask(1, 1, 1, 1);
+    check(hw_fills == 2, "masked clear stays on CPU", hw_fills, 2);
+    s = ngl_get_stats(c);
+    check(s.hw_clear_px == W * H + 70, "hw_clear_px", s.hw_clear_px, W * H + 70);
+    unsigned rb2; ngl_glGenRenderbuffers(1, &rb2); ngl_glBindRenderbuffer(GL_RENDERBUFFER, rb2);
+    ngl_glRenderbufferStorage(GL_RENDERBUFFER, GL_RGBA8_OES, W, H);
+    ngl_glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_RENDERBUFFER, rb2);
+    ngl_glClear(GL_COLOR_BUFFER_BIT);
+    check(hw_allocs == 1 && hw_fills == 2, "plain renderbuffer stays on CPU", hw_fills, 2);
+    ngl_glDeleteRenderbuffers(1, &rb);
+    check(hw_releases == 1, "hw memory released", hw_releases, 1);
+    ngl_destroy(c);
+    ngl_set_hw(NULL);
     printf(failed ? "ngl_stats_test: %d FAILED\n" : "ngl_stats_test: all passed\n", failed);
     return failed != 0;
 }

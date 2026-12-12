@@ -10,4 +10,12 @@ uint32_t *ngb_alloc(uint32_t w, uint32_t h, uint32_t *handle);
 int ngb_submit(const n31_blit_op *ops, uint32_t n);   /* ops done, or -1 */
 /* Probe word "blitu": fill, copy and over through the service, compared with the CPU. */
 void ngb_selftest(void (*log)(const char *line));
+/* ngl_hw callbacks (sw/ngl.h): drawables in N31Blit memory, glClear by blitter fill. */
+void *ngb_hw_alloc(int w, int h);
+void ngb_hw_release(void *base);
+/* counters for the present log: allocs ok/failed, fills done, fills refused (not ours / bad
+ * geometry / submit failed) */
+typedef struct ngb_stats { unsigned aok, afail, fok, fnotours, fgeom, fsubmit; int last_kr, last_step; } ngb_stats;
+extern ngb_stats ngb_st;
+int ngb_hw_fill(void *base, int w, int h, int x0, int y0, int x1, int y1, uint32_t px);
 #endif

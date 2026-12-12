@@ -285,6 +285,7 @@ static void (*p_dispatch_async_f)(void *, void *, void (*)(void *));
 static void *p_main_q;
 static int g_vidlog, g_novidfix;      /* probe word "vidlog": AVPlayerItem status/error for the Motion and Time-Lapse faces */
 static int g_wdlog;       /* probe word "wdlog": log what Carousel's transaction watchdog fires on (F-030) */
+static int g_blitgl;      /* probe word "blitgl": NanoGLES drawables and glClear on the blitter */
 static int g_blitu;       /* probe word "blitu": user-space N31Blit self-test (ng_blit.c) */
 static int g_audiotest;   /* probe word "audiotest": Carousel plays a generated 440 Hz tone (minimal sound test) */
 static void *(*p_malloc)(unsigned long);
@@ -565,7 +566,8 @@ static signed char imp_present(id self, SEL _cmd, unsigned target) {
         g_ln = 0; lb_s("[NGLR] present #"); lb_d((long)d->presents); lb_s(" rb "); lb_d(rb); lb_s(" "); lb_d(w); lb_s("x"); lb_d(h);
         lb_s(" centreRGBA "); lb_x(centre); lb_s(" nonblack/7 "); lb_d((long)nz);
         lb_s(" draws "); lb_d(st.draws); lb_s(" tris "); lb_d(st.triangles); lb_s(" frags "); lb_d(st.fragments);
-        lb_s(" clearpx "); lb_d((long)st.clear_px); lb_s(" rectfr "); lb_d((long)st.rect_frags); lb_s(" simplefr "); lb_d((long)st.simple_frags);
+        lb_s(" clearpx "); lb_d((long)st.clear_px); lb_s(" rectfr "); lb_d((long)st.rect_frags); lb_s(" simplefr "); lb_d((long)st.simple_frags); lb_s(" hwclr "); lb_d((long)st.hw_clear_px);
+        if (g_blitgl) { lb_s(" ngb a"); lb_d(ngb_st.aok); lb_s("/"); lb_d(ngb_st.afail); lb_s(" f"); lb_d(ngb_st.fok); lb_s(" no"); lb_d(ngb_st.fnotours); lb_s(" geo"); lb_d(ngb_st.fgeom); lb_s(" sub"); lb_d(ngb_st.fsubmit); lb_s(" kr"); lb_x((unsigned long)(unsigned)ngb_st.last_kr); lb_s("@"); lb_d(ngb_st.last_step); }
         unsigned long pk; unsigned long hb = ngl_heap_bytes(&pk);
         lb_s(" heapKB "); lb_d((long)(hb >> 10)); lb_s(" peakKB "); lb_d((long)(pk >> 10));
         long vk = 0, rk = rss_kb(&vk); lb_s(" rssKB "); lb_d(rk); lb_s(" vszKB "); lb_d(vk);
@@ -2109,6 +2111,7 @@ static int flag_on(void) {
         }
         g_audiotest = has_sub(b, "audiotest");
         g_blitu = has_sub(b, "blitu");
+        g_blitgl = has_sub(b, "blitgl");
         g_wdlog = has_sub(b, "wdlog");
         g_vidlog = has_sub(b, "vidlog");
         g_novidfix = has_sub(b, "novidfix");
@@ -3776,6 +3779,11 @@ __attribute__((constructor)) static void ng_route_init(void) {
     if (flags & 134217728) install_crownlog();
     if (g_audiotest) install_audiotest();
     if (g_blitu) ngb_selftest(ngl_log_sink);
+    if (g_blitgl) {
+        static const ngl_hw hw = { ngb_hw_alloc, ngb_hw_release, ngb_hw_fill };
+        if (ngb_open()) { ngl_set_hw(&hw); lg("blitgl: drawables and glClear on N31Blit"); }
+        else lg("blitgl: N31Blit not available, CPU only");
+    }
     if (g_wdlog) install_wdlog();
     if ((flags & 1) && !g_novidfix) install_vidfix();
     if (g_vidlog) install_vidlog();

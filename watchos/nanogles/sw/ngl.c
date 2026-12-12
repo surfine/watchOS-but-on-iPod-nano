@@ -460,7 +460,14 @@ typedef struct rbuf {
      * its value here (the buffer is uniform), so 2D content never pays for depth/stencil. */
     int has_depth, has_sten;
     float dpend; uint8_t spend;
+    int hwmem;          /* color came from g_hw->alloc */
 } rbuf;
+static const ngl_hw *g_hw;
+void ngl_set_hw(const ngl_hw *hw) { g_hw = hw; }
+static void rb_free_color(rbuf *r) {
+    if (r->hwmem && g_hw && g_hw->release) g_hw->release(r->color); else free(r->color);
+    r->color = NULL; r->hwmem = 0;
+}
 
 typedef struct buf { uint8_t *data; long size; unsigned usage; int mapped; } buf;
 
@@ -589,7 +596,7 @@ static void free_tex(tex *t) {
     for (int f = 0; f < 6; f++) for (int l = 0; l < MAX_LEVELS; l++) free(t->img[f][l]);
     free(t);
 }
-static void free_rb(rbuf *r) { if (!r) return; free(r->color); free(r->depth); free(r->stencil); free(r); }
+static void free_rb(rbuf *r) { if (!r) return; rb_free_color(r); free(r->depth); free(r->stencil); free(r); }
 static void cs_release(cshader *c) { if (c && --c->refs == 0) { g_pf.shaders_live--; g_pf.shader_bytes_live -= sh_bytes(c->s); ngsl_free(c->s); free(c); } }
 static void free_prg(prg *p) {
     if (!p) return;
@@ -1179,16 +1186,17 @@ void ngl_glBindRenderbuffer(unsigned target, unsigned n) {
     C->rbo = n;
 }
 unsigned ngl_bound_renderbuffer(ngl_ctx *C) { return C->rbo; }
-static int rb_alloc(rbuf *r, unsigned ifmt, int w, int h) {
-    uint8_t *col = NULL, *st = NULL; float *dp = NULL;
+static int rb_alloc(rbuf *r, unsigned ifmt, int w, int h, int drawable) {
+    uint8_t *col = NULL, *st = NULL; float *dp = NULL; int hwmem = 0;
     size_t n = (size_t)w * (size_t)h;
     int color = ifmt == GL_RGBA4 || ifmt == GL_RGB5_A1 || ifmt == GL_RGB565 || ifmt == GL_RGB8_OES || ifmt == GL_RGBA8_OES || ifmt == GL_RGBA || ifmt == GL_BGRA_EXT;
     int depth = ifmt == GL_DEPTH_COMPONENT16 || ifmt == GL_DEPTH_COMPONENT24_OES || ifmt == GL_DEPTH24_STENCIL8_OES;
     int sten = ifmt == GL_STENCIL_INDEX8 || ifmt == GL_DEPTH24_STENCIL8_OES;
     if (!color && !depth && !sten) return -1;
-    if (color && !(col = (uint8_t *)calloc(n ? n : 1, 4))) return 0;
-    free(r->color); free(r->depth); free(r->stencil);
-    r->color = col; r->depth = dp; r->stencil = st; r->ifmt = ifmt; r->w = w; r->h = h;
+    if (color && drawable && g_hw && g_hw->alloc && w > 0 && h > 0 && (col = (uint8_t *)g_hw->alloc(w, h))) hwmem = 1;
+    if (color && !col && !(col = (uint8_t *)calloc(n ? n : 1, 4))) return 0;
+    rb_free_color(r); free(r->depth); free(r->stencil);
+    r->color = col; r->hwmem = hwmem; r->depth = dp; r->stencil = st; r->ifmt = ifmt; r->w = w; r->h = h;
     r->has_depth = depth; r->has_sten = sten; r->dpend = 1.f; r->spend = 0;
     return 1;
 }
@@ -1198,13 +1206,13 @@ void ngl_glRenderbufferStorage(unsigned target, unsigned ifmt, int w, int h) {
     if (w < 0 || h < 0 || w > 4096 || h > 4096) { seterr(C, GL_INVALID_VALUE); return; }
     rbuf *r = rb_obj(C, C->rbo);
     if (!r) { seterr(C, GL_INVALID_OPERATION); return; }
-    int rc = rb_alloc(r, ifmt, w, h);
+    int rc = rb_alloc(r, ifmt, w, h, 0);
     if (rc < 0) seterr(C, GL_INVALID_ENUM); else if (rc == 0) seterr(C, GL_OUT_OF_MEMORY);
 }
 int ngl_rb_storage_drawable(ngl_ctx *C, int w, int h) {
     rbuf *r = rb_obj(C, C->rbo);
     if (!r || w <= 0 || h <= 0 || w > 4096 || h > 4096) return 0;
-    return rb_alloc(r, GL_RGBA8_OES, w, h) == 1;
+    return rb_alloc(r, GL_RGBA8_OES, w, h, 1) == 1;
 }
 const uint8_t *ngl_rb_pixels(ngl_ctx *C, unsigned n, int *w, int *h) {
     rbuf *r = rb_obj(C, n);
@@ -1400,7 +1408,10 @@ void ngl_glClear(unsigned mask) {
     if ((mask & GL_COLOR_BUFFER_BIT) && T.color) {
         C->st.clear_px += (unsigned long long)(x1 - x0) * (unsigned long long)(y1 - y0);
         uint8_t v[4]; for (int k = 0; k < 4; k++) v[k] = f2u8(C->clear_c[k]);
-        for (int y = y0; y < y1; y++) {
+        int all = C->cmask[0] && C->cmask[1] && C->cmask[2] && C->cmask[3];
+        uint32_t px = (uint32_t)v[0] | (uint32_t)v[1] << 8 | (uint32_t)v[2] << 16 | (uint32_t)v[3] << 24;
+        if (all && g_hw && g_hw->fill && T.cw == T.w && T.ch == T.h && g_hw->fill(T.color, T.cw, T.ch, x0, y0, x1, y1, px)) C->st.hw_clear_px += (unsigned long long)(x1 - x0) * (unsigned long long)(y1 - y0);
+        else for (int y = y0; y < y1; y++) {
             uint8_t *p = T.color + ((long)y * T.w + x0) * 4;
             for (int x = x0; x < x1; x++, p += 4) for (int k = 0; k < 4; k++) if (C->cmask[k]) p[k] = v[k];
         }

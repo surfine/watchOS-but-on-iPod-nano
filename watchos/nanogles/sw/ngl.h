@@ -53,8 +53,20 @@ unsigned ngl_bound_renderbuffer(ngl_ctx *c);
  * simple_frags: those of them whose fragment shader has at most NGL_SIMPLE_FS instructions. */
 #define NGL_SIMPLE_FS 6
 typedef struct ngl_stats { unsigned draws, triangles, fragments, shaded, discarded, compiles, compile_fail, links, link_fail;
-                           unsigned long long clear_px, rect_frags, simple_frags; } ngl_stats;
+                           unsigned long long clear_px, rect_frags, simple_frags, hw_clear_px; } ngl_stats;
 ngl_stats ngl_get_stats(ngl_ctx *c);
+
+/* Optional 2D hardware (the nano 7 blitter). alloc gives zero-filled RGBA8 memory for
+ * window-system drawables, or NULL to fall back to the heap; release frees it. fill writes
+ * the 32-bit pixel value px (RGBA bytes in memory) into [x0,x1) x [y0,y1) of a w x h image
+ * at base and returns 1, or returns 0 to leave the job to the CPU (memory it does not own).
+ * Process-wide; set it before creating contexts. NULL removes it. */
+typedef struct ngl_hw {
+    void *(*alloc)(int w, int h);
+    void (*release)(void *base);
+    int (*fill)(void *base, int w, int h, int x0, int y0, int x1, int y1, uint32_t px);
+} ngl_hw;
+void ngl_set_hw(const ngl_hw *hw);
 
 /* Record a GL error in the current context (first error wins, as glGetError
  * reports). Used by the guest for entry points that are not implemented. */

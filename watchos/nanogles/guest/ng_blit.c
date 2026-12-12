@@ -9,6 +9,7 @@ typedef int (*connect_call_t)(unsigned, uint32_t, const uint64_t *, uint32_t, co
 typedef int (*map_memory_t)(unsigned, uint32_t, unsigned, unsigned long *, unsigned long *, uint32_t);
 
 static unsigned g_conn;
+ngb_stats ngb_st;
 static connect_call_t g_call;
 static map_memory_t g_map;
 
@@ -33,15 +34,66 @@ int ngb_open(void)
 
 uint32_t *ngb_alloc(uint32_t w, uint32_t h, uint32_t *handle)
 {
-	if (!ngb_open()) return 0;
+	if (!ngb_open()) { ngb_st.last_step = 1; return 0; }
 	uint64_t in[2] = { w, h }, out[2] = { 0, 0 };
 	uint32_t nout = 2;
-	if (g_call(g_conn, N31_BLIT_SEL_ALLOC, in, 2, 0, 0, out, &nout, 0, 0) != 0 || nout < 2) return 0;
+	int kr = g_call(g_conn, N31_BLIT_SEL_ALLOC, in, 2, 0, 0, out, &nout, 0, 0);
+	if (kr != 0 || nout < 2) { ngb_st.last_kr = kr; ngb_st.last_step = 2; return 0; }
 	unsigned *self_port = (unsigned *)dlsym(RTLD_DEFAULT, "mach_task_self_");
 	unsigned long addr = 0, size = 0;
-	if (g_map(g_conn, (uint32_t)out[0], *self_port, &addr, &size, 1u /* kIOMapAnywhere */) != 0 || !addr) return 0;
+	kr = g_map(g_conn, (uint32_t)out[0], *self_port, &addr, &size, 1u /* kIOMapAnywhere */);
+	if (kr != 0 || !addr) { ngb_st.last_kr = kr; ngb_st.last_step = 3; return 0; }
 	*handle = (uint32_t)out[0];
 	return (uint32_t *)addr;
+}
+
+/* ------------------------------------------------- ngl_hw: drawables and clears */
+
+static struct { void *base; uint32_t handle, w, h; } g_tab[N31_BLIT_MAX_BUFS];
+
+void *ngb_hw_alloc(int w, int h)
+{
+	if (w <= 0 || h <= 0 || w > (int)N31_BLIT_MAX_DIM || h > (int)N31_BLIT_MAX_DIM) return 0;
+	unsigned k = 0;
+	while (k < N31_BLIT_MAX_BUFS && g_tab[k].base) k++;
+	if (k == N31_BLIT_MAX_BUFS) { ngb_st.afail++; return 0; }
+	uint32_t hd = 0;
+	uint32_t *p = ngb_alloc((uint32_t)w, (uint32_t)h, &hd);
+	if (!p) { ngb_st.afail++; return 0; }
+	ngb_st.aok++;
+	g_tab[k].base = p; g_tab[k].handle = hd; g_tab[k].w = (uint32_t)w; g_tab[k].h = (uint32_t)h;
+	return p;
+}
+
+void ngb_hw_release(void *base)
+{
+	for (unsigned k = 0; k < N31_BLIT_MAX_BUFS; k++) {
+		if (g_tab[k].base != base || !base) continue;
+		int (*unmap)(unsigned, uint32_t, unsigned, unsigned long) =
+			(int (*)(unsigned, uint32_t, unsigned, unsigned long))dlsym(RTLD_DEFAULT, "IOConnectUnmapMemory");
+		unsigned *self_port = (unsigned *)dlsym(RTLD_DEFAULT, "mach_task_self_");
+		if (unmap && self_port) unmap(g_conn, g_tab[k].handle, *self_port, (unsigned long)base);
+		uint64_t in = g_tab[k].handle; uint32_t nout = 0;
+		g_call(g_conn, N31_BLIT_SEL_FREE, &in, 1, 0, 0, 0, &nout, 0, 0);
+		g_tab[k].base = 0;
+		return;
+	}
+}
+
+int ngb_hw_fill(void *base, int w, int h, int x0, int y0, int x1, int y1, uint32_t px)
+{
+	for (unsigned k = 0; k < N31_BLIT_MAX_BUFS; k++) {
+		if (g_tab[k].base != base || !base) continue;
+		if ((uint32_t)w != g_tab[k].w || (uint32_t)h != g_tab[k].h || x0 < 0 || y0 < 0 || x1 > w || y1 > h || x0 >= x1 || y0 >= y1)
+			{ ngb_st.fgeom++; return 0; }
+		n31_blit_op op = { N31_BLIT_FILL, 0, 0, 0, g_tab[k].handle, (uint32_t)x0, (uint32_t)y0,
+		                   (uint32_t)(x1 - x0), (uint32_t)(y1 - y0), px };
+		if (ngb_submit(&op, 1) == 1) { ngb_st.fok++; return 1; }
+		ngb_st.fsubmit++;
+		return 0;
+	}
+	ngb_st.fnotours++;
+	return 0;
 }
 
 int ngb_submit(const n31_blit_op *ops, uint32_t n)

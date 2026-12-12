@@ -291,10 +291,11 @@ diff -ruN a/xnu/iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/AppleARMPE.cpp 
 diff -ruN a/xnu/iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/N31BlitService.cpp b/xnu/iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/N31BlitService.cpp
 --- a/xnu/iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/N31BlitService.cpp
 +++ b/xnu/iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/N31BlitService.cpp
-@@ -0,0 +1,199 @@
+@@ -0,0 +1,248 @@
 +/*
 + * N31BlitService.cpp - publishes the 2D blitter (n31_blit_hw.c) to user space.
 + * ABI in n31_blit_abi.h. Published only when the engine answers at boot.
++ * Boot-arg n31_blitpool=N reserves N contiguous 240x432 slabs at boot (see pool_take).
 + */
 +#include <IOKit/IOService.h>
 +#include <IOKit/IOUserClient.h>
@@ -302,6 +303,7 @@ diff -ruN a/xnu/iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/N31BlitService.
 +#include <IOKit/IOLib.h>
 +#include <IOKit/IOLocks.h>
 +#include <string.h>
++#include <pexpert/pexpert.h>
 +#include "n31_blit_hw.h"
 +#include "n31_blit_abi.h"
 +
@@ -311,6 +313,41 @@ diff -ruN a/xnu/iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/N31BlitService.
 +}
 +
 +static IOLock *gBlitLock;   /* one engine: serialize every submit */
++
++/* Boot-time pool (boot-arg n31_blitpool=N, at most 4): N physically contiguous 240x432 slabs
++ * taken while memory is still unfragmented. After boot a 415 KB contiguous allocation
++ * fails (bh3: kIOReturnNoMemory), so drawables come from here first. */
++#define N31_BLIT_POOL_MAX 4u
++#define N31_BLIT_SLAB (240u * 432u * 4u)
++static struct { IOBufferMemoryDescriptor *md; bool inUse; } gPool[N31_BLIT_POOL_MAX];
++static unsigned gPoolN;
++
++static IOBufferMemoryDescriptor *pool_take(uint32_t bytes)
++{
++	if (bytes > N31_BLIT_SLAB) return NULL;
++	IOBufferMemoryDescriptor *md = NULL;
++	IOLockLock(gBlitLock);
++	for (unsigned i = 0; i < gPoolN; i++)
++		if (gPool[i].md && !gPool[i].inUse) { gPool[i].inUse = true; md = gPool[i].md; md->retain(); break; }
++	IOLockUnlock(gBlitLock);
++	return md;
++}
++
++static bool pool_give_back(IOBufferMemoryDescriptor *md)
++{
++	bool mine = false;
++	IOLockLock(gBlitLock);
++	for (unsigned i = 0; i < gPoolN; i++)
++		if (gPool[i].md == md) { gPool[i].inUse = false; mine = true; break; }
++	IOLockUnlock(gBlitLock);
++	if (mine) md->release();   /* the pool keeps its own reference */
++	return mine;
++}
++
++static void buf_drop(IOBufferMemoryDescriptor *md)
++{
++	if (md && !pool_give_back(md)) md->release();
++}
 +
 +class N31Blit : public IOService {
 +	OSDeclareDefaultStructors(N31Blit)
@@ -369,7 +406,7 @@ diff -ruN a/xnu/iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/N31BlitService.
 +void N31BlitUserClient::free(void)
 +{
 +	for (unsigned i = 0; i < N31_BLIT_MAX_BUFS; i++)
-+		if (fBuf[i].md) { fBuf[i].md->release(); fBuf[i].md = NULL; }
++		if (fBuf[i].md) { buf_drop(fBuf[i].md); fBuf[i].md = NULL; }
 +	IOUserClient::free();
 +}
 +
@@ -382,12 +419,13 @@ diff -ruN a/xnu/iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/N31BlitService.
 +	while (slot < N31_BLIT_MAX_BUFS && fBuf[slot].md) slot++;
 +	if (slot == N31_BLIT_MAX_BUFS) return kIOReturnNoResources;
 +	uint32_t bytes = (w * h * 4u + PAGE_SIZE - 1u) & ~(uint32_t)(PAGE_SIZE - 1u);
-+	IOBufferMemoryDescriptor *md = IOBufferMemoryDescriptor::withOptions(
++	IOBufferMemoryDescriptor *md = pool_take(bytes);
++	if (!md) md = IOBufferMemoryDescriptor::withOptions(
 +		kIODirectionInOut | kIOMemoryKernelUserShared | kIOMemoryPhysicallyContiguous, bytes, PAGE_SIZE);
 +	if (!md) return kIOReturnNoMemory;
 +	IOByteCount seg = 0;
 +	IOPhysicalAddress pa = md->getPhysicalSegment(0, &seg);
-+	if (!pa || seg < bytes) { md->release(); return kIOReturnNoMemory; }
++	if (!pa || seg < bytes) { buf_drop(md); return kIOReturnNoMemory; }
 +	bzero(md->getBytesNoCopy(), bytes);
 +	flush_dcache((vm_offset_t)pa, bytes, 1);
 +	fBuf[slot].md = md; fBuf[slot].phys = (uint32_t)pa;
@@ -403,7 +441,7 @@ diff -ruN a/xnu/iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/N31BlitService.
 +	if (a->scalarInputCount != 1) return kIOReturnBadArgument;
 +	uint32_t hd = (uint32_t)a->scalarInput[0];
 +	if (!hd || hd > N31_BLIT_MAX_BUFS || !fBuf[hd - 1].md) return kIOReturnBadArgument;
-+	fBuf[hd - 1].md->release();
++	buf_drop(fBuf[hd - 1].md);
 +	bzero(&fBuf[hd - 1], sizeof(fBuf[0]));
 +	return kIOReturnSuccess;
 +}
@@ -482,6 +520,17 @@ diff -ruN a/xnu/iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/N31BlitService.
 +{
 +	if (!platform || !n31_blit_init()) return;
 +	if (!gBlitLock) gBlitLock = IOLockAlloc();
++	uint32_t want = 0;
++	if (PE_parse_boot_argn("n31_blitpool", &want, sizeof(want)) && want) {
++		if (want > N31_BLIT_POOL_MAX) want = N31_BLIT_POOL_MAX;
++		for (gPoolN = 0; gPoolN < want; gPoolN++) {
++			IOBufferMemoryDescriptor *md = IOBufferMemoryDescriptor::withOptions(
++				kIODirectionInOut | kIOMemoryKernelUserShared | kIOMemoryPhysicallyContiguous, N31_BLIT_SLAB, PAGE_SIZE);
++			if (!md) break;
++			gPool[gPoolN].md = md; gPool[gPoolN].inUse = false;
++		}
++		IOLog("N31Blit: pool %u of %u slabs of %u bytes\n", gPoolN, want, N31_BLIT_SLAB);
++	}
 +	N31Blit *svc = new N31Blit;
 +	if (!svc) return;
 +	if (svc->init() && svc->attach(platform)) {
