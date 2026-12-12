@@ -790,6 +790,7 @@ static void install_eagl_routes(void) {
 
 /* ---------------------------------------------------------------- gate */
 static void ctex_report(int same);
+static void neon_report(int what, int same);
 static int has_sub(const char *h, const char *n) {
     for (; *h; h++) { const char *a = h, *b = n; while (*a && *b && *a == *b) { a++; b++; } if (!*b) return 1; }
     return 0;
@@ -2126,6 +2127,11 @@ static int flag_on(void) {
             ngl_ctex_disable = has_sub(b, "noctex");
             if (has_sub(b, "ctexchk")) { ngl_ctex_check = 2000000000; ngl_ctex_report = ctex_report; }
         }
+        {   /* NEON bilinear sampling (D-032): on by default; "noneon" off, "neonchk" recomputes every call in scalar */
+            extern int ngl_neon_disable, ngl_neon_check; extern void (*ngl_neon_report)(int, int);
+            ngl_neon_disable = has_sub(b, "noneon");
+            if (has_sub(b, "neonchk")) { ngl_neon_check = 2000000000; ngl_neon_report = neon_report; }
+        }
         g_acceltest = has_sub(b, "acceltest");
         g_wdlog = has_sub(b, "wdlog");
         g_vidlog = has_sub(b, "vidlog");
@@ -3037,6 +3043,11 @@ static void aot_report(uint64_t h, int same) {
             for (int i = 15; i >= 0; i--) { char c[2] = { "0123456789abcdef"[(h >> (4 * i)) & 15], 0 }; lb_s(c); } lb_flush(); }
     }
     if (((ok + bad) % 2000) == 0) { g_ln = 0; lb_s("[NGLR] aotcheck same "); lb_d(ok); lb_s(" differ "); lb_d(bad); lb_flush(); }
+}
+static void neon_report(int what, int same) {
+    static unsigned long long ok[2], bad[2];
+    if (same) ok[what]++; else if (bad[what]++ < 8) { g_ln = 0; lb_s(what ? "[NGLR] neonchk varyings MISMATCH #" : "[NGLR] neonchk bilinear MISMATCH #"); lb_d((long)bad[what]); lb_flush(); }
+    if (((ok[what] + bad[what]) % 500000ULL) == 0) { g_ln = 0; lb_s(what ? "[NGLR] neonchk varyings same " : "[NGLR] neonchk bilinear same "); lb_d((long)ok[what]); lb_s(" differ "); lb_d((long)bad[what]); lb_flush(); }
 }
 static void ctex_report(int same) {
     static unsigned long long ok, bad;

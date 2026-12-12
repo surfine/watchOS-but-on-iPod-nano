@@ -1984,7 +1984,7 @@ void ngl_glGetVertexAttribPointerv(unsigned idx, unsigned pname, void **p) {
 /* ------------------------------------------------------------- sampling */
 typedef struct draw_env { ngl_ctx *C; prg *p; tex *units[MAX_UNITS][2]; int complete[MAX_UNITS][2]; } draw_env;
 
-static int wrap_coord(int i, int n, unsigned mode) {
+static inline __attribute__((always_inline)) int wrap_coord(int i, int n, unsigned mode) {
     if (mode == GL_REPEAT) { i %= n; if (i < 0) i += n; return i; }
     if (mode == GL_MIRRORED_REPEAT) {
         int period = 2 * n; int m = i % period; if (m < 0) m += period;
@@ -1996,7 +1996,82 @@ static void texel(const uint8_t *img, int w, int x, int y, float out[4]) {
     const uint8_t *p = img + ((long)y * w + x) * 4;
     out[0] = p[0] * (1.f / 255); out[1] = p[1] * (1.f / 255); out[2] = p[2] * (1.f / 255); out[3] = p[3] * (1.f / 255);
 }
+/* NEON bilinear sampling (D-032): the same float operations in the same order as the scalar
+ * code, the four channels at a time. (Varying interpolation in NEON was measured and dropped:
+ * with the usual 2 + 4 varyings it ran more instructions than the scalar loop.) Advanced SIMD on ARMv7 always flushes denormals to zero and returns the
+ * default NaN, so a call whose inputs could produce a denormal or a NaN takes the scalar path.
+ * ngl_neon_disable (probe word "noneon") forces scalar everywhere; ngl_neon_check > 0
+ * ("neonchk") also runs the scalar code and reports whether the bits match. */
+int ngl_neon_disable;
+int ngl_neon_check;
+void (*ngl_neon_report)(int what, int same);   /* what: 0 bilinear */
+unsigned long ngl_neon_fallback;
+#if defined(__ARM_NEON) && !defined(NGL_NO_NEON)
+#include <arm_neon.h>
+#define NGL_NEON 1
+static inline float32x4_t texel4(const uint8_t *img, int w, int x, int y) {
+    const uint8_t *p = img + ((long)y * w + x) * 4;
+    uint32_t u; memcpy(&u, p, 4);
+    uint32x4_t q = vmovl_u16(vget_low_u16(vmovl_u8(vreinterpret_u8_u32(vdup_n_u32(u)))));
+    return vmulq_n_f32(vcvtq_f32_u32(q), 1.f / 255);   /* exact u8 -> float, then the same multiply */
+}
+/* two horizontally adjacent texels (x, x + 1 in one row): one 8-byte load */
+static inline void texel4x2(const uint8_t *img, int w, int x, int y, float32x4_t *t0, float32x4_t *t1) {
+    uint16x8_t h = vmovl_u8(vld1_u8(img + ((long)y * w + x) * 4));
+    *t0 = vmulq_n_f32(vcvtq_f32_u32(vmovl_u16(vget_low_u16(h))), 1.f / 255);
+    *t1 = vmulq_n_f32(vcvtq_f32_u32(vmovl_u16(vget_high_u16(h))), 1.f / 255);
+}
+#endif
+static void sample_level_c(const tex *t, int face, int lvl, float s, float tt, int linear, float out[4]);
 static void sample_level(const tex *t, int face, int lvl, float s, float tt, int linear, float out[4]) {
+#ifdef NGL_NEON
+    if (linear && !ngl_neon_disable) {
+        const uint8_t *img = t->img[face][lvl];
+        int w = t->w[face][lvl], h = t->h[face][lvl];
+        float u = s * w - 0.5f, v = tt * h - 0.5f;
+        uint32_t ub, vb; memcpy(&ub, &u, 4); memcpy(&vb, &v, 4);
+        if ((ub & 0x7fffffffu) < 0x4e800000u && (vb & 0x7fffffffu) < 0x4e800000u) {   /* |u|, |v| < 2^30; not NaN */
+        /* (int)floorf(u) without the libm call: truncate, then step down for negative fractions.
+         * Exact for |u| < 2^30. */
+        int xi = (int)u, yi = (int)v;
+        int x0 = xi - (u < (float)xi), y0 = yi - (v < (float)yi);
+        float a = u - x0, b = v - y0;
+        /* a, b are 0 or in [1e-12, 1): then 1-a, 1-b >= 2^-24 (the float below 1 is 1-2^-24),
+         * every weight is 0 or >= 1e-24, texels are 0 or >= 1/255, so every product and partial
+         * sum is 0 or normal. a and b are never negative, so their bits order like their values;
+         * NaN and infinity have bits >= 1.0f and fail. */
+        uint32_t ab, bb; memcpy(&ab, &a, 4); memcpy(&bb, &b, 4);
+        if ((ab == 0 || ab - 0x2b8cbcccu < 0x3f800000u - 0x2b8cbcccu) &&
+            (bb == 0 || bb - 0x2b8cbcccu < 0x3f800000u - 0x2b8cbcccu)) {
+            /* wrap_coord(i, n, any mode) is i for 0 <= i < n: inside the texture no wrap is needed */
+            int xa, xb, ya, yb;
+            if ((unsigned)x0 < (unsigned)(w - 1)) { xa = x0; xb = x0 + 1; }
+            else { xa = wrap_coord(x0, w, t->wrap_s); xb = wrap_coord(x0 + 1, w, t->wrap_s); }
+            if ((unsigned)y0 < (unsigned)(h - 1)) { ya = y0; yb = y0 + 1; }
+            else { ya = wrap_coord(y0, h, t->wrap_t); yb = wrap_coord(y0 + 1, h, t->wrap_t); }
+            float w00 = (1 - a) * (1 - b), w10 = a * (1 - b), w01 = (1 - a) * b, w11 = a * b;
+            float32x4_t t00, t10, t01, t11;
+            if (xb == xa + 1) { texel4x2(img, w, xa, ya, &t00, &t10); texel4x2(img, w, xa, yb, &t01, &t11); }
+            else { t00 = texel4(img, w, xa, ya); t10 = texel4(img, w, xb, ya); t01 = texel4(img, w, xa, yb); t11 = texel4(img, w, xb, yb); }
+            float32x4_t r = vmulq_n_f32(t00, w00);
+            r = vaddq_f32(r, vmulq_n_f32(t10, w10));
+            r = vaddq_f32(r, vmulq_n_f32(t01, w01));
+            r = vaddq_f32(r, vmulq_n_f32(t11, w11));
+            vst1q_f32(out, r);
+            if (ngl_neon_check > 0) {
+                float ref[4]; ngl_neon_check--;
+                sample_level_c(t, face, lvl, s, tt, linear, ref);
+                if (ngl_neon_report) ngl_neon_report(0, !memcmp(ref, out, sizeof ref));
+            }
+            return;
+        }
+        }
+        ngl_neon_fallback++;   /* bilinear call the guard sent to the scalar code */
+    }
+#endif
+    sample_level_c(t, face, lvl, s, tt, linear, out);
+}
+static void sample_level_c(const tex *t, int face, int lvl, float s, float tt, int linear, float out[4]) {
     const uint8_t *img = t->img[face][lvl];
     int w = t->w[face][lvl], h = t->h[face][lvl];
     if (!linear) {
