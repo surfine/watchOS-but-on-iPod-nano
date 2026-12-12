@@ -285,6 +285,7 @@ static void (*p_dispatch_async_f)(void *, void *, void (*)(void *));
 static void *p_main_q;
 static int g_vidlog, g_novidfix;      /* probe word "vidlog": AVPlayerItem status/error for the Motion and Time-Lapse faces */
 static int g_wdlog;       /* probe word "wdlog": log what Carousel's transaction watchdog fires on (F-030) */
+static int g_acceltest;   /* probe word "acceltest": ask the accelerometer for 50 ms samples (0032 check) */
 static int g_blitgl;      /* probe word "blitgl": NanoGLES drawables and glClear on the blitter */
 static int g_blitu;       /* probe word "blitu": user-space N31Blit self-test (ng_blit.c) */
 static int g_audiotest;   /* probe word "audiotest": Carousel plays a generated 440 Hz tone (minimal sound test) */
@@ -572,6 +573,10 @@ static signed char imp_present(id self, SEL _cmd, unsigned target) {
         lb_s(" heapKB "); lb_d((long)(hb >> 10)); lb_s(" peakKB "); lb_d((long)(pk >> 10));
         long vk = 0, rk = rss_kb(&vk); lb_s(" rssKB "); lb_d(rk); lb_s(" vszKB "); lb_d(vk);
         lb_s(" main "); lb_d(p_pthread_main_np ? p_pthread_main_np() : -1); lb_flush();
+    }
+    if (d->presents == 120 || (d->presents % 600) == 0) {
+        char rl[200];
+        for (int i = 0; i < 33 && ngl_rect_report(i, rl, sizeof rl); i++) { g_ln = 0; lb_s("[NGLR] rects "); lb_d(i); lb_s(" "); lb_s(rl); lb_flush(); }
     }
 #ifdef NB05_PROF
     if ((d->presents % 240) == 0) nb05_dump("present");
@@ -2112,6 +2117,7 @@ static int flag_on(void) {
         g_audiotest = has_sub(b, "audiotest");
         g_blitu = has_sub(b, "blitu");
         g_blitgl = has_sub(b, "blitgl");
+        g_acceltest = has_sub(b, "acceltest");
         g_wdlog = has_sub(b, "wdlog");
         g_vidlog = has_sub(b, "vidlog");
         g_novidfix = has_sub(b, "novidfix");
@@ -3779,6 +3785,35 @@ __attribute__((constructor)) static void ng_route_init(void) {
     if (flags & 134217728) install_crownlog();
     if (g_audiotest) install_audiotest();
     if (g_blitu) ngb_selftest(ngl_log_sink);
+    if (g_acceltest) {
+        /* The accelerometer service (0xff00/3, IOS7LeoHIDTouch) gets an explicit ReportInterval,
+         * as locationd's step counter would ask through the HID event system. */
+        void *(*matching)(const char *) = (void *(*)(const char *))dlsym(RTLD_DEFAULT, "IOServiceMatching");
+        int (*getsvcs)(unsigned, void *, unsigned *) = (int (*)(unsigned, void *, unsigned *))dlsym(RTLD_DEFAULT, "IOServiceGetMatchingServices");
+        unsigned (*next)(unsigned) = (unsigned (*)(unsigned))dlsym(RTLD_DEFAULT, "IOIteratorNext");
+        void *(*getprop)(unsigned, void *, void *, unsigned) = (void *(*)(unsigned, void *, void *, unsigned))dlsym(RTLD_DEFAULT, "IORegistryEntryCreateCFProperty");
+        int (*setprop)(unsigned, void *, void *) = (int (*)(unsigned, void *, void *))dlsym(RTLD_DEFAULT, "IORegistryEntrySetCFProperty");
+        void *(*mkstr)(void *, const char *, unsigned) = (void *(*)(void *, const char *, unsigned))dlsym(RTLD_DEFAULT, "CFStringCreateWithCString");
+        void *(*mknum)(void *, long, const void *) = (void *(*)(void *, long, const void *))dlsym(RTLD_DEFAULT, "CFNumberCreate");
+        unsigned char (*numval)(void *, long, void *) = (unsigned char (*)(void *, long, void *))dlsym(RTLD_DEFAULT, "CFNumberGetValue");
+        int found = 0, kr = -1;
+        unsigned it = 0;
+        if (matching && getsvcs && next && getprop && setprop && mkstr && mknum && numval &&
+            getsvcs(0, matching("IOHIDEventService"), &it) == 0) {
+            void *kpage = mkstr(0, "PrimaryUsagePage", 0x08000100), *kuse = mkstr(0, "PrimaryUsage", 0x08000100), *kri = mkstr(0, "ReportInterval", 0x08000100);
+            for (unsigned svc; (svc = next(it)) != 0;) {
+                int page = 0, use = 0;
+                void *p = getprop(svc, kpage, 0, 0), *u = getprop(svc, kuse, 0, 0);
+                if (p) numval(p, 9 /* kCFNumberIntType */, &page);
+                if (u) numval(u, 9, &use);
+                if (page == 0xff00 && use == 3) {
+                    int us = 50000; void *n = mknum(0, 9, &us);
+                    kr = setprop(svc, kri, n); found = 1; break;
+                }
+            }
+        }
+        g_ln = 0; lb_s("[NGLR] acceltest: accelerometer service "); lb_s(found ? "found" : "NOT found"); lb_s(", set ReportInterval 50000 us -> kr "); lb_x((unsigned long)(unsigned)kr); lb_flush();
+    }
     if (g_blitgl) {
         static const ngl_hw hw = { ngb_hw_alloc, ngb_hw_release, ngb_hw_fill };
         if (ngb_open()) { ngl_set_hw(&hw); lg("blitgl: drawables and glClear on N31Blit"); }

@@ -1,0 +1,91 @@
+diff -ruN a/xnu/iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/IOS7LeoHIDTouch.cpp b/xnu/iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/IOS7LeoHIDTouch.cpp
+--- a/xnu/iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/IOS7LeoHIDTouch.cpp
++++ b/xnu/iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/IOS7LeoHIDTouch.cpp
+@@ -2,7 +2,10 @@
+ #if defined(BOARD_CONFIG_QSD8250_LEO) || defined(BOARD_CONFIG_S5L8740_N31)
+ /* Real Type2A controller reports through the original iOS7 IOHIDLib queue.
+  * PL050, synthetic contacts, buttons and userland routing helpers are absent. */
++extern "C" void proc_selfname(char *buf, int size);
++static unsigned gN31AccelEnqFail;   /* 0032 diagnostic */
+ #include <IOKit/IOService.h>
++#include <string.h>
+ #include <IOKit/IOUserClient.h>
+ #include <IOKit/IOLib.h>
+ #include <IOKit/IOMemoryDescriptor.h>
+@@ -193,6 +196,7 @@
+  uint8_t lastFingerID;
+  bool accelMode;
+  bool accelExplicitRate;
++ bool accelLocationdRate;   /* 0032: a client asked for a rate, so keep sampling with the screen off */
+  uint32_t accelIntervalUs;
+  uint64_t accelLastNs;
+  int32_t accelLastX, accelLastY, accelLastZ;
+@@ -261,7 +265,7 @@
+  lastUpTimestamp=0;serviceSender=0;
+ #if defined(BOARD_CONFIG_S5L8740_N31)
+  lastContactNs=0;lastContactX=0;lastContactY=0;lastFingerID=0;
+- accelMode=false;accelExplicitRate=false;accelIntervalUs=100000U;accelLastNs=0;accelLastX=0;accelLastY=0;accelLastZ=0;accelEvents=0;
++ accelMode=false;accelExplicitRate=false;accelLocationdRate=false;accelIntervalUs=100000U;accelLastNs=0;accelLastX=0;accelLastY=0;accelLastZ=0;accelEvents=0;
+ #endif
+  initResult=LEO_TOUCH_NOT_READY;
+  return true;
+@@ -479,7 +483,7 @@
+  int disp_on = n31_display_is_on();
+  UInt32 nextMs;
+  if (service && service->accelMode) {
+-  if (!disp_on || !service->opened || service->accelIntervalUs == 0U) nextMs = disp_on ? 200U : 500U;
++  if (!(disp_on || service->accelLocationdRate) || !service->opened || service->accelIntervalUs == 0U) nextMs = disp_on ? 200U : 500U;
+   else {
+    nextMs = service->accelIntervalUs / 1000U;
+    if (nextMs < 20U) nextMs = 20U;
+@@ -553,7 +557,14 @@
+  IOLockLock(lock);
+ #if defined(BOARD_CONFIG_S5L8740_N31)
+  if(accelMode){
+-  if(opened && accelIntervalUs > 0U && n31_display_is_on()){
++  if (!n31_display_is_on()) {
++   /* 0032 diagnostic: one line per 64 screen-off polls, with the state that decides sampling */
++   static unsigned offPolls;
++   if ((++offPolls & 63U) == 1U)
++    IOLog("N31AccelHID: screen-off poll #%u opened=%d interval=%u rate-requested=%d events=%u enq-fail=%u\n",
++          offPolls, (int)opened, (unsigned)accelIntervalUs, (int)accelLocationdRate, accelEvents, gN31AccelEnqFail);
++  }
++  if(opened && accelIntervalUs > 0U && (accelLocationdRate || n31_display_is_on())){
+    uint64_t now = mach_absolute_time();
+    uint64_t intervalNs = (uint64_t)accelIntervalUs * 1000ULL;
+    if(now - accelLastNs >= intervalNs){
+@@ -589,8 +600,12 @@
+       aok = n31_make_ios4_accel_packet(ax, ay, az, now, getRegistryEntryID(), &ap) &&
+             queue->sane() && queue->enqueue(&ap, sizeof(ap));
+      }
++     if(!aok) ++gN31AccelEnqFail;
+      if(aok){
+       ++accelEvents;
++      /* 0032: a running count, so a log can show sampling continuing after "LCD backlight OFF" */
++      if (accelEvents % 1200U == 0U)
++       IOLog("N31AccelHID: %u samples (interval %u us, enqueue failures %u)\n", accelEvents, (unsigned)accelIntervalUs, gN31AccelEnqFail);
+       if(accelEvents <= 4U){
+        IOLog("N31AccelHID: enqueued #%u q16=(%d,%d,%d) interval=%uus\n",
+              accelEvents, (int)ax, (int)ay, (int)az, (unsigned)accelIntervalUs);
+@@ -924,13 +939,20 @@
+    uint32_t us = ri->unsigned32BitValue();
+    IOLockLock(lock);
+    if(accelMode){
++    /* 0032 (D-026): the step counter in locationd (CLOscarEmulator) needs samples while the
++     * screen is off. Its rate request reaches us from backboardd (the HID event system server
++     * runs there), so the caller's name cannot tell who asked: any explicit rate keeps the
++     * accelerometer sampling with the screen off. The name is logged for diagnosis only. */
++    char who[20] = {0};
++    proc_selfname(who, (int)sizeof(who));
++    accelLocationdRate = us != 0U;
+     if(us == 0U){ accelIntervalUs = 0U; accelExplicitRate = false; }
+     else if(us < 20000U){ accelIntervalUs = 20000U; accelExplicitRate = true; }
+     else if(us > 500000U){ accelIntervalUs = 500000U; accelExplicitRate = true; }
+     else { accelIntervalUs = us; accelExplicitRate = true; }
+     setProperty("ReportInterval", (unsigned long long)accelIntervalUs, 32);
+     static unsigned riLogs;
+-    if(riLogs < 8U){ ++riLogs; IOLog("N31AccelHID: ReportInterval=%u -> %u us\n", (unsigned)us, (unsigned)accelIntervalUs); }
++    if(riLogs < 16U){ ++riLogs; IOLog("N31AccelHID: ReportInterval=%u -> %u us from %s (screen-off sampling %s)\n", (unsigned)us, (unsigned)accelIntervalUs, who, accelLocationdRate ? "on" : "off"); }
+    }
+    IOLockUnlock(lock);
+    return kIOReturnSuccess;

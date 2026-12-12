@@ -2221,6 +2221,52 @@ static float i64f(int64_t v) {
     return neg ? -f : f;
 }
 #define SUBPIX 10   /* Apple's GLES2 reports GL_SUBPIXEL_BITS = 10 (measured) */
+/* Rectangle census (ngl_rect_report): which shaders and blend states the screen-aligned
+ * rectangles use, to decide what a 2D-blitter path must cover. Per process, 32 keys
+ * (program hash, or the shader object when unhashed, x blend state). */
+typedef struct rect_key { const ngsl_shader *fs; uint64_t phash; int ncode, tex, blend; unsigned bs, bd;
+                          unsigned long long px; unsigned tris, aligned; int w, h; } rect_key;
+static rect_key g_rk[32]; static int g_nrk; static unsigned long long g_rk_other;
+static void rect_hist_note(rstate *R, const int64_t *X, const int64_t *Y, int64_t area2) {
+    ngl_ctx *C = R->C; const ngsl_shader *FS = R->FS;
+    int tex = 0;
+    for (int i = 0; i < FS->nuniforms; i++) if (FS->uniforms[i].gltype == 0x8B5E || FS->uniforms[i].gltype == 0x8B60) tex = 1;
+    unsigned bs = C->en_blend ? C->blend_src[0] : 0, bd = C->en_blend ? C->blend_dst[0] : 0;
+    int64_t a = area2 < 0 ? -area2 : area2;
+    unsigned long long px = (unsigned long long)(a >> (2 * SUBPIX + 1));   /* triangle area in pixels */
+    int64_t mnx = X[0], mxx = X[0], mny = Y[0], mxy = Y[0];
+    for (int i = 1; i < 3; i++) { if (X[i] < mnx) mnx = X[i]; if (X[i] > mxx) mxx = X[i]; if (Y[i] < mny) mny = Y[i]; if (Y[i] > mxy) mxy = Y[i]; }
+    int al = !((mnx | mxx | mny | mxy) & ((1 << SUBPIX) - 1));
+    rect_key *k = NULL;
+    for (int i = 0; i < g_nrk; i++) if ((FS->phash ? g_rk[i].phash == FS->phash : g_rk[i].fs == FS) && g_rk[i].blend == C->en_blend && g_rk[i].bs == bs && g_rk[i].bd == bd) { k = &g_rk[i]; break; }
+    if (!k && g_nrk < 32) { k = &g_rk[g_nrk++]; k->fs = FS; k->phash = FS->phash; k->ncode = FS->ncode; k->tex = tex; k->blend = C->en_blend; k->bs = bs; k->bd = bd; }
+    if (!k) { g_rk_other += px; return; }
+    k->px += px; k->tris++; k->aligned += (unsigned)al;
+    k->w = (int)((mxx - mnx) >> SUBPIX); k->h = (int)((mxy - mny) >> SUBPIX);
+}
+static int rk_put(char *b, int n, int cap, const char *s) { while (*s && n < cap - 1) b[n++] = *s++; b[n] = 0; return n; }
+static int rk_num(char *b, int n, int cap, unsigned long long v, int base) {
+    char d[24]; int m = 0; do { d[m++] = "0123456789abcdef"[v % (unsigned)base]; v /= (unsigned)base; } while (v && m < 23);
+    while (m && n < cap - 1) b[n++] = d[--m]; b[n] = 0; return n;
+}
+int ngl_rect_report(int i, char *b, int cap) {
+    if (cap < 2) return 0;
+    if (i == 0) {   /* sort by pixels, largest first */
+        for (int a = 1; a < g_nrk; a++) for (int j = a; j > 0 && g_rk[j].px > g_rk[j - 1].px; j--) { rect_key t = g_rk[j]; g_rk[j] = g_rk[j - 1]; g_rk[j - 1] = t; }
+    }
+    if (i >= g_nrk) { if (i == g_nrk && g_rk_other) { int n = rk_put(b, 0, cap, "other px "); rk_num(b, n, cap, g_rk_other, 10); return 1; } return 0; }
+    rect_key *k = &g_rk[i]; int n = 0;
+    n = rk_put(b, n, cap, "px "); n = rk_num(b, n, cap, k->px, 10);
+    n = rk_put(b, n, cap, " tris "); n = rk_num(b, n, cap, k->tris, 10);
+    n = rk_put(b, n, cap, " aligned "); n = rk_num(b, n, cap, k->aligned, 10);
+    n = rk_put(b, n, cap, " fs "); n = rk_num(b, n, cap, k->phash, 16);
+    n = rk_put(b, n, cap, " ncode "); n = rk_num(b, n, cap, (unsigned)k->ncode, 10);
+    n = rk_put(b, n, cap, k->tex ? " tex" : " solid");
+    n = rk_put(b, n, cap, k->blend ? " blend " : " noblend"); if (k->blend) { n = rk_num(b, n, cap, k->bs, 16); n = rk_put(b, n, cap, "/"); n = rk_num(b, n, cap, k->bd, 16); }
+    n = rk_put(b, n, cap, " last "); n = rk_num(b, n, cap, (unsigned)k->w, 10); n = rk_put(b, n, cap, "x"); rk_num(b, n, cap, (unsigned)k->h, 10);
+    return 1;
+}
+
 static void raster_tri(rstate *R, const vout *v0, const vout *v1, const vout *v2) {
     ngl_ctx *C = R->C;
     float x[3], y[3], z[3], iw[3];
@@ -2241,6 +2287,7 @@ static void raster_tri(rstate *R, const vout *v0, const vout *v1, const vout *v2
         int dx = (X[0] != X[1]) + (X[0] != X[2]) + (X[1] != X[2]);
         int dy = (Y[0] != Y[1]) + (Y[0] != Y[2]) + (Y[1] != Y[2]);
         R->rect_tri = dx == 2 && dy == 2 && iw[0] == iw[1] && iw[1] == iw[2];
+        if (R->rect_tri) rect_hist_note(R, X, Y, area2);
     }
     if (!ccw) {
         const vout *t = v[1]; v[1] = v[2]; v[2] = t; float f; int64_t q;
