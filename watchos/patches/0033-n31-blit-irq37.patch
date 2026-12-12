@@ -1,0 +1,131 @@
+diff -ruN a/xnu/iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/N31BlitService.cpp b/xnu/iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/N31BlitService.cpp
+--- a/xnu/iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/N31BlitService.cpp
++++ b/xnu/iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/N31BlitService.cpp
+@@ -3,6 +3,7 @@
+  * ABI in n31_blit_abi.h. Published only when the engine answers at boot.
+  * Boot-arg n31_blitpool=N reserves N contiguous 240x432 slabs at boot (see pool_take).
+  */
++extern "C" int n31_blit_irq_sleep_ok;
+ #include <IOKit/IOService.h>
+ #include <IOKit/IOUserClient.h>
+ #include <IOKit/IOBufferMemoryDescriptor.h>
+@@ -161,6 +162,7 @@
+ 
+ IOReturn N31BlitUserClient::doSubmit(IOExternalMethodArguments *a)
+ {
++	n31_blit_irq_sleep_ok = 1;   /* 0033: submits run in thread context, so waits may sleep on IRQ 37 */
+ 	if (!a->structureInput || a->structureInputSize % sizeof(n31_blit_op) || a->scalarOutputCount < 1)
+ 		return kIOReturnBadArgument;
+ 	uint32_t n = a->structureInputSize / sizeof(n31_blit_op);
+diff -ruN a/xnu/iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/n31_blit_hw.c b/xnu/iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/n31_blit_hw.c
+--- a/xnu/iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/n31_blit_hw.c
++++ b/xnu/iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/n31_blit_hw.c
+@@ -14,6 +14,11 @@
+ extern void flush_dcache(vm_offset_t va, unsigned length, int phys);
+ extern void invalidate_dcache(vm_offset_t va, unsigned length, int phys);
+ extern void delay(int usec);
++extern void n31_vic1_enable_irq(uint32_t bit);
++extern boolean_t ml_at_interrupt_context(void);
++extern boolean_t ml_get_interrupts_enabled(void);
++extern void n31_vic1_disable_irq(uint32_t bit);
++#include <kern/sched_prim.h>
+ 
+ #define N31_BLIT_PHYS     0x39000000u
+ #define N31_BLIT_MAXDIM   1024u
+@@ -37,8 +42,62 @@
+ static int gBlitOk;
+ static uint32_t gBlitCount, gBlitTimeouts;
+ 
++/* 0033: IRQ 37. A blit still running after a short poll puts the caller to sleep until the
++ * frame-done interrupt (VIC1 bit 5) instead of spinning the CPU. Boot-arg n31_blitirq=0 keeps
++ * the pure polling of 0030. Only thread context (the user client, under its IOLock) sleeps;
++ * the boot self-test runs before the user client exists and polls. n31_blitirq=2 (test)
++ * sleeps at once, without the short poll. */
++#define BLIT_POLL_US   40u
++static int gBlitIrq = -1;              /* -1 until the boot-arg is read */
++static volatile uint32_t gBlitIrqCount;
++static uint32_t gBlitSleeps, gBlitIrqWakes, gBlitIrqTimeouts;
++static int gBlitWaitChan;
++int n31_blit_irq_sleep_ok;             /* set by the user client once it serves requests */
++
++void n31_blit_irq_wakeup(void)
++{
++	++gBlitIrqCount;
++	thread_wakeup_prim((event_t)&gBlitWaitChan, FALSE, THREAD_AWAKENED);
++}
++
++static int blit_done(void)
++{
++	return (R(0x00) & (ST_RUN | ST_IDLE)) == ST_IDLE;
++}
++
++static void blit_sleep(void)
++{
++	if (gBlitIrq < 0) {
++		int v = 1;
++		gBlitIrq = PE_parse_boot_argn("n31_blitirq", &v, sizeof v) ? v : 1;
++	}
++	if (!gBlitIrq || !n31_blit_irq_sleep_ok || ml_at_interrupt_context() || !ml_get_interrupts_enabled())
++		return;
++	for (uint32_t us = 0; us < (gBlitIrq == 2 ? 0u : BLIT_POLL_US); us += 2) {
++		if (blit_done()) return;
++		delay(2);
++	}
++	gBlitSleeps++;
++	uint32_t before = gBlitIrqCount;
++	assert_wait_timeout((event_t)&gBlitWaitChan, THREAD_UNINT, 20000u, 1000u);   /* 20 ms */
++	R(0x08) = 1u;                       /* frame done raises IRQ 37 while enabled and pending */
++	n31_vic1_enable_irq(5u);
++	if (blit_done()) {                  /* finished before the IRQ was armed: do not sleep */
++		clear_wait(current_thread(), THREAD_AWAKENED);
++	} else {
++		wait_result_t wr = thread_block(THREAD_CONTINUE_NULL);
++		if (gBlitIrqCount != before) gBlitIrqWakes++;
++		else if (wr == THREAD_TIMED_OUT) gBlitIrqTimeouts++;
++	}
++	n31_vic1_disable_irq(5u);
++	R(0x08) = 0u;
++	if (((gBlitSleeps & 1023u) == 1u))
++		IOLog("N31BLIT: irq37 sleeps %u wakes %u timeouts %u\n", gBlitSleeps, gBlitIrqWakes, gBlitIrqTimeouts);
++}
++
+ static int blit_wait(void)
+ {
++	blit_sleep();
+ 	for (uint32_t us = 0; us < 200000u; us += 2) {
+ 		if ((R(0x00) & (ST_RUN | ST_IDLE)) == ST_IDLE) {
+ 			R(0x0c) = 1u; /* W1C frame done */
+diff -ruN a/xnu/pexpert/arm/pe_s5l8740_n31.c b/xnu/pexpert/arm/pe_s5l8740_n31.c
+--- a/xnu/pexpert/arm/pe_s5l8740_n31.c
++++ b/xnu/pexpert/arm/pe_s5l8740_n31.c
+@@ -1691,6 +1691,14 @@
+             n31_lcd_present((uint32_t)PE_state.video.v_baseAddr);
+         }
+ 
++        if (s1 & (1u << 5)) {   /* 0033: VIC1 bit 5 = IRQ 37, 2D blitter frame done */
++            extern void n31_blit_irq_wakeup(void);
++            REG32(gN31Vic1Base + VIC_INTENCLEAR) = (1u << 5);
++            __asm__ volatile("dsb sy" ::: "memory");
++            (void)REG32(gN31Vic1Base + VIC_ADDRESS);
++            REG32(gN31Vic1Base + VIC_ADDRESS) = 0u;
++            n31_blit_irq_wakeup();
++        }
+         /* Never delay simultaneous VIC1 bit 21 (PowerVR MBX ISP completion IRQ 53)! */
+         if (s1 & (1u << 21)) {
+             extern void n31_mbx_irq_wakeup(void);
+@@ -1719,6 +1727,15 @@
+         REG32(gN31Vic1Base + VIC_ADDRESS) = 0u;
+         n31_mbx_irq_wakeup();
+         s1 &= ~(1u << 21);
++    }
++    if (s1 & (1u << 5)) {   /* 0033: VIC1 bit 5 = IRQ 37, 2D blitter frame done; the waiter acks the engine */
++        extern void n31_blit_irq_wakeup(void);
++        REG32(gN31Vic1Base + VIC_INTENCLEAR) = (1u << 5);
++        __asm__ volatile("dsb sy" ::: "memory");
++        (void)REG32(gN31Vic1Base + VIC_ADDRESS);
++        REG32(gN31Vic1Base + VIC_ADDRESS) = 0u;
++        n31_blit_irq_wakeup();
++        s1 &= ~(1u << 5);
+     }
+     if (s1) {
+         uint32_t irq = 32u + (uint32_t)__builtin_ctz(s1);

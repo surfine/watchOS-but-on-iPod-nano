@@ -29,7 +29,7 @@ ln -sfn ../xnu-obj "$work/k/build/xnu-obj"
 cd "$work/k"
 for p in 0016-n31-bbinj-backboardd-inject 0017-n31-memorystatus-pressure \
          0018-n31-thread-switch-oslock 0019-n31-armv7k-mk-timer-arm 0020-n31-getattrlistbulk 0021-n31-tap-to-wake 0022-n31-user-crash-backtrace 0023-n31-tccd-inject 0024-n31-volume-crown 0025-n31-abort-backtrace \
-         0027-n31-jetsam-app-bands 0028-nb06-pmap-l2-share 0029-n31-copypv-user-fault 0030-n31-blit-driver 0031-n31-blit-userclient 0032-n31-accel-screenoff; do
+         0027-n31-jetsam-app-bands 0028-nb06-pmap-l2-share 0029-n31-copypv-user-fault 0030-n31-blit-driver 0031-n31-blit-userclient 0032-n31-accel-screenoff 0033-n31-blit-irq37 0034-n31-stk-user-fp-bound; do
     patch -p1 --forward --no-backup-if-mismatch < "$repo/watchos/patches/$p.patch" > /dev/null
 done
 # N31_EXTRA_PATCHES: more patch files on top, absolute paths separated by ':', for an A/B kernel;
