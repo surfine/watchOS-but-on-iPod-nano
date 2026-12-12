@@ -2,6 +2,10 @@
 
 English | [正體中文](README.zh-TW.md)
 
+<img src="watchos/screenshots/social-preview.jpg" width="100%" alt="iPod nano running watchOS">
+
+<sub>Product image © Apple. Screens are real captures of watchOS 2.1 and 2.2.2.</sub>
+
 **The thinnest watchOS device: 5.4 mm.**
 
 The 7th-generation iPod nano has a 240×432 touch screen, five buttons and 64 MB of RAM. This project runs Apple's own watchOS on it, with no iPhone to pair. It does not have to be worn on a wrist, either: held in the hand, it is a pocket watch. watchOS 2.1 and two watchOS 1.0 NonUI builds, Apple's internal factory firmware, run on a real nano. watchOS 2.2, 2.2.1 and 2.2.2 run in the [NanoEmu](https://github.com/tenspav/NanoEmu) emulator.

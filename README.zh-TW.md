@@ -2,6 +2,10 @@
 
 [English](README.md) | 正體中文
 
+<img src="watchos/screenshots/social-preview.jpg" width="100%" alt="在 iPod nano 上執行的 watchOS">
+
+<sub>產品圖 © Apple。螢幕內容是 watchOS 2.1 與 2.2.2 的真實截圖。</sub>
+
 **最薄的 watchOS 裝置：5.4 毫米。**
 
 iPod nano 第 7 代有一塊 240×432 的觸控螢幕、五顆實體按鍵和 64 MB 記憶體。本專案讓它跑 Apple 原廠的 watchOS，不需要配對 iPhone。它也不必戴在手腕上：拿在手裡看時間，就是一只懷錶。watchOS 2.1 和兩個 watchOS 1.0 NonUI 版本（Apple 內部的工廠韌體）能在真機上跑；watchOS 2.2、2.2.1 和 2.2.2 能在 [NanoEmu](https://github.com/tenspav/NanoEmu) 模擬器裡跑。
