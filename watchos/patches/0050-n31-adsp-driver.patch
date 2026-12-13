@@ -1,0 +1,506 @@
+diff -ruN orig/xnu/iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/AppleARMPE.cpp p50/xnu/iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/AppleARMPE.cpp
+--- a/xnu/iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/AppleARMPE.cpp	2026-12-13 09:04:38
++++ b/xnu/iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/AppleARMPE.cpp	2026-12-13 09:05:48
+@@ -43,6 +43,7 @@
+ extern "C" void n31_register_mbx(IOService *platform);
+ extern "C" void n31_register_blit(IOService *platform);
+ extern "C" void n31_register_avc(IOService *platform);
++extern "C" void n31_register_adsp(IOService *platform);
+ extern void ios7leo_register_display(IOService *platform);
+ extern void ios7leo_register_hid_touch(IOService *platform);
+ #endif
+@@ -107,6 +108,7 @@
+     n31_register_peripherals(this);
+     n31_register_blit(this);
+     n31_register_avc(this);
++    n31_register_adsp(this);
+     n31_register_storage(this);
+     ios7leo_register_hid_touch(this);
+ #endif
+diff -ruN orig/xnu/iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/N31AdspService.cpp p50/xnu/iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/N31AdspService.cpp
+--- a/xnu/iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/N31AdspService.cpp	1970-01-01 08:00:00
++++ b/xnu/iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/N31AdspService.cpp	2026-12-13 09:05:39
+@@ -0,0 +1,442 @@
++/*
++ * N31AdspService.cpp - S5L8740 ADSP (audio decode co-processor at 0x38500000,
++ * IRQ 18, IRAM mailbox 0x22038000 / 0x2203ff00) kernel driver and IOUserClient.
++ *
++ * Boot-arg n31_adsp=1 publishes the "N31Adsp" service (off by default).
++ * Protocol reference: the project's hardware notes (not in this repository).
++ * Zero Apple firmware binaries are included; optional DSP firmware chunks are
++ * supplied by user space via N31_ADSP_SEL_LOAD_FW after SHA-256 verification.
++ */
++#if defined(BOARD_CONFIG_S5L8740_N31)
++
++#include <IOKit/IOService.h>
++#include <IOKit/IOUserClient.h>
++#include <IOKit/IOBufferMemoryDescriptor.h>
++#include <IOKit/IOLib.h>
++#include <IOKit/IOLocks.h>
++#include <string.h>
++#include <pexpert/pexpert.h>
++#include "n31_adsp_abi.h"
++
++extern "C" {
++extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
++extern void flush_dcache(vm_offset_t va, unsigned length, int phys);
++extern void invalidate_dcache(vm_offset_t va, unsigned length, int phys);
++extern void delay(int usec);
++}
++
++#define N31_ADSP_PHYS       0x38500000u
++#define N31_ADSP_SIZE       0x2000u
++#define N31_ADSP_ID_EXPECT  0x004e7309u
++
++#define N31_IRAM_BASE_PHYS  0x22020000u
++#define N31_IRAM_SIZE       0x20000u    /* 0x22020000..0x2203ffff */
++#define IRAM_OFF_PCM_DESC   0x18000u    /* 0x22038000 */
++#define IRAM_OFF_PCM_DATA   0x18100u    /* 0x22038100 */
++#define IRAM_OFF_MBOX_CMD   0x1ff00u    /* 0x2203ff00 */
++#define IRAM_OFF_MBOX_STAT  0x1ff28u    /* 0x2203ff28 */
++
++#define ADSP_DESC_OFF       0u
++#define ADSP_IN_OFF         64u
++#define ADSP_DMA_BYTES      (ADSP_IN_OFF + N31_ADSP_MAX_IN)
++
++#define AR(off)             (*(volatile uint32_t *)(gAdsp + (off)))
++
++static vm_offset_t gAdsp;
++static vm_offset_t gIram;
++static IOLock *gAdspLock;
++static IOBufferMemoryDescriptor *gDmaMd;
++static uint8_t *gDmaVirt;
++static uint32_t gDmaPhys;
++
++static bool gConfigured;
++static uint32_t gCodecType = N31_ADSP_TYPE_MP3;
++static uint32_t gRateHz = 44100u;
++static uint32_t gChannels = 2u;
++static uint32_t gEmptyStreak;
++static uint64_t gDecodedFrames, gNeedMore, gTimeouts, gRecoveries;
++
++static inline uint16_t iram_r16(uint32_t off)
++{
++    __asm__ volatile("dsb sy" ::: "memory");
++    return *(volatile uint16_t *)(gIram + off);
++}
++
++static inline void iram_w16(uint32_t off, uint16_t v)
++{
++    *(volatile uint16_t *)(gIram + off) = v;
++    __asm__ volatile("dsb sy" ::: "memory");
++}
++
++static uint32_t adsp_region_pack(int pool, uint32_t iram_offset,
++                                 uint32_t dsp_first, uint32_t dsp_last)
++{
++    uint32_t stride = (pool == 1) ? 2u : 4u;
++    uint32_t page = (iram_offset - stride * dsp_first) >> 8;
++    return (1u << 31) | ((uint32_t)(pool & 1) << 30) |
++           ((page & 0x7ffu) << 18) |
++           (((dsp_last >> 7) & 0x1ffu) << 9) |
++           ((dsp_first >> 7) & 0x1ffu);
++}
++
++static void adsp_build_region_map(uint32_t codec_type, uint32_t out[18])
++{
++    bzero(out, 18u * sizeof(uint32_t));
++    out[2]  = adsp_region_pack(0, 0x10000u, 0x0000u, 0x07ffu);
++    out[3]  = adsp_region_pack(0, 0x12000u, 0x0800u, 0x0fffu);
++    out[4]  = adsp_region_pack(0, 0x14000u, 0x1000u, 0x17ffu);
++    out[5]  = adsp_region_pack(0, 0x16000u, 0x1800u, 0x1fffu);
++    if (codec_type == N31_ADSP_TYPE_AAC) {
++        out[10] = adsp_region_pack(1, 0x18000u, 0x0000u, 0x2e6fu);
++        out[11] = adsp_region_pack(0, 0x1dd00u, 0x2e80u, 0x2effu);
++    } else {
++        out[10] = adsp_region_pack(1, 0x18000u, 0x0000u, 0x172du);
++        out[11] = adsp_region_pack(0, 0x1af00u, 0x1780u, 0x187fu);
++    }
++    out[12] = adsp_region_pack(1, 0x1ff00u, 0xfd80u, 0xfdffu);
++}
++
++static uint16_t aac_rate_index(uint32_t hz)
++{
++    static const uint32_t tbl[12] = {
++        96000u, 88200u, 64000u, 48000u, 44100u, 32000u,
++        24000u, 22050u, 16000u, 12000u, 11025u, 8000u
++    };
++    for (uint16_t i = 0; i < 12u; i++) {
++        if (tbl[i] == hz) return i;
++    }
++    return 4u; /* 44100 Hz default per adsp-p0-protocol.md */
++}
++
++static bool adsp_wait_done(uint32_t timeout_us)
++{
++    for (uint32_t us = 0; us < timeout_us; us += 10u) {
++        if (AR(0xa98u) & 4u) {
++            AR(0xc48u) = 4u;
++            return true;
++        }
++        delay(10);
++    }
++    gTimeouts++;
++    return false;
++}
++
++static bool adsp_port4_stop(void)
++{
++    AR(0x110u) = 4u;
++    for (uint32_t us = 0; us < 50000u; us += 10u) {
++        if ((AR(0x114u) & 7u) == 7u) return true;
++        delay(10);
++    }
++    return false;
++}
++
++static IOReturn adsp_configure_locked(uint32_t codec_type, uint32_t rate_hz, uint32_t channels)
++{
++    if (!gAdsp || !gIram) return kIOReturnNotReady;
++
++    (void)adsp_port4_stop();
++    AR(0x110u) = 0x10u;
++    AR(0x110u) = 0x60u;
++
++    /* Drain port 4 FIFO (at most 20 words) */
++    for (unsigned i = 0; i < 20u; i++) {
++        if ((AR(0x160u) & 0xfu) == 0u) break;
++        (void)AR(0x15cu);
++    }
++
++    AR(0x1020u) = 0u;
++    AR(0x1024u) = 0u;
++    AR(0x1024u) = 3u;
++    AR(0x1020u) = 1u;
++    AR(0x104u) = AR(0x104u) | 0xf80u;
++
++    uint32_t rmap[18];
++    adsp_build_region_map(codec_type, rmap);
++    for (unsigned i = 0; i < 18u; i++) {
++        AR(0x938u + i * 4u) = rmap[i];
++    }
++
++    uint32_t old_mask = AR(0xa94u) & 0x07ffffffu;
++    AR(0xa90u) = 0x07ffffffu;
++    AR(0xc48u) = 4u;
++    AR(0x984u) = 0u;
++    bool ok = adsp_wait_done(500000u);
++    AR(0xa8cu) = old_mask;
++    if (!ok) return kIOReturnTimeout;
++
++    /* Write mailbox command */
++    if (codec_type == N31_ADSP_TYPE_AAC) {
++        iram_w16(IRAM_OFF_MBOX_CMD + 0u, 7u);
++        iram_w16(IRAM_OFF_MBOX_CMD + 4u, (uint16_t)(channels ? channels : 2u));
++        iram_w16(IRAM_OFF_MBOX_CMD + 6u, aac_rate_index(rate_hz));
++    } else {
++        iram_w16(IRAM_OFF_MBOX_CMD + 0u, 1u);
++    }
++    AR(0x118u) = 0u;
++
++    gCodecType = codec_type;
++    gRateHz = rate_hz ? rate_hz : 44100u;
++    gChannels = channels ? channels : 2u;
++    gEmptyStreak = 0u;
++    gConfigured = true;
++    return kIOReturnSuccess;
++}
++
++static void adsp_recover_locked(void)
++{
++    gRecoveries++;
++    AR(0xa90u) = 0x07ffffffu;
++    (void)adsp_port4_stop();
++    AR(0xc48u) = 0x7fffu;
++    gConfigured = false;
++    (void)adsp_configure_locked(gCodecType, gRateHz, gChannels);
++}
++
++static IOReturn adsp_decode_locked(const uint8_t *in_data, uint32_t in_len,
++                                   uint8_t *out_pcm, uint32_t out_cap,
++                                   uint32_t *out_bytes, uint32_t *out_status,
++                                   uint32_t *out_ready)
++{
++    *out_bytes = 0u;
++    *out_status = 0u;
++    *out_ready = 0u;
++
++    if (!gAdsp || !gIram || !gDmaVirt) return kIOReturnNotReady;
++    if (!in_data || in_len == 0u || in_len > N31_ADSP_MAX_IN) return kIOReturnBadArgument;
++
++    if (!gConfigured) {
++        IOReturn r = adsp_configure_locked(gCodecType, gRateHz, gChannels);
++        if (r != kIOReturnSuccess) return r;
++    }
++
++    memcpy(gDmaVirt + ADSP_IN_OFF, in_data, in_len);
++    flush_dcache((vm_offset_t)(gDmaPhys + ADSP_IN_OFF), in_len, 1);
++
++    uint32_t desc_pa = gDmaPhys + ADSP_DESC_OFF;
++    uint32_t src_pa  = gDmaPhys + ADSP_IN_OFF;
++    uint32_t *desc = (uint32_t *)(gDmaVirt + ADSP_DESC_OFF);
++    desc[0] = 0u;
++    desc[1] = (in_len << 16) | 0xf80u;
++    desc[2] = src_pa;
++    desc[3] = 0u;
++    desc[4] = desc_pa;
++    desc[5] = desc_pa;
++    flush_dcache((vm_offset_t)desc_pa, 24u, 1);
++
++    AR(0xc48u) = 4u;
++    AR(0x100u) = desc_pa | 1u;
++    AR(0x98cu) = 1u;
++
++    if (!adsp_wait_done(500000u)) {
++        adsp_recover_locked();
++        return kIOReturnTimeout;
++    }
++
++    uint16_t ready = iram_r16(IRAM_OFF_PCM_DESC + 0x0au);
++    uint16_t length_hw = iram_r16(IRAM_OFF_PCM_DESC + 0x0cu);
++    uint16_t mode = iram_r16(IRAM_OFF_PCM_DESC + 0x02u);
++    uint16_t s0 = iram_r16(IRAM_OFF_MBOX_STAT + 0u);
++    uint16_t s1 = iram_r16(IRAM_OFF_MBOX_STAT + 2u);
++
++    *out_ready = ready;
++    *out_status = s1;
++
++    if (ready == 1u && (s0 & 1u) && s1 == 0u) {
++        uint32_t bytes = (uint32_t)length_hw * 2u;
++        if (bytes > out_cap) bytes = out_cap;
++        if (out_pcm && bytes > 0u) {
++            memcpy(out_pcm, (const void *)(gIram + IRAM_OFF_PCM_DATA), bytes);
++        }
++        *out_bytes = bytes;
++        gDecodedFrames++;
++        gEmptyStreak = 0u;
++    } else if (s1 == N31_ADSP_STATUS_MORE) {
++        /* MP3 bit reservoir / priming: preserve codec state */
++        gNeedMore++;
++    } else {
++        gEmptyStreak++;
++    }
++
++    if (ready == 1u) {
++        if (mode == 1u) {
++            iram_w16(IRAM_OFF_PCM_DESC + 0x0au, 0u);
++            iram_w16(IRAM_OFF_PCM_DESC + 0x0eu, 0u);
++        } else {
++            iram_w16(IRAM_OFF_PCM_DESC + 0x0au, 0u);
++        }
++    }
++
++    if (gEmptyStreak >= 7u) {
++        adsp_recover_locked();
++        return kIOReturnIOError;
++    }
++    return kIOReturnSuccess;
++}
++
++class N31Adsp : public IOService {
++    OSDeclareDefaultStructors(N31Adsp)
++public:
++    virtual bool start(IOService *provider) override;
++    virtual IOReturn newUserClient(task_t owningTask, void *securityID, UInt32 type,
++                                   OSDictionary *properties, IOUserClient **handler) override;
++};
++
++class N31AdspUserClient : public IOUserClient {
++    OSDeclareDefaultStructors(N31AdspUserClient)
++    N31Adsp *fOwner;
++public:
++    virtual bool start(IOService *provider) override;
++    virtual IOReturn clientClose(void) override;
++    virtual IOReturn externalMethod(uint32_t selector, IOExternalMethodArguments *args,
++                                    IOExternalMethodDispatch *dispatch, OSObject *target, void *ref) override;
++};
++
++OSDefineMetaClassAndStructors(N31Adsp, IOService)
++OSDefineMetaClassAndStructors(N31AdspUserClient, IOUserClient)
++
++bool N31Adsp::start(IOService *provider)
++{
++    if (!IOService::start(provider)) return false;
++
++    gAdsp = ml_io_map(N31_ADSP_PHYS, N31_ADSP_SIZE);
++    gIram = ml_io_map(N31_IRAM_BASE_PHYS, N31_IRAM_SIZE);
++    if (!gAdsp || !gIram) {
++        IOLog("N31Adsp: ml_io_map failed\n");
++        return false;
++    }
++    uint32_t id = AR(0xc80u);
++    if (id != N31_ADSP_ID_EXPECT) {
++        IOLog("N31Adsp: unexpected ID 0x%08x (want 0x%08x)\n", id, N31_ADSP_ID_EXPECT);
++        return false;
++    }
++
++    uint32_t sz = (ADSP_DMA_BYTES + PAGE_SIZE - 1u) & ~(uint32_t)(PAGE_SIZE - 1u);
++    gDmaMd = IOBufferMemoryDescriptor::withOptions(
++        kIODirectionInOut | kIOMemoryPhysicallyContiguous, sz, PAGE_SIZE);
++    if (!gDmaMd) return false;
++    IOByteCount seg = 0;
++    IOPhysicalAddress pa = gDmaMd->getPhysicalSegment(0, &seg);
++    if (!pa || seg < sz) { gDmaMd->release(); gDmaMd = NULL; return false; }
++    gDmaVirt = (uint8_t *)gDmaMd->getBytesNoCopy();
++    gDmaPhys = (uint32_t)pa;
++    bzero(gDmaVirt, sz);
++    flush_dcache((vm_offset_t)gDmaPhys, sz, 1);
++
++    gAdspLock = IOLockAlloc();
++    if (!gAdspLock) return false;
++
++    setName("N31Adsp");
++    registerService();
++    IOLog("N31Adsp: online id=0x%08x dma_pa=0x%08x\n", id, gDmaPhys);
++    return true;
++}
++
++IOReturn N31Adsp::newUserClient(task_t owningTask, void *securityID, UInt32 type,
++                                OSDictionary *properties, IOUserClient **handler)
++{
++    N31AdspUserClient *uc = new N31AdspUserClient;
++    if (!uc) return kIOReturnNoMemory;
++    if (!uc->initWithTask(owningTask, securityID, type, properties) ||
++        !uc->attach(this) || !uc->start(this)) {
++        uc->release();
++        return kIOReturnError;
++    }
++    *handler = uc;
++    return kIOReturnSuccess;
++}
++
++bool N31AdspUserClient::start(IOService *provider)
++{
++    if (!IOUserClient::start(provider)) return false;
++    fOwner = OSDynamicCast(N31Adsp, provider);
++    return fOwner != NULL;
++}
++
++IOReturn N31AdspUserClient::clientClose(void)
++{
++    fOwner = NULL;
++    terminate();
++    return kIOReturnSuccess;
++}
++
++IOReturn N31AdspUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments *args,
++                                           IOExternalMethodDispatch *, OSObject *, void *)
++{
++    if (!args || !gAdspLock) return kIOReturnBadArgument;
++
++    switch (selector) {
++    case N31_ADSP_SEL_CONFIG: {
++        uint32_t ctype = (args->scalarInputCount >= 1) ? (uint32_t)args->scalarInput[0] : N31_ADSP_TYPE_MP3;
++        uint32_t rate  = (args->scalarInputCount >= 2) ? (uint32_t)args->scalarInput[1] : 44100u;
++        uint32_t ch    = (args->scalarInputCount >= 3) ? (uint32_t)args->scalarInput[2] : 2u;
++        IOLockLock(gAdspLock);
++        IOReturn r = adsp_configure_locked(ctype, rate, ch);
++        IOLockUnlock(gAdspLock);
++        return r;
++    }
++    case N31_ADSP_SEL_DECODE: {
++        if (!args->structureInput || args->structureInputSize == 0u ||
++            args->structureInputSize > N31_ADSP_MAX_IN)
++            return kIOReturnBadArgument;
++        uint32_t out_bytes = 0, st = 0, rdy = 0;
++        IOLockLock(gAdspLock);
++        IOReturn r = adsp_decode_locked((const uint8_t *)args->structureInput,
++                                        args->structureInputSize,
++                                        (uint8_t *)args->structureOutput,
++                                        args->structureOutputSize,
++                                        &out_bytes, &st, &rdy);
++        IOLockUnlock(gAdspLock);
++        if (args->scalarOutputCount >= 1) args->scalarOutput[0] = out_bytes;
++        if (args->scalarOutputCount >= 2) args->scalarOutput[1] = st;
++        if (args->scalarOutputCount >= 3) args->scalarOutput[2] = rdy;
++        return r;
++    }
++    case N31_ADSP_SEL_LOAD_FW: {
++        if (args->scalarInputCount < 1 || !args->structureInput ||
++            args->structureInputSize == 0u || args->structureInputSize > N31_ADSP_FW_CHUNK_MAX)
++            return kIOReturnBadArgument;
++        uint32_t off = (uint32_t)args->scalarInput[0];
++        if (off >= N31_IRAM_SIZE || args->structureInputSize > N31_IRAM_SIZE - off)
++            return kIOReturnBadArgument;
++        IOLockLock(gAdspLock);
++        memcpy((void *)(gIram + off), args->structureInput, args->structureInputSize);
++        __asm__ volatile("dsb sy" ::: "memory");
++        IOLockUnlock(gAdspLock);
++        return kIOReturnSuccess;
++    }
++    case N31_ADSP_SEL_RESET: {
++        IOLockLock(gAdspLock);
++        (void)adsp_port4_stop();
++        gConfigured = false;
++        gEmptyStreak = 0u;
++        IOLockUnlock(gAdspLock);
++        return kIOReturnSuccess;
++    }
++    case N31_ADSP_SEL_STATS: {
++        IOLockLock(gAdspLock);
++        if (args->scalarOutputCount >= 1) args->scalarOutput[0] = gDecodedFrames;
++        if (args->scalarOutputCount >= 2) args->scalarOutput[1] = gNeedMore;
++        if (args->scalarOutputCount >= 3) args->scalarOutput[2] = gTimeouts;
++        if (args->scalarOutputCount >= 4) args->scalarOutput[3] = gRecoveries;
++        IOLockUnlock(gAdspLock);
++        return kIOReturnSuccess;
++    }
++    default:
++        return kIOReturnUnsupported;
++    }
++}
++
++extern "C" void n31_register_adsp(IOService *platform)
++{
++    int on = 0;
++    if (!PE_parse_boot_argn("n31_adsp", &on, sizeof(on)) || !on) return;
++    N31Adsp *svc = new N31Adsp;
++    if (!svc) return;
++    if (!svc->init() || !svc->attach(platform) || !svc->start(platform)) {
++        svc->release();
++        return;
++    }
++}
++
++#endif /* BOARD_CONFIG_S5L8740_N31 */
+diff -ruN orig/xnu/iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/n31_adsp_abi.h p50/xnu/iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/n31_adsp_abi.h
+--- a/xnu/iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/n31_adsp_abi.h	1970-01-01 08:00:00
++++ b/xnu/iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/n31_adsp_abi.h	2026-12-13 09:05:39
+@@ -0,0 +1,29 @@
++/*
++ * n31_adsp_abi.h - user-space interface of the N31Adsp service (S5L8740 ADSP
++ * at 0x38500000, IRQ 18, IRAM mailbox 0x22038000 / 0x2203ff00).
++ *
++ * Shared by the kernel (N31AdspService.cpp) and user-space callers / tests.
++ * Boot-arg: n31_adsp=1 (off by default).
++ */
++#ifndef N31_ADSP_ABI_H
++#define N31_ADSP_ABI_H
++
++#include <stdint.h>
++
++#define N31_ADSP_SEL_CONFIG     0u /* in: {codec_type(2=MP3,0=AAC), rate_hz, channels} */
++#define N31_ADSP_SEL_DECODE     1u /* struct in: compressed frame; struct out: s16le PCM; scalar out: {pcm_bytes, status, ready} */
++#define N31_ADSP_SEL_LOAD_FW    2u /* scalar in: {iram_offset}; struct in: user-provided DSP fw chunk */
++#define N31_ADSP_SEL_RESET      3u /* stop port 4 and reset state */
++#define N31_ADSP_SEL_STATS      4u /* scalar out: {decoded, need_more, timeouts, recoveries} */
++
++#define N31_ADSP_TYPE_AAC       0u
++#define N31_ADSP_TYPE_MP3       2u
++
++#define N31_ADSP_MAX_IN         (16u * 1024u)
++#define N31_ADSP_MAX_OUT        (8u * 1024u) /* up to 2048 stereo s16 samples */
++#define N31_ADSP_FW_CHUNK_MAX   (16u * 1024u)
++
++#define N31_ADSP_STATUS_OK      0u
++#define N31_ADSP_STATUS_MORE    2u /* MP3 bit reservoir / need more input */
++
++#endif /* N31_ADSP_ABI_H */
+diff -ruN orig/xnu/iokit/conf/files.arm p50/xnu/iokit/conf/files.arm
+--- a/xnu/iokit/conf/files.arm	2026-12-13 09:04:38
++++ b/xnu/iokit/conf/files.arm	2026-12-13 09:05:48
+@@ -59,3 +59,4 @@
+ iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/N31Peripherals.cpp optional iokitcpp
+ iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/N31BlitService.cpp optional iokitcpp
+ iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/N31AvcService.cpp optional iokitcpp
++iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/N31AdspService.cpp optional iokitcpp

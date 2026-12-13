@@ -1,49 +1,32 @@
 /*
  * nano7_adsp.c -- the media decode co-processor at 0x38500000 (VIC IRQ 18)
- * of the iPod nano 7G (S5L8747). The MeCCADecode thread hands it compressed
- * frames through an IRAM mailbox and reads PCM back.
+ * of the iPod nano 7G (S5L8747). The MeCCADecode thread (and XNU N31Adsp)
+ * hands it compressed frames through an IRAM mailbox and reads PCM back.
  *
- * RE (Session 27, snap6):
- *   +0xc80  ID, must read 0x004e7309 or the decoder panics (-> power-off)
- *   +0x110  port state command: 4 = stop -> +0x114 & 7 reads 7 (polled by
- *           0x083f404a); 0x10 / 0x20 / 0x40 / 0x60 = run -> reads 0. The
- *           frame feed 0x0814959c / 0x084d47a4 only queues input while it
- *           reads 0 (a stuck 7 = no input at all, only doorbells)
- *   +0x100  input queue head: the descriptor address | 1 (system memory),
+ * Protocol reference: the project's hardware notes (not in this repository)
+ *   +0xc80  ID, must read 0x004e7309
+ *   +0x104  port control (OR 0xf80 during init)
+ *   +0x110/+0x114  port 4 command/state: 4 = stop -> state 7; run -> state 0
+ *   +0x118  port 4 config commit (written 0 after mailbox setup)
+ *   +0x15c/+0x160  port 4 FIFO drain (+0x160[3:0] = count, 0 when empty)
+ *   +0x190/+0x194/+0x198  port 5 command/state/commit (same semantics)
+ *   +0x100  input queue head: descriptor address | 1 or | 2 (memory tag),
  *           24-byte descriptor {next, len << 16 | 0xf80, src, -, out, out}
- *           built by 0x084d4680 at [codec obj + 0x40e8]; src = the frame in
- *           DRAM (0x80000000 alias), one MP3 frame per feed
- *   +0x400  status (bits 1:0), +0x420 16-word command window
- *   +0x938..+0x97c  18 queue descriptors (stored)
+ *   +0x400/+0x404/+0x420..+0x45c  16-word command window
+ *   +0x938..+0x97c  18 packed region map descriptors
  *   +0x984 / +0x988 / +0x99c job parameters, +0x98c = 1 start doorbell
  *   interrupt group 0: +0xa8c set-enable, +0xa90 clear-enable, +0xa94
- *           mask readback, +0xa98 pending (27 bits), +0xc48 ack (W1C);
- *           group 1 at +0xb0c..+0xb18, same layout
- *   pending bit 2 = command / frame done (callers 0x082ad07c, 0x082ad8d8
- *           poll it with the IRQ masked; the ISR 0x0815971d acks it and
- *           posts the decoder event, which has a 500 ms timeout);
- *   bit 12 = data request (ISR re-arms with +0x804 / +0x858) - never raised
- * Mailbox in IRAM: commands 0x2203ff00, status halfwords 0x2203ff28, input
- * 0x22038000, PCM output 0x22038100 (pointer struct 0x08811308).
+ *           mask readback, +0xa98 pending (27 bits), +0xc48 ack (W1C low 15b);
+ *           group 1 at +0xb0c..+0xb18, +0xc50 ack
+ *   Mailbox in IRAM: commands 0x2203ff00 (h[0]=1 MP3, h[0]=7 AAC-LC with
+ *           h[3]=rate_idx 0..11), status 0x2203ff28, PCM descriptor
+ *           0x22038000, PCM output 0x22038100.
  *
- * Result protocol (parser 0x082ad500, after the 500 ms semaphore wait in
- * DecodeFrame 0x082acca0): status halfwords at 0x2203ff28: h0 bit0 = 1 and
- * h1 = 0 = frame decoded (h1 = 2: MP3 needs more input); 7 empty results
- * in a row end playback. PCM descriptor at 0x22038000: h[1] mode (1 =
- * single buffer), h[2] capacity in halfwords, entry 0 ready flag at +0xa,
- * length (halfwords) at +0xc; samples at 0x22038100. Nothing on the ARM
- * side writes the descriptor. Config jobs (+0x984 = 0) only wait for bit 2;
- * each frame is the input descriptor at +0x100 plus the +0x98c = 1
- * doorbell. +0x1000.. is the DRAM controller (periodic writes, stored).
- *
- * Model (host-side decode, HLE): every job write completes after 20 us of
- * guest time and raises pending bit 2. At a +0x98c doorbell the queued
- * frame is read from guest RAM and decoded with minimp3 (minimp3.h, CC0,
- * github.com/lieff/minimp3 @ ea99364f); the PCM goes to 0x22038100 with a
- * success status, or h1 = 2 ("need more input") while the decoder syncs /
- * fills its bit reservoir. Doorbells without input (or MP3 decoding off:
- * NANO7_ADSP_SILENT=1) return one MP3 frame of silence. The decoder is
- * reset on a config job and on a port stop.
+ * Model (host-side decode, HLE):
+ *   - MP3 (h[0]=1 or default): minimp3.h (CC0, github.com/lieff/minimp3)
+ *   - AAC-LC (h[0]=7): host libavcodec AV_CODEC_ID_AAC (raw AU or ADTS)
+ *   Every job write completes after 20 us of guest time and raises pending
+ *   bit 2.
  *
  * SPDX-License-Identifier: GPL-2.0-or-later
  */
@@ -53,6 +36,11 @@
 #include "qemu/timer.h"
 #include "exec/address-spaces.h"
 #include "migration/vmstate.h"
+
+#include <libavcodec/avcodec.h>
+#include <libavutil/channel_layout.h>
+#include <libavutil/frame.h>
+#include <libavutil/samplefmt.h>
 
 #define MINIMP3_IMPLEMENTATION
 #define MINIMP3_ONLY_MP3
@@ -64,12 +52,22 @@
 #define PEND_DONE       (1u << 2)
 #define PEND_MASK       0x07ffffffu
 
+#define MBOX_CMD        0x2203ff00      /* command halfwords */
 #define MBOX_STATUS     0x2203ff28      /* result halfwords */
 #define MBOX_PCM_DESC   0x22038000
 #define MBOX_PCM        0x22038100
-#define FRAME_HALFWORDS (1152 * 2)      /* one MP3 frame, s16 stereo */
+#define FRAME_HALFWORDS (2048 * 2)      /* max frame (MP3 1152*2, AAC 2048*2) */
+#define MP3_HALFWORDS   (1152 * 2)
 #define IN_BUF          16384           /* compressed bytes awaiting decode */
 #define DESC_CTRL_TAG   0xf80
+
+#define ADSP_CODEC_MP3  1u
+#define ADSP_CODEC_AAC  7u
+
+static const unsigned aac_sample_rates[12] = {
+    96000, 88200, 64000, 48000, 44100, 32000,
+    24000, 22050, 16000, 12000, 11025, 8000
+};
 
 typedef struct Nano7AdspState {
     MemoryRegion mr;
@@ -80,8 +78,16 @@ typedef struct Nano7AdspState {
     uint64_t jobs, frames;
     unsigned log_lines;
     uint32_t port_state;        /* +0x114 & 7 */
-    /* host-side MP3 decoder (not migrated: reset on load) */
+    uint32_t port5_state;       /* +0x194 & 7 */
+    uint32_t win_ctrl;          /* +0x400 */
+    /* host-side decoders (not migrated: reset on load) */
+    uint16_t codec_cmd;         /* 1=MP3, 7=AAC */
+    uint16_t aac_rate_idx;      /* 0..11 from MBOX_CMD h[3] */
+    uint16_t aac_channels;      /* 1 or 2 (default 2) */
     mp3dec_t dec;
+    AVCodecContext *aac_ctx;
+    AVPacket *aac_pkt;
+    AVFrame *aac_frame;
     uint8_t in[IN_BUF];
     unsigned in_len;
     bool silent, trace;        /* NANO7_ADSP_SILENT / NANO7_ADSP_TRACE */
@@ -105,6 +111,15 @@ static void adsp_job_done(void *opaque)
     adsp_update(s);
 }
 
+static uint16_t adsp_iram_r16(hwaddr a)
+{
+    uint16_t le = 0;
+
+    address_space_read(&address_space_memory, a, MEMTXATTRS_UNSPECIFIED,
+                       &le, 2);
+    return le16_to_cpu(le);
+}
+
 static void adsp_iram_w16(hwaddr a, uint16_t v)
 {
     uint16_t le = cpu_to_le16(v);
@@ -113,18 +128,99 @@ static void adsp_iram_w16(hwaddr a, uint16_t v)
                         &le, 2);
 }
 
+static void adsp_aac_close(Nano7AdspState *s)
+{
+    if (s->aac_ctx) {
+        avcodec_free_context(&s->aac_ctx);
+    }
+    if (s->aac_pkt) {
+        av_packet_free(&s->aac_pkt);
+    }
+    if (s->aac_frame) {
+        av_frame_free(&s->aac_frame);
+    }
+}
+
+static bool adsp_aac_open(Nano7AdspState *s, unsigned rate_idx, unsigned ch)
+{
+    const AVCodec *codec;
+    uint16_t asc;
+
+    adsp_aac_close(s);
+    if (rate_idx >= ARRAY_SIZE(aac_sample_rates)) {
+        rate_idx = 4; /* 44100 Hz default per adsp-p0-protocol.md */
+    }
+    if (ch != 1 && ch != 2) {
+        ch = 2;
+    }
+    codec = avcodec_find_decoder(AV_CODEC_ID_AAC);
+    if (!codec) {
+        return false;
+    }
+    s->aac_ctx = avcodec_alloc_context3(codec);
+    s->aac_pkt = av_packet_alloc();
+    s->aac_frame = av_frame_alloc();
+    if (!s->aac_ctx || !s->aac_pkt || !s->aac_frame) {
+        adsp_aac_close(s);
+        return false;
+    }
+    /* 2-byte AudioSpecificConfig for AAC-LC (AOT=2):
+     * bits 15:11 = AOT(2), 10:7 = samplingFrequencyIndex, 6:3 = channelConfig */
+    asc = (uint16_t)((2u << 11) | ((rate_idx & 0xfu) << 7) | ((ch & 0xfu) << 3));
+    s->aac_ctx->extradata = av_mallocz(2 + AV_INPUT_BUFFER_PADDING_SIZE);
+    if (!s->aac_ctx->extradata) {
+        adsp_aac_close(s);
+        return false;
+    }
+    s->aac_ctx->extradata[0] = (uint8_t)(asc >> 8);
+    s->aac_ctx->extradata[1] = (uint8_t)(asc & 0xffu);
+    s->aac_ctx->extradata_size = 2;
+    if (avcodec_open2(s->aac_ctx, codec, NULL) < 0) {
+        adsp_aac_close(s);
+        return false;
+    }
+    s->aac_rate_idx = rate_idx;
+    s->aac_channels = ch;
+    return true;
+}
+
 static void adsp_dec_reset(Nano7AdspState *s)
 {
     mp3dec_init(&s->dec);
+    adsp_aac_close(s);
     s->in_len = 0;
+    s->codec_cmd = ADSP_CODEC_MP3;
+    s->rate = 0;
+    s->channels = 0;
+}
+
+static void adsp_latch_mailbox_config(Nano7AdspState *s)
+{
+    uint16_t cmd = adsp_iram_r16(MBOX_CMD);
+
+    if (cmd == ADSP_CODEC_AAC) {
+        uint16_t ridx = adsp_iram_r16(MBOX_CMD + 6); /* h[3] */
+        uint16_t ch = adsp_iram_r16(MBOX_CMD + 4);   /* h[2], 0 -> default 2 */
+        s->codec_cmd = ADSP_CODEC_AAC;
+        adsp_aac_open(s, ridx, ch ? ch : 2);
+        fprintf(stderr, "[nano7-adsp] config AAC-LC rate_idx=%u (%u Hz) ch=%u\n",
+                s->aac_rate_idx,
+                s->aac_rate_idx < 12 ? aac_sample_rates[s->aac_rate_idx] : 0,
+                s->aac_channels);
+    } else {
+        s->codec_cmd = ADSP_CODEC_MP3;
+    }
 }
 
 /* result: n halfwords of PCM at MBOX_PCM (0 with err 2 = need more input) */
 static void adsp_result(Nano7AdspState *s, const int16_t *pcm, unsigned n,
                         uint16_t err)
 {
+    if (n > FRAME_HALFWORDS) {
+        n = FRAME_HALFWORDS;
+    }
     if (n) {
-        uint16_t le[MINIMP3_MAX_SAMPLES_PER_FRAME];
+        uint16_t le[FRAME_HALFWORDS];
         unsigned i;
 
         for (i = 0; i < n; i++) {
@@ -146,7 +242,7 @@ static bool adsp_take_input(Nano7AdspState *s)
 {
     uint32_t head = s->regs[0x100 / 4], w[3], src, len;
 
-    if (!(head & 1)) {
+    if (!(head & 3)) {                          /* accept | 1 or | 2 tag */
         return false;
     }
     s->regs[0x100 / 4] = 0;                     /* consumed */
@@ -168,17 +264,96 @@ static bool adsp_take_input(Nano7AdspState *s)
     return true;
 }
 
+static int16_t float_to_s16(float f)
+{
+    int32_t v = (int32_t)lrintf(f * 32768.0f);
+
+    if (v > 32767) {
+        return 32767;
+    }
+    if (v < -32768) {
+        return -32768;
+    }
+    return (int16_t)v;
+}
+
+static void adsp_frame_aac(Nano7AdspState *s)
+{
+    int16_t pcm[FRAME_HALFWORDS];
+    unsigned out_hw = 0;
+
+    if (!s->aac_ctx && !adsp_aac_open(s, s->aac_rate_idx, s->aac_channels)) {
+        s->starved++;
+        adsp_result(s, NULL, 0, 2);
+        return;
+    }
+    av_packet_unref(s->aac_pkt);
+    s->aac_pkt->data = s->in;
+    s->aac_pkt->size = (int)s->in_len;
+    if (avcodec_send_packet(s->aac_ctx, s->aac_pkt) < 0) {
+        s->in_len = 0;
+        s->starved++;
+        adsp_result(s, NULL, 0, 2);
+        return;
+    }
+    s->in_len = 0;
+    if (avcodec_receive_frame(s->aac_ctx, s->aac_frame) < 0) {
+        s->starved++;
+        adsp_result(s, NULL, 0, 2);
+        return;
+    }
+    int nb = s->aac_frame->nb_samples;
+    int ch = s->aac_frame->ch_layout.nb_channels;
+    if (ch <= 0) {
+        ch = s->aac_channels;
+    }
+    if ((unsigned)(nb * ch) > FRAME_HALFWORDS) {
+        nb = FRAME_HALFWORDS / ch;
+    }
+    if (s->aac_frame->format == AV_SAMPLE_FMT_FLTP) {
+        for (int i = 0; i < nb; i++) {
+            for (int c = 0; c < ch; c++) {
+                const float *plane = (const float *)s->aac_frame->extended_data[c];
+                pcm[out_hw++] = float_to_s16(plane[i]);
+            }
+        }
+    } else if (s->aac_frame->format == AV_SAMPLE_FMT_S16) {
+        memcpy(pcm, s->aac_frame->data[0], (size_t)nb * ch * 2);
+        out_hw = (unsigned)(nb * ch);
+    } else if (s->aac_frame->format == AV_SAMPLE_FMT_S16P) {
+        for (int i = 0; i < nb; i++) {
+            for (int c = 0; c < ch; c++) {
+                const int16_t *plane = (const int16_t *)s->aac_frame->extended_data[c];
+                pcm[out_hw++] = plane[i];
+            }
+        }
+    }
+    if (s->aac_frame->sample_rate != (int)s->rate || ch != (int)s->channels) {
+        s->rate = s->aac_frame->sample_rate;
+        s->channels = ch;
+        fprintf(stderr, "[nano7-adsp] AAC %d Hz, %d ch, %d samples/frame\n",
+                s->aac_frame->sample_rate, ch, nb);
+    }
+    av_frame_unref(s->aac_frame);
+    s->decoded++;
+    adsp_result(s, pcm, out_hw, 0);
+}
+
 /* frame doorbell: decode the queued frame (or return silence) */
 static void adsp_frame(Nano7AdspState *s)
 {
-    static const int16_t zeros[FRAME_HALFWORDS];
+    static const int16_t zeros[MP3_HALFWORDS];
     int16_t pcm[MINIMP3_MAX_SAMPLES_PER_FRAME];
     mp3dec_frame_info_t info;
     int samples;
 
     s->frames++;
     if (!adsp_take_input(s) || s->silent) {
-        adsp_result(s, zeros, FRAME_HALFWORDS, 0);
+        adsp_result(s, zeros, MP3_HALFWORDS, 0);
+        return;
+    }
+    if (s->codec_cmd == ADSP_CODEC_AAC) {
+        adsp_frame_aac(s);
         return;
     }
     samples = mp3dec_decode_frame(&s->dec, s->in, s->in_len, pcm, &info);
@@ -221,6 +396,14 @@ static uint64_t adsp_read(void *opaque, hwaddr off, unsigned size)
         return ADSP_ID;
     case 0x114:
         return s->port_state;
+    case 0x160:
+        return 0;                       /* port 4 FIFO empty */
+    case 0x194:
+        return s->port5_state;
+    case 0x400:
+        return s->win_ctrl;
+    case 0x404:
+        return 0;                       /* window status: no error (bit8=0) */
     case 0xa94:
         return s->mask[0];
     case 0xa98:
@@ -258,13 +441,27 @@ static void adsp_write(void *opaque, hwaddr off, uint64_t value,
         s->mask[1] &= ~v;
         break;
     case 0xc48:
-        s->pending[0] &= ~v;
+        s->pending[0] &= ~(v & 0x7fffu);
         break;
-    case 0x110:                         /* port command: 4 = stop */
+    case 0xc50:
+        s->pending[1] &= ~(v & 0x7fffu);
+        break;
+    case 0x110:                         /* port 4 command: 4 = stop */
         s->port_state = v == 4 ? 7 : 0;
         if (v == 4) {
             adsp_dec_reset(s);
         }
+        break;
+    case 0x118:                         /* port 4 config commit */
+        if (v == 0) {
+            adsp_latch_mailbox_config(s);
+        }
+        break;
+    case 0x190:                         /* port 5 command */
+        s->port5_state = v == 4 ? 7 : 0;
+        break;
+    case 0x400:                         /* command window open/close */
+        s->win_ctrl = v & 3u;
         break;
     case 0x984:                         /* config job: new stream */
         adsp_dec_reset(s);
@@ -295,7 +492,7 @@ static void adsp_summary(void)
         Nano7AdspState *s = adsp_singleton;
 
         fprintf(stderr, "[nano7-adsp] summary: %" PRIu64 " jobs, %" PRIu64
-                " frame doorbells: %" PRIu64 " MP3 frames decoded from %"
+                " frame doorbells: %" PRIu64 " frames decoded from %"
                 PRIu64 " input bytes, %" PRIu64 " need-more-input%s\n",
                 s->jobs, s->frames, s->decoded, s->in_bytes, s->starved,
                 s->silent ? " (NANO7_ADSP_SILENT)" : "");

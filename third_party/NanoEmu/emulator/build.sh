@@ -68,7 +68,10 @@ cp "$HERE/machine/hw/arm/nano7.c" "$HERE/machine/hw/arm/nano7_unimpl.c" \
    "$HERE/machine/hw/arm/nano7_disp.h" "$HERE/machine/hw/arm/nano7_gpio.c" \
    "$HERE/machine/hw/arm/nano7_gpio.h" "$HERE/machine/hw/arm/nano7_i2c.c" \
    "$HERE/machine/hw/arm/nano7_i2c.h" "$HERE/machine/hw/arm/nano7_pmu.c" \
-   "$HERE/machine/hw/arm/nano7_pmu.h" "$HERE/machine/hw/arm/nano7_lcd.c" \
+   "$HERE/machine/hw/arm/nano7_pmu.h" "$HERE/machine/hw/arm/nano7_tristar.c" \
+   "$HERE/machine/hw/arm/nano7_tristar.h" "$HERE/machine/hw/arm/tristar.c" \
+   "$HERE/machine/hw/arm/tristar.h" "$HERE/machine/hw/arm/mikeybus.c" \
+   "$HERE/machine/hw/arm/mikeybus.h" "$HERE/machine/hw/arm/nano7_lcd.c" \
    "$HERE/machine/hw/arm/nano7_lcd.h" "$HERE/machine/hw/arm/nano7_touch.c" \
    "$HERE/machine/hw/arm/nano7_touch.h" "$HERE/machine/hw/arm/nano7_ui.c" \
    "$HERE/machine/hw/arm/nano7_ui.h" "$HERE/machine/hw/arm/nano7_clock.c" \

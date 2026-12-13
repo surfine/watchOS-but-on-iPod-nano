@@ -61,6 +61,7 @@
 #include "nano7_ui.h"
 #include "nano7_i2s.h"
 #include "nano7_pmu.h"
+#include "nano7_tristar.h"
 #include "nano7_fmc.h"
 #include "qapi/error.h"
 #include "qapi/qapi-commands-migration.h"
@@ -1019,6 +1020,10 @@ static void ui_cmd_run(int cmd, int arg)
         nano7_pmu_button(arg, true);
         timer_mod(ui_tap_timer, qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL) + 100);
         break;
+    case NANO7_UI_EARPODS:
+        nano7_tristar_plug(nano7_tristar_plugged() == NANO7_LIGHTNING_EARPODS ?
+                           NANO7_LIGHTNING_NONE : NANO7_LIGHTNING_EARPODS);
+        break;
     default:
         break;
     }
@@ -1067,6 +1072,7 @@ int nano7_ui_state(int cmd)
     case NANO7_UI_PADKEYS: return nano7_btuart_pad_state();
     case NANO7_UI_ROTATE:  return ui->rot;
     case NANO7_UI_MUTE:    return nano7_i2s_muted();
+    case NANO7_UI_EARPODS: return nano7_tristar_plugged() == NANO7_LIGHTNING_EARPODS;
     default:               return 0;
     }
 }

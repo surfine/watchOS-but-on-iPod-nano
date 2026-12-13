@@ -266,6 +266,21 @@ watchos/run/run-emu-ctl.sh demo \
 
 Set `NANO7_AUDIO_OUT=output.wav` to also save the sound as raw 44.1 kHz 16-bit stereo PCM.
 
+### Lightning EarPods in NanoEmu (off by default)
+
+NanoEmu can plug in a pair of virtual Lightning EarPods. When they are plugged in, watchOS sends its sound to them, and their volume buttons change the volume. Unplugging them pauses playback. Choose Lightning EarPods in NanoEmu's menu to plug or unplug them, or start NanoEmu with `NANO7_LIGHTNING=earpods` to begin with them plugged in.
+
+This needs a kernel built with patches 0038, 0050 and 0051 in that order, booted with `n31_adsp=1 n31_lightning=1`:
+
+```sh
+P=$PWD/watchos/patches
+N31_EXTRA_PATCHES="$P/0038-n31-avc-engine.patch:$P/0050-n31-adsp-driver.patch:$P/0051-n31-lightning-earpods.patch" \
+N31_BOOTARGS_EXTRA="n31_adsp=1 n31_lightning=1" N31_KOUT=$PWD/xnu_earpods.bin \
+  bash watchos/rebuild/21-build-kernel-all.sh
+```
+
+The release kernel does not include it. Only mono sound has been checked so far; stereo is not verified.
+
 ### Copy music over USB and sync from Finder
 
 ```sh

@@ -54,6 +54,7 @@
 #include "nano7_gpio.h"
 #include "nano7_i2c.h"
 #include "nano7_pmu.h"
+#include "nano7_tristar.h"
 #include "nano7_power.h"
 #include "nano7_hostpad.h"
 #include "nano7_accel.h"
@@ -943,9 +944,9 @@ static void nano7_init(MachineState *machine)
                                              s->vic_in[NANO7_IRQ_I2C1], "i2c1");
 
         nano7_i2c_add_regfile_slave(i2c0, 0x08);
-        nano7_i2c_add_regfile_slave(i2c1, 0x1a);
         nano7_accel_attach(i2c1);       /* 0x18: LIS3DH accelerometer */
         nano7_pmu_attach(i2c1, s->buttons, s->rtc);
+        nano7_tristar_attach(i2c1);     /* 0x1a: TriStar Lightning ID */
     }
     nano7_power_init();         /* after CLKCON and the PMU */
 

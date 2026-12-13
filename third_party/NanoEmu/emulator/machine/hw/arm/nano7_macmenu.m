@@ -87,6 +87,7 @@ static void n7_import_panel(void);
     case NANO7_UI_FRAME:
     case NANO7_UI_PADKEYS:
     case NANO7_UI_MUTE:
+    case NANO7_UI_EARPODS:
         on = nano7_ui_state(cmd) != 0;
         break;
     case NANO7_UI_ROTATE:
@@ -332,6 +333,8 @@ static void n7_build(NSMenu *bar, int scale)
     [m addItem:[NSMenuItem separatorItem]];
     n7_item(m, @"Volume Up", NANO7_UI_BUTTON, NANO7_BTN_VOLUP, nil, 0);
     n7_item(m, @"Volume Down", NANO7_UI_BUTTON, NANO7_BTN_VOLDOWN, nil, 0);
+    [m addItem:[NSMenuItem separatorItem]];
+    n7_item(m, @"Lightning EarPods", NANO7_UI_EARPODS, 0, nil, 0);
 }
 
 /* fire the harmless items (no reset / load / pause) and log the menus */

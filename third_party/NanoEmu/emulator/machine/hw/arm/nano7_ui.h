@@ -42,6 +42,7 @@ enum {
     NANO7_UI_BUTTON, NANO7_UI_MUTE,
     NANO7_UI_IMPORT,    /* files were added to the import folder: put them
                            on the disk and reload the boot state */
+    NANO7_UI_EARPODS,   /* toggle Lightning EarPods plug / unplug */
 };
 void nano7_ui_command(int cmd, int arg);
 /* current value for a menu check mark (paused, HUD on, zoom, speed,

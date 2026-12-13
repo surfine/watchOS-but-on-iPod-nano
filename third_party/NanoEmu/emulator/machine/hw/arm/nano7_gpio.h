@@ -10,6 +10,7 @@
 #include "exec/memory.h"
 #include "hw/irq.h"
 
+#define NANO7_GPIO_CODEC_IRQ 0x55   /* CS42L81 codec / MikeyBus IRQ, active-low */
 #define NANO7_GPIO_PMU_IRQ  0x56    /* PMU event line, active-low */
 #define NANO7_GPIO_LCD_TE   14      /* panel tearing-effect line */
 #define NANO7_GPIO_TOUCH    0x26    /* touch controller report ready */

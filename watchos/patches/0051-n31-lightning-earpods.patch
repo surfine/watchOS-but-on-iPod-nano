@@ -1,0 +1,1099 @@
+diff -ruN p50/xnu/iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/AppleARMPE.cpp p51/xnu/iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/AppleARMPE.cpp
+--- a/xnu/iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/AppleARMPE.cpp	2026-12-13 09:05:48
++++ b/xnu/iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/AppleARMPE.cpp	2026-12-13 09:07:45
+@@ -44,6 +44,7 @@
+ extern "C" void n31_register_blit(IOService *platform);
+ extern "C" void n31_register_avc(IOService *platform);
+ extern "C" void n31_register_adsp(IOService *platform);
++extern "C" void n31_register_lightning(IOService *platform);
+ extern void ios7leo_register_display(IOService *platform);
+ extern void ios7leo_register_hid_touch(IOService *platform);
+ #endif
+@@ -109,6 +110,7 @@
+     n31_register_blit(this);
+     n31_register_avc(this);
+     n31_register_adsp(this);
++    n31_register_lightning(this);
+     n31_register_storage(this);
+     ios7leo_register_hid_touch(this);
+ #endif
+diff -ruN p50/xnu/iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/N31Lightning.cpp p51/xnu/iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/N31Lightning.cpp
+--- a/xnu/iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/N31Lightning.cpp	1970-01-01 08:00:00
++++ b/xnu/iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/N31Lightning.cpp	2026-12-13 09:14:26
+@@ -0,0 +1,840 @@
++/*
++ * N31Lightning.cpp - iPod nano 7G (S5L8740) Lightning EarPods kernel driver:
++ *   - N31TriStar:  I2C1 0x1a detection, ID 0x74/0x75, lane mux, VBUS exclusion
++ *   - N31MikeyBus: CS42L81 SPI0 0x51E..0x528 FIFO, CRC-16/ARC, ACK, layout
++ *   - N31CS46L05:  EarPods codec bring-up (Stage A & B), volume, inline remote
++ *   - Hotplug state machine + CoreAudio route handoff (boot-arg n31_lightning=1)
++ *
++ * Protocol reference:
++ *   the project's hardware notes (not in this repository)
++ *   the project's hardware notes (not in this repository)
++ *
++ * CS46L05 / MikeyBus sequences and constants reference
++ * nfzerox/nano7-untethered earpods.c (MIT License),
++ * Copyright (c) 2026 nfzerox.
++ * No RetailOS addresses (0x08xxxxxx) and no Apple binary blobs (ep11) are
++ * included in this file; optional 149-byte ep11 data is supplied at runtime
++ * via N31_LN_SEL_LOAD_EP11.
++ */
++#if defined(BOARD_CONFIG_S5L8740_N31)
++
++#include <IOKit/IOService.h>
++#include <IOKit/IOUserClient.h>
++#include <IOKit/IOWorkLoop.h>
++#include <IOKit/IOTimerEventSource.h>
++#include <IOKit/IOLib.h>
++#include <IOKit/IOLocks.h>
++#include <string.h>
++#include <pexpert/pexpert.h>
++#include "n31_lightning_abi.h"
++
++extern "C" {
++extern int  n31_i2c1_write_reg(uint8_t slave7, uint8_t reg, uint8_t val);
++extern int  n31_i2c1_read_regs(uint8_t slave7, uint8_t reg, uint8_t *buf, uint32_t len);
++extern int  n31_pmu_poll_tristar_irq(void);
++extern int  n31_codec_read(uint16_t reg);
++extern int  n31_codec_write(uint16_t reg, uint8_t val);
++extern void n31_audio_lock(void);
++extern void n31_audio_unlock(void);
++extern void n31_mikey_inject_consumer(uint16_t usage, uint32_t down);
++extern void n31_audio_route_lightning(bool active);
++extern void delay(int usec);
++}
++
++#define TS_ADDR             0x1au
++#define TS_REG_LANE_MUX     0x01u
++#define TS_REG_ID_CTRL      0x05u
++#define TS_REG_ID_BUSY      0x0bu
++#define TS_REG_CONDET       0x0cu
++#define TS_REG_IRQ          0x0du
++#define TS_REG_ID_BUF       0x20u
++#define TS_REG_ID_START     0x40u
++#define TS_REG_ID_LEN       0x41u
++
++#define MB_REG_BCAST_CTRL   0x0401u
++#define MB_REG_TX_LATCH     0x051eu
++#define MB_REG_FIFO_STAT    0x051fu
++#define MB_REG_TX_AVAIL     0x0520u
++#define MB_REG_TX_DATA      0x0521u
++#define MB_REG_RX_LATCH     0x0523u
++#define MB_REG_RX_COUNT     0x0524u
++#define MB_REG_RX_DATA      0x0525u
++#define MB_REG_IRQ_STAT     0x0528u
++
++static IOLock *gLnLock;
++static uint32_t gLnState = N31_LN_STATE_IDLE;
++static uint8_t  gMbTxSeq = 0u;
++static uint32_t gAttaches = 0u, gDetaches = 0u, gBtnEvents = 0u;
++static uint8_t  gVolAna = 0x6au, gVolDig = 0x00u;
++static bool     gRouteActive = false;
++static bool     gLayoutSaved = false;
++static uint8_t  gSaved407[0x448u - 0x407u + 1u];
++static uint8_t  gSaved529, gSaved52A, gSaved54F;
++static uint8_t  gEp11Blob[N31_LN_EP11_LEN];
++static bool     gHasEp11Blob = false;
++static uint16_t gHeldBtnUsage = 0u;
++static uint32_t gHeldMs = 0u;
++static uint32_t gRepeatAccumMs = 0u;
++
++/* ---- CRC-16/ARC (reflected 0xA001, init 0, BE wire order) ---- */
++static uint16_t mb_crc16(const uint8_t *p, uint32_t n)
++{
++    uint16_t crc = 0u;
++    for (uint32_t i = 0; i < n; i++) {
++        crc ^= (uint16_t)p[i];
++        for (unsigned b = 0; b < 8u; b++)
++            crc = (uint16_t)((crc >> 1) ^ ((crc & 1u) ? 0xA001u : 0u));
++    }
++    return crc;
++}
++
++/* ---- TriStar helpers (I2C1 0x1a) ---- */
++static int ts_r(uint8_t reg)
++{
++    uint8_t v = 0;
++    return n31_i2c1_read_regs(TS_ADDR, reg, &v, 1u) ? (int)v : -1;
++}
++
++static int ts_w(uint8_t reg, uint8_t val)
++{
++    return n31_i2c1_write_reg(TS_ADDR, reg, val);
++}
++
++static int ts_condet_state(void)
++{
++    int c = ts_r(TS_REG_CONDET);
++    if (c < 0) return -1;
++    return ((c & 0x04) == 0) ? 1 : 0;
++}
++
++static bool ts_condet(void)
++{
++    return ts_condet_state() == 1;
++}
++
++static bool ts_vbus_present(void)
++{
++    int c = ts_r(TS_REG_CONDET);
++    return (c >= 0) && ((c & 0x07) == 3);
++}
++
++static bool ts_orientation_b(void)
++{
++    int c = ts_r(TS_REG_CONDET);
++    return (c >= 0) && ((c & 0x40) != 0);
++}
++
++static bool ts_identify_earpods(uint8_t *out_lane_mux)
++{
++    int busy = ts_r(TS_REG_ID_BUSY);
++    if (busy > 0 && (busy & 1)) {
++        ts_w(TS_REG_ID_LEN, 1u);
++        ts_w(TS_REG_ID_CTRL, 4u);
++    }
++    /* Send Apple ID request 0x74 0x00 0x01, expect 6-byte 0x75 response */
++    ts_w(TS_REG_ID_BUF + 0u, 0x74u);
++    ts_w(TS_REG_ID_BUF + 1u, 0x00u);
++    ts_w(TS_REG_ID_BUF + 2u, 0x01u);
++    ts_w(TS_REG_ID_LEN, 0x0cu);  /* expect 6 bytes (6 << 1) */
++    ts_w(TS_REG_ID_START, 0x05u); /* 2*3 - 1 = 5 */
++
++    bool got = false;
++    for (unsigned i = 0; i < 50u; i++) {
++        int irq = ts_r(TS_REG_IRQ);
++        if (irq >= 0 && (irq & 0x10)) {
++            got = ((irq & 0x20) == 0) && ((irq & 0x08) != 0);
++            break;
++        }
++        delay(2000);
++    }
++    if (!got) return false;
++
++    int lreg = ts_r(TS_REG_ID_LEN);
++    if (lreg < 0) return false;
++    uint8_t n = (uint8_t)((lreg >> 1) & 0x1fu);
++    if (n != 6u) {
++        ts_w(TS_REG_ID_CTRL, 2u); /* re-ID */
++        return false;
++    }
++
++    uint8_t raw[7] = { 0 };
++    if (!n31_i2c1_read_regs(TS_ADDR, (uint8_t)(0x3fu - n), raw, (uint32_t)(n + 1u)))
++        return false;
++    if (raw[n] != 0x75u) return false;
++
++    /* Reversed response: data[0] = raw[n - 1] */
++    uint8_t b0 = raw[n - 1u];
++    if (b0 & 0x20u) return false; /* bit5=1 -> invalid accessory */
++
++    uint8_t idx = (uint8_t)((((b0 >> 3) & 3u) << 2) | (((b0 >> 2) & 1u) << 1) | ((b0 & 3u) ? 1u : 0u));
++    /* idx 2, 3, 6, 10, 14 -> MikeyBus types 1/5/6/7 (lightning-p0-registers.md §1.3) */
++    bool is_mb = (idx == 2u || idx == 3u || idx == 6u || idx == 10u || idx == 14u);
++    if (!is_mb) return false;
++
++    *out_lane_mux = ts_orientation_b() ? 0xb0u : 0x0bu;
++    return true;
++}
++
++/* ---- CS42L81 MikeyBus helpers (SPI0, under n31_audio_lock) ---- */
++static void mb_codec_rmw(uint16_t reg, uint8_t mask, uint8_t val)
++{
++    int old = n31_codec_read(reg);
++    if (old < 0) return;
++    uint8_t nv = (uint8_t)(((uint8_t)old & (uint8_t)~mask) | (val & mask));
++    (void)n31_codec_write(reg, nv);
++}
++
++static void mb_send_ack_locked(uint8_t seq)
++{
++    uint8_t ack[7] = { 0x00u, 0x00u, 0x00u, 0x02u, seq, 0, 0 };
++    uint16_t c = mb_crc16(ack, 5u);
++    ack[5] = (uint8_t)(c >> 8);
++    ack[6] = (uint8_t)(c & 0xffu);
++    for (unsigned i = 0; i < 7u; i++)
++        (void)n31_codec_write(MB_REG_TX_DATA, ack[i]);
++}
++
++static uint32_t mb_rx_level_locked(void)
++{
++    (void)n31_codec_write(MB_REG_RX_LATCH, 1u);
++    int st = n31_codec_read(MB_REG_FIFO_STAT);
++    int cnt = n31_codec_read(MB_REG_RX_COUNT);
++    (void)n31_codec_write(MB_REG_RX_LATCH, 0u);
++    if (st < 0 || cnt < 0 || (st & 0x01)) return 0u;
++    return (uint32_t)cnt + 1u;
++}
++
++struct MbRxMsg {
++    uint8_t sub;
++    uint8_t flags;
++    uint8_t seq;
++    uint8_t len;
++    uint8_t payload[160];
++};
++
++static bool mb_rx_pop_packet_locked(MbRxMsg *out)
++{
++    uint32_t avail = mb_rx_level_locked();
++    if (avail < 8u) return false;
++
++    uint8_t hdr[5];
++    for (unsigned i = 0; i < 5u; i++) {
++        int b = n31_codec_read(MB_REG_RX_DATA);
++        hdr[i] = (b >= 0) ? (uint8_t)b : 0u;
++    }
++    uint8_t plen = hdr[1];
++    uint32_t rest = (uint32_t)plen + 3u; /* payload + 2B CRC + 1B status tail */
++    if (rest > 0x98u || plen > sizeof(out->payload)) return false;
++
++    for (uint32_t i = 0; i < plen; i++) {
++        int b = n31_codec_read(MB_REG_RX_DATA);
++        out->payload[i] = (b >= 0) ? (uint8_t)b : 0u;
++    }
++    (void)n31_codec_read(MB_REG_RX_DATA); /* CRC_H */
++    (void)n31_codec_read(MB_REG_RX_DATA); /* CRC_L */
++    int tail = n31_codec_read(MB_REG_RX_DATA);
++    if (tail < 0 || ((uint8_t)tail & (uint8_t)~0x02u) != 0u) return false;
++
++    if (hdr[3] & 0x80u) gMbTxSeq = 0u; /* accessory resync request */
++
++    out->sub = hdr[2];
++    out->flags = hdr[3];
++    out->seq = hdr[4];
++    out->len = plen;
++    return true;
++}
++
++static void cs46_handle_btn_bits(uint8_t bits)
++{
++    if (bits & 0x02u) { /* Vol+ */
++        gBtnEvents++;
++        gHeldBtnUsage = 0x00e9u;
++        gHeldMs = 0u;
++        gRepeatAccumMs = 0u;
++        n31_mikey_inject_consumer(0x00e9u, 1u);
++        IOLog("N31Lightning: remote Vol+ DOWN\n");
++    }
++    if (bits & 0x01u) { /* Vol- */
++        gBtnEvents++;
++        gHeldBtnUsage = 0x00eau;
++        gHeldMs = 0u;
++        gRepeatAccumMs = 0u;
++        n31_mikey_inject_consumer(0x00eau, 1u);
++        IOLog("N31Lightning: remote Vol- DOWN\n");
++    }
++    if ((bits & 0x10u) && gHeldBtnUsage) { /* Release */
++        gBtnEvents++;
++        n31_mikey_inject_consumer(gHeldBtnUsage, 0u);
++        IOLog("N31Lightning: remote UP (usage=0x%x)\n", (unsigned)gHeldBtnUsage);
++        gHeldBtnUsage = 0u;
++        gHeldMs = 0u;
++        gRepeatAccumMs = 0u;
++    }
++}
++
++/* Send one MikeyBus packet and synchronously wait up to 60 ms for ACK (and optional reply) */
++static bool mb_send_sync(uint8_t sub, const uint8_t *payload, uint8_t plen,
++                         MbRxMsg *reply_out, bool want_reply)
++{
++    uint8_t wire[170];
++    if ((uint32_t)plen + 7u > sizeof(wire)) return false;
++
++    uint8_t seq = gMbTxSeq++;
++    wire[0] = 0x00u;
++    wire[1] = plen;
++    wire[2] = sub;
++    wire[3] = 0x40u;
++    wire[4] = seq;
++    if (plen > 0u) memcpy(wire + 5, payload, plen);
++    uint16_t c = mb_crc16(wire, (uint32_t)plen + 5u);
++    wire[5u + plen] = (uint8_t)(c >> 8);
++    wire[6u + plen] = (uint8_t)(c & 0xffu);
++
++    n31_audio_lock();
++    for (uint32_t i = 0; i < (uint32_t)plen + 7u; i++) {
++        (void)n31_codec_write(MB_REG_TX_DATA, wire[i]);
++    }
++
++    bool got_ack = false;
++    bool got_reply = !want_reply;
++    for (unsigned tries = 0; tries < 30u && (!got_ack || !got_reply); tries++) {
++        MbRxMsg msg;
++        while (mb_rx_pop_packet_locked(&msg)) {
++            uint8_t kind = msg.flags & 0x0fu;
++            if (kind == 2u) {
++                if (msg.seq == seq) got_ack = true;
++            } else if (kind == 0u) {
++                mb_send_ack_locked(msg.seq);
++                if (msg.sub == 0xffu && msg.len >= 4u &&
++                    msg.payload[1] == 0xf0u && msg.payload[2] == 0x10u) {
++                    cs46_handle_btn_bits(msg.payload[3]);
++                } else if (want_reply && !got_reply && reply_out) {
++                    *reply_out = msg;
++                    got_reply = true;
++                }
++            }
++        }
++        if (got_ack && got_reply) break;
++        delay(2000);
++    }
++    n31_audio_unlock();
++    return got_ack && got_reply;
++}
++
++static bool cs46_write(uint8_t ep, uint8_t cmd, const uint8_t *data, uint8_t dlen)
++{
++    uint8_t p[160];
++    if ((uint32_t)dlen + 3u > sizeof(p)) return false;
++    p[0] = (uint8_t)(dlen + 3u);
++    p[1] = cmd;
++    p[2] = ep;
++    if (dlen > 0u) memcpy(p + 3, data, dlen);
++    return mb_send_sync(0xffu, p, (uint8_t)(dlen + 3u), NULL, false);
++}
++
++static bool cs46_write1(uint8_t ep, uint8_t cmd, uint8_t val)
++{
++    return cs46_write(ep, cmd, &val, 1u);
++}
++
++static bool cs46_read(uint8_t ep, uint8_t cmd, MbRxMsg *reply)
++{
++    uint8_t p[3] = { 3u, cmd, ep };
++    return mb_send_sync(0xffu, p, 3u, reply, true);
++}
++
++/* ---- CS46L05 volume formula (lightning-earpods.md §7) ---- */
++static void cs46_calc_volume(uint32_t vol, uint32_t max_vol, uint8_t *ana, uint8_t *dig)
++{
++    if (vol == 0u || max_vol == 0u) {
++        *ana = 0x40u;
++        *dig = 0x19u;
++        return;
++    }
++    uint32_t v = (vol * 75u + max_vol / 2u) / max_vol;
++    if (v < 1u) v = 1u;
++    if (v > 75u) v = 75u;
++    *dig = 0x00u;
++    *ana = (v < 26u) ? (uint8_t)(0x41u + v / 2u) : (uint8_t)((v + 0xb4u) & 0x7fu);
++}
++
++extern "C" void n31_lightning_set_volume(uint32_t vol, uint32_t max_vol)
++{
++    uint8_t ana = 0x40u, dig = 0x19u;
++    cs46_calc_volume(vol, max_vol, &ana, &dig);
++    gVolAna = ana;
++    gVolDig = dig;
++    if (gLnState == N31_LN_STATE_STREAMING && gRouteActive) {
++        uint8_t a2[2] = { ana, ana };
++        uint8_t d2[2] = { dig, dig };
++        (void)cs46_write(0x06u, 0x13u, a2, 2u);
++        (void)cs46_write(0x06u, 0x1bu, d2, 2u);
++    }
++}
++
++/* ---- CS42L81 stereo MikeyBus layout save / program / restore (§5) ---- */
++static void mb_layout_save_and_program(void)
++{
++    n31_audio_lock();
++    if (!gLayoutSaved) {
++        for (uint16_t r = 0x407u; r <= 0x448u; r++) {
++            int v = n31_codec_read(r);
++            gSaved407[r - 0x407u] = (v >= 0) ? (uint8_t)v : 0u;
++        }
++        int v529 = n31_codec_read(0x529u);
++        int v52a = n31_codec_read(0x52au);
++        int v54f = n31_codec_read(0x54fu);
++        gSaved529 = (v529 >= 0) ? (uint8_t)v529 : 0u;
++        gSaved52A = (v52a >= 0) ? (uint8_t)v52a : 0u;
++        gSaved54F = (v54f >= 0) ? (uint8_t)v54f : 0u;
++        gLayoutSaved = true;
++    }
++
++    mb_codec_rmw(0x529u, 0x3fu, 0x2cu); /* ch0 24-bit 48 kHz */
++    mb_codec_rmw(0x52au, 0x3fu, 0x2cu); /* ch1 24-bit 48 kHz */
++    mb_codec_rmw(0x54fu, 0xf0u, 0x00u);
++
++    (void)n31_codec_write(0x401u, 0x10u); /* broadcast prep */
++    (void)n31_codec_write(0x402u, 0x00u);
++    (void)n31_codec_write(0x403u, 0x09u); /* 9 downstream blocks */
++    (void)n31_codec_write(0x404u, 0x02u); /* 2 upstream blocks */
++    (void)n31_codec_write(0x405u, 0x00u);
++    (void)n31_codec_write(0x406u, 0x00u);
++
++    for (uint16_t ch = 0; ch < 10u; ch++) {
++        uint16_t base = (uint16_t)(0x407u + 3u * ch);
++        uint16_t sz = (ch < 2u) ? 480u : 0u;
++        (void)n31_codec_write(base, (uint8_t)ch);
++        (void)n31_codec_write((uint16_t)(base + 1u), (uint8_t)(sz >> 8));
++        (void)n31_codec_write((uint16_t)(base + 2u), (uint8_t)(sz & 0xffu));
++    }
++    (void)n31_codec_write(0x425u, 0xfeu);
++    (void)n31_codec_write(0x426u, 0x00u);
++    (void)n31_codec_write(0x427u, 0xa0u); /* downstream bulk 160B */
++    for (uint16_t i = 0; i < 10u; i++) {
++        uint16_t base = (uint16_t)(0x428u + 3u * i);
++        (void)n31_codec_write(base, (uint8_t)(0x0au + i));
++        (void)n31_codec_write((uint16_t)(base + 1u), 0x00u);
++        (void)n31_codec_write((uint16_t)(base + 2u), 0x00u);
++    }
++    (void)n31_codec_write(0x446u, 0xffu);
++    (void)n31_codec_write(0x447u, 0x00u);
++    (void)n31_codec_write(0x448u, 0xa0u); /* upstream bulk 160B */
++    (void)n31_codec_write(0x401u, 0x12u); /* broadcast commit */
++    n31_audio_unlock();
++}
++
++static void mb_layout_restore(void)
++{
++    if (!gLayoutSaved) return;
++    n31_audio_lock();
++    (void)n31_codec_write(0x401u, 0x10u);
++    for (uint16_t r = 0x407u; r <= 0x448u; r++)
++        (void)n31_codec_write(r, gSaved407[r - 0x407u]);
++    (void)n31_codec_write(0x529u, gSaved529);
++    (void)n31_codec_write(0x52au, gSaved52A);
++    (void)n31_codec_write(0x54fu, gSaved54F);
++    (void)n31_codec_write(0x401u, 0x12u);
++    n31_audio_unlock();
++}
++
++/* ---- CS46L05 bring-up sequence (lightning-earpods.md §6 & §7) ---- */
++static bool cs46_bringup(void)
++{
++    MbRxMsg resp;
++    static const uint8_t cmd_getinfo[2] = { 0x02u, 0x01u };
++    static const uint8_t cmd_setcfg[3]  = { 0x03u, 0x07u, 0x01u };
++    static const uint8_t cmd_setpwr[3]  = { 0x03u, 0x1fu, 0x01u };
++
++    if (!mb_send_sync(0x00u, cmd_getinfo, sizeof(cmd_getinfo), &resp, true))
++        return false;
++    if (resp.len < 6u) return false;
++    uint16_t vid = (uint16_t)(((uint16_t)resp.payload[2] << 8) | resp.payload[3]);
++    uint16_t pid = (uint16_t)(((uint16_t)resp.payload[4] << 8) | resp.payload[5]);
++    if (vid != 0x05acu || pid != 0x00e1u) {
++        IOLog("N31Lightning: unsupported accessory vid=0x%04x pid=0x%04x\n", vid, pid);
++        return false;
++    }
++
++    /* Stage A */
++    if (!mb_send_sync(0x00u, cmd_setcfg, sizeof(cmd_setcfg), NULL, false)) return false;
++    IOSleep(30);
++    if (!mb_send_sync(0x00u, cmd_setpwr, sizeof(cmd_setpwr), NULL, false)) return false;
++    IOSleep(20);
++
++    cs46_write1(0x00u, 0x03u, 0x02u); /* ChipCfg hold */
++    if (cs46_read(0x0cu, 0x01u, &resp) && resp.len >= 5u &&
++        resp.payload[1] == 0x02u && resp.payload[2] == 0x0cu) {
++        uint8_t wk[2] = { (uint8_t)(resp.payload[3] & 0xfdu), resp.payload[4] };
++        cs46_write(0x0cu, 0x03u, wk, 2u);
++    }
++    static const uint8_t ep0e_d[3] = { 0x00u, 0x00u, 0x8cu };
++    cs46_write(0x0eu, 0x71u, ep0e_d, 3u);
++    IOSleep(20);
++    cs46_write1(0x0fu, 0x43u, 0xa6u); /* HsSwCfg CTIA */
++    cs46_write1(0x0fu, 0x07u, 0x00u); /* HsDetCtrl2 */
++    cs46_write1(0x00u, 0x63u, 0xccu); /* 48 kHz */
++    static const uint8_t mix53[2] = { 0x00u, 0x01u };
++    cs46_write1(0x07u, 0x03u, 0x04u);
++    cs46_write1(0x07u, 0x43u, 0xc4u);
++    cs46_write(0x07u, 0x53u, mix53, 2u);
++    cs46_write1(0x06u, 0x03u, 0x38u); /* HpCfg power on */
++
++    mb_layout_save_and_program();
++    gLnState = N31_LN_STATE_CONFIGURED;
++    IOSleep(120);
++
++    /* Stage B */
++    cs46_write1(0x00u, 0x03u, 0x02u);
++    cs46_write1(0x00u, 0x63u, 0xccu);
++    cs46_write1(0x08u, 0x03u, 0x06u);
++    uint8_t biquad[60];
++    bzero(biquad, sizeof(biquad));
++    biquad[0] = 0x40u; biquad[20] = 0x40u; biquad[40] = 0x40u;
++    cs46_write(0x08u, 0x73u, biquad, sizeof(biquad));
++    cs46_write1(0x08u, 0x03u, 0x07u);
++
++    cs46_write1(0x07u, 0x03u, 0x04u);
++    cs46_write1(0x07u, 0x17u, 0x00u);
++    cs46_write1(0x07u, 0x1fu, 0x00u);
++    cs46_write1(0x07u, 0x43u, 0xc4u);
++    cs46_write(0x07u, 0x53u, mix53, 2u);
++
++    if (gHasEp11Blob) {
++        cs46_write(0x11u, 0x07u, gEp11Blob, N31_LN_EP11_LEN);
++    }
++    static const uint8_t ep11_seq[4][5] = {
++        { 0x00u, 0x00u, 0x0cu, 0x01u, 0xcau },
++        { 0x0cu, 0x00u, 0x01u, 0x01u, 0x00u },
++        { 0x30u, 0x00u, 0x08u, 0x01u, 0x30u },
++        { 0x00u, 0x00u, 0x0cu, 0x01u, 0x00u },
++    };
++    for (unsigned i = 0; i < 4u; i++)
++        cs46_write(0x11u, 0x73u, ep11_seq[i], 5u);
++    if (gHasEp11Blob) {
++        cs46_write(0x11u, 0x03u, gEp11Blob, N31_LN_EP11_LEN);
++    }
++
++    cs46_write1(0x06u, 0x03u, 0x38u);
++    cs46_write1(0x06u, 0x07u, 0x00u);
++    cs46_write1(0x00u, 0x27u, 0xa1u);
++
++    /* Initial volume */
++    uint8_t a2[2] = { gVolAna, gVolAna };
++    uint8_t d2[2] = { gVolDig, gVolDig };
++    cs46_write(0x06u, 0x13u, a2, 2u);
++    cs46_write(0x06u, 0x1bu, d2, 2u);
++
++    /* Release ChipCfg hold -> StartAudio */
++    cs46_write1(0x00u, 0x03u, 0x00u);
++
++    /* Inline remote button init (§7) */
++    cs46_write1(0x10u, 0x0bu, 0x20u);
++    (void)cs46_read(0x10u, 0xe1u, &resp);
++    IOSleep(8);
++    cs46_write1(0x10u, 0x0bu, 0xe0u);
++    cs46_write1(0x0fu, 0x43u, 0xa6u);
++    cs46_write1(0x0fu, 0x07u, 0x00u);
++    cs46_write1(0x10u, 0x13u, 0x3cu);
++    cs46_write1(0x10u, 0x17u, 0x8fu);
++    cs46_write1(0x10u, 0x0fu, 0x5fu);
++    IOSleep(35);
++    cs46_write1(0x10u, 0x03u, 0xc1u);
++    cs46_write1(0x10u, 0x03u, 0xe1u);
++    IOSleep(15);
++    (void)cs46_read(0x10u, 0xf1u, &resp);
++    IOSleep(8);
++    (void)cs46_read(0x10u, 0xf5u, &resp);
++    IOSleep(8);
++    (void)cs46_read(0x0fu, 0xf1u, &resp);
++    IOSleep(8);
++    cs46_write1(0x10u, 0xfbu, 0x60u);
++    cs46_write1(0x10u, 0xffu, 0xdcu);
++
++    return true;
++}
++
++static void lightning_detach_locked(void)
++{
++    if (gLnState == N31_LN_STATE_IDLE) return;
++    ts_w(TS_REG_LANE_MUX, 0x00u);
++    gMbTxSeq = 0u; /* Critical: reset TX seq on detach (§4) */
++    if (gHeldBtnUsage) {
++        n31_mikey_inject_consumer(gHeldBtnUsage, 0u);
++        gHeldBtnUsage = 0u;
++    }
++    if (gRouteActive) {
++        gRouteActive = false;
++        n31_audio_route_lightning(false);
++    }
++    mb_layout_restore();
++    gLnState = N31_LN_STATE_IDLE;
++    gDetaches++;
++    IOLog("N31Lightning: detached (detaches=%u, tx_seq reset to 0)\n", gDetaches);
++}
++
++static void lightning_try_attach_locked(void)
++{
++    if (!ts_condet()) {
++        lightning_detach_locked();
++        return;
++    }
++    if (ts_vbus_present()) {
++        if (gLnState != N31_LN_STATE_VBUS) {
++            IOLog("N31Lightning: VBUS present, skipping EarPods flow\n");
++            gLnState = N31_LN_STATE_VBUS;
++        }
++        return;
++    }
++    gLnState = N31_LN_STATE_DETECTED;
++    uint8_t lane_mux = 0x0bu;
++    gLnState = N31_LN_STATE_ID;
++    if (!ts_identify_earpods(&lane_mux)) {
++        ts_w(TS_REG_LANE_MUX, 0x00u);
++        gLnState = N31_LN_STATE_IDLE;
++        return;
++    }
++
++    /* Reset TX seq before opening MikeyBus link (§4 & §8) */
++    gMbTxSeq = 0u;
++    ts_w(TS_REG_LANE_MUX, lane_mux);
++    gLnState = N31_LN_STATE_LINK_UP;
++
++    if (!cs46_bringup()) {
++        lightning_detach_locked();
++        return;
++    }
++
++    gLnState = N31_LN_STATE_STREAMING;
++    gAttaches++;
++    gRouteActive = true;
++    n31_audio_route_lightning(true);
++    IOLog("N31Lightning: EarPods STREAMING (attaches=%u lane=0x%02x tx_seq=%u)\n",
++          gAttaches, (unsigned)lane_mux, (unsigned)gMbTxSeq);
++}
++
++/* ---- IOService + IOUserClient ---- */
++class N31Lightning : public IOService {
++    OSDeclareDefaultStructors(N31Lightning)
++    IOWorkLoop *fLoop;
++    IOTimerEventSource *fTimer;
++    uint32_t fBootMs;
++    bool fColdChecked;
++    static void tickCb(OSObject *owner, IOTimerEventSource *src);
++    void onTick(void);
++public:
++    virtual bool start(IOService *provider) override;
++    virtual void free(void) override;
++    virtual IOReturn newUserClient(task_t owningTask, void *securityID, UInt32 type,
++                                   OSDictionary *properties, IOUserClient **handler) override;
++};
++
++class N31LightningUserClient : public IOUserClient {
++    OSDeclareDefaultStructors(N31LightningUserClient)
++    N31Lightning *fOwner;
++public:
++    virtual bool start(IOService *provider) override;
++    virtual IOReturn clientClose(void) override;
++    virtual IOReturn externalMethod(uint32_t selector, IOExternalMethodArguments *args,
++                                    IOExternalMethodDispatch *dispatch, OSObject *target, void *ref) override;
++};
++
++OSDefineMetaClassAndStructors(N31Lightning, IOService)
++OSDefineMetaClassAndStructors(N31LightningUserClient, IOUserClient)
++
++void N31Lightning::tickCb(OSObject *owner, IOTimerEventSource *src)
++{
++    N31Lightning *self = OSDynamicCast(N31Lightning, owner);
++    if (self) self->onTick();
++    if (src) src->setTimeoutMS(40); /* 40 ms poll matches §7 remote polling cadence */
++}
++
++void N31Lightning::onTick(void)
++{
++    if (!gLnLock) return;
++    IOLockLock(gLnLock);
++
++    /* Cold-boot check after 600 ms (§8) */
++    if (!fColdChecked) {
++        fBootMs += 40u;
++        if (fBootMs >= 600u) {
++            fColdChecked = true;
++            if (gLnState == N31_LN_STATE_IDLE && ts_condet()) {
++                IOLog("N31Lightning: cold-boot accessory detected\n");
++                lightning_try_attach_locked();
++            }
++        }
++    }
++
++    /* Check PMU reg 4 bit 2 (TriStar IRQ) or direct plug state change */
++    if (n31_pmu_poll_tristar_irq()) {
++        int ts_irq = ts_r(TS_REG_IRQ);
++        if (ts_irq >= 0 && (ts_irq & 0x01)) {
++            if (ts_condet()) {
++                if (gLnState == N31_LN_STATE_IDLE) {
++                    lightning_try_attach_locked();
++                } else if (ts_vbus_present() && gLnState != N31_LN_STATE_VBUS) {
++                    lightning_detach_locked();
++                    gLnState = N31_LN_STATE_VBUS;
++                }
++            } else {
++                lightning_detach_locked();
++            }
++        }
++    } else if (gLnState == N31_LN_STATE_STREAMING && ts_condet_state() == 0) {
++        lightning_detach_locked();
++    } else if (gLnState == N31_LN_STATE_VBUS && !ts_vbus_present()) {
++        gLnState = N31_LN_STATE_IDLE;
++        if (ts_condet()) lightning_try_attach_locked();
++    }
++
++    /* While streaming: drain any unsolicited 0xF0 notifications & poll ep10 0x3C */
++    if (gLnState == N31_LN_STATE_STREAMING) {
++        n31_audio_lock();
++        MbRxMsg msg;
++        while (mb_rx_pop_packet_locked(&msg)) {
++            if ((msg.flags & 0x0fu) == 0u) {
++                mb_send_ack_locked(msg.seq);
++                if (msg.sub == 0xffu && msg.len >= 4u &&
++                    msg.payload[1] == 0xf0u && msg.payload[2] == 0x10u) {
++                    cs46_handle_btn_bits(msg.payload[3]);
++                }
++            }
++        }
++        n31_audio_unlock();
++
++        /* Long-press repeat (500 ms start, 140 ms interval, 6 s cap) */
++        if (gHeldBtnUsage) {
++            gHeldMs += 40u;
++            if (gHeldMs >= 500u && gHeldMs <= 6000u) {
++                gRepeatAccumMs += 40u;
++                if (gRepeatAccumMs >= 140u) {
++                    gRepeatAccumMs -= 140u;
++                    n31_mikey_inject_consumer(gHeldBtnUsage, 1u);
++                }
++            }
++        }
++    }
++
++    IOLockUnlock(gLnLock);
++}
++
++bool N31Lightning::start(IOService *provider)
++{
++    if (!IOService::start(provider)) return false;
++    gLnLock = IOLockAlloc();
++    if (!gLnLock) return false;
++
++    fBootMs = 0u;
++    fColdChecked = false;
++    fLoop = IOWorkLoop::workLoop();
++    fTimer = IOTimerEventSource::timerEventSource(this, tickCb);
++    if (!fLoop || !fTimer || fLoop->addEventSource(fTimer) != kIOReturnSuccess)
++        return false;
++
++    setName("N31Lightning");
++    registerService();
++    fTimer->setTimeoutMS(40);
++    IOLog("N31Lightning: driver started (TriStar I2C1 0x1a + MikeyBus CS46L05)\n");
++    return true;
++}
++
++void N31Lightning::free(void)
++{
++    if (fTimer) fTimer->cancelTimeout();
++    if (fLoop && fTimer) fLoop->removeEventSource(fTimer);
++    if (fTimer) fTimer->release();
++    if (fLoop) fLoop->release();
++    IOService::free();
++}
++
++IOReturn N31Lightning::newUserClient(task_t owningTask, void *securityID, UInt32 type,
++                                     OSDictionary *properties, IOUserClient **handler)
++{
++    N31LightningUserClient *uc = new N31LightningUserClient;
++    if (!uc) return kIOReturnNoMemory;
++    if (!uc->initWithTask(owningTask, securityID, type, properties) ||
++        !uc->attach(this) || !uc->start(this)) {
++        uc->release();
++        return kIOReturnError;
++    }
++    *handler = uc;
++    return kIOReturnSuccess;
++}
++
++bool N31LightningUserClient::start(IOService *provider)
++{
++    if (!IOUserClient::start(provider)) return false;
++    fOwner = OSDynamicCast(N31Lightning, provider);
++    return fOwner != NULL;
++}
++
++IOReturn N31LightningUserClient::clientClose(void)
++{
++    fOwner = NULL;
++    terminate();
++    return kIOReturnSuccess;
++}
++
++IOReturn N31LightningUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments *args,
++                                                IOExternalMethodDispatch *, OSObject *, void *)
++{
++    if (!args || !gLnLock) return kIOReturnBadArgument;
++
++    switch (selector) {
++    case N31_LN_SEL_GET_STATE:
++        IOLockLock(gLnLock);
++        if (args->scalarOutputCount >= 1) args->scalarOutput[0] = gLnState;
++        if (args->scalarOutputCount >= 2) args->scalarOutput[1] = gMbTxSeq;
++        if (args->scalarOutputCount >= 3) args->scalarOutput[2] = gAttaches;
++        if (args->scalarOutputCount >= 4) args->scalarOutput[3] = gDetaches;
++        if (args->scalarOutputCount >= 5) args->scalarOutput[4] = gBtnEvents;
++        if (args->scalarOutputCount >= 6) args->scalarOutput[5] = gVolAna;
++        if (args->scalarOutputCount >= 7) args->scalarOutput[6] = gVolDig;
++        if (args->scalarOutputCount >= 8) args->scalarOutput[7] = gRouteActive ? 1u : 0u;
++        IOLockUnlock(gLnLock);
++        return kIOReturnSuccess;
++
++    case N31_LN_SEL_LOAD_EP11:
++        if (!args->structureInput || args->structureInputSize != N31_LN_EP11_LEN)
++            return kIOReturnBadArgument;
++        IOLockLock(gLnLock);
++        memcpy(gEp11Blob, args->structureInput, N31_LN_EP11_LEN);
++        gHasEp11Blob = true;
++        IOLockUnlock(gLnLock);
++        return kIOReturnSuccess;
++
++    case N31_LN_SEL_SET_VOL: {
++        if (args->scalarInputCount < 2) return kIOReturnBadArgument;
++        uint32_t vol = (uint32_t)args->scalarInput[0];
++        uint32_t maxv = (uint32_t)args->scalarInput[1];
++        IOLockLock(gLnLock);
++        n31_lightning_set_volume(vol, maxv);
++        uint8_t a = gVolAna, d = gVolDig;
++        IOLockUnlock(gLnLock);
++        if (args->scalarOutputCount >= 1) args->scalarOutput[0] = a;
++        if (args->scalarOutputCount >= 2) args->scalarOutput[1] = d;
++        return kIOReturnSuccess;
++    }
++
++    case N31_LN_SEL_FORCE_POLL:
++        return kIOReturnSuccess;
++
++    default:
++        return kIOReturnUnsupported;
++    }
++}
++
++extern "C" void n31_register_lightning(IOService *platform)
++{
++    int on = 0;
++    if (!PE_parse_boot_argn("n31_lightning", &on, sizeof(on)) || !on) return;
++    N31Lightning *svc = new N31Lightning;
++    if (!svc) return;
++    if (!svc->init() || !svc->attach(platform) || !svc->start(platform)) {
++        svc->release();
++        return;
++    }
++}
++
++#endif /* BOARD_CONFIG_S5L8740_N31 */
+diff -ruN p50/xnu/iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/N31PMU.cpp p51/xnu/iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/N31PMU.cpp
+--- a/xnu/iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/N31PMU.cpp	2026-12-13 09:04:38
++++ b/xnu/iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/N31PMU.cpp	2026-12-13 09:07:45
+@@ -628,6 +628,35 @@
+     IOLockUnlock(gPmuLock);
+ }
+ 
++extern "C" int n31_i2c1_write_reg(uint8_t slave7, uint8_t reg, uint8_t val)
++{
++    if (!gPmuReady || !gPmuLock || !gI2c1Regs) return 0;
++    IOLockLock(gPmuLock);
++    int ok = i2c1_write_reg(slave7, reg, val);
++    IOLockUnlock(gPmuLock);
++    return ok;
++}
++
++extern "C" int n31_i2c1_read_regs(uint8_t slave7, uint8_t reg, uint8_t *buf, uint32_t len)
++{
++    if (!gPmuReady || !gPmuLock || !gI2c1Regs || !buf || len == 0u) return 0;
++    IOLockLock(gPmuLock);
++    int ok = i2c1_read_regs(slave7, reg, buf, len);
++    IOLockUnlock(gPmuLock);
++    return ok;
++}
++
++extern "C" int n31_pmu_poll_tristar_irq(void)
++{
++    if (!gPmuReady || !gPmuLock || !gI2c1Regs) return 0;
++    IOLockLock(gPmuLock);
++    int r4 = pmu_read_reg(4);
++    int hit = (r4 >= 0 && ((uint8_t)r4 & 0x04u)) ? 1 : 0;
++    if (hit) (void)pmu_write_reg(4, 0x04u);
++    IOLockUnlock(gPmuLock);
++    return hit;
++}
++
+ extern "C" int n31_pmu_poll_button(uint16_t *usage_page, uint16_t *usage, uint32_t *down)
+ {
+     if (!gPmuReady || !gPmuLock || !usage_page || !usage || !down)
+diff -ruN p50/xnu/iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/N31Peripherals.cpp p51/xnu/iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/N31Peripherals.cpp
+--- a/xnu/iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/N31Peripherals.cpp	2026-12-13 09:04:38
++++ b/xnu/iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/N31Peripherals.cpp	2026-12-13 09:08:46
+@@ -38,6 +38,7 @@
+ extern int  n31_ueth_set_link(uint64_t cookie, int up);
+ extern int  n31_ueth_is_enabled(uint64_t cookie);
+ extern void n31_ueth_destroy(uint64_t cookie);
++extern void n31_lightning_set_volume(uint32_t vol, uint32_t max_vol);
+ }
+ 
+ #define N31_SPI0_PHYS    0x3c300000u
+@@ -170,6 +171,16 @@
+     return spi0_xfer(tx, rx, 5u, 10000u) ? 0 : -1;
+ }
+ 
++extern "C" void n31_audio_lock(void)
++{
++    if (gAudioLock) IOLockLock(gAudioLock);
++}
++
++extern "C" void n31_audio_unlock(void)
++{
++    if (gAudioLock) IOLockUnlock(gAudioLock);
++}
++
+ /* Map headphone attenuation (dB <= 0) to the 7-bit codec gain register code:
+  * 0x40 = mute, 0x4e..0x7f & 0x00 = -50..0 dB (1 dB/step),
+  * 0x41..0x4d = -76..-52 dB (2 dB/step); bit 7 stays clear. */
+@@ -447,6 +458,11 @@
+     gMikeyTail = next;
+ }
+ 
++extern "C" void n31_mikey_inject_consumer(uint16_t usage, uint32_t down)
++{
++    mikey_push(usage, down);
++}
++
+ extern "C" int n31_mikey_poll_button(uint16_t *page, uint16_t *usage, uint32_t *down)
+ {
+     if (gMikeyHead == gMikeyTail && gCodecOnline && gGpio && gAudioLock) {
+@@ -995,15 +1011,16 @@
+             if (s0) s0->release(); if (s1) s1->release(); if (sels) sels->release();
+             ctrls->setObject(c); c->release();
+         }
+-        /* Output Data Source ('head' = Headphones, 'line' = Line Out) */
++        /* Output Data Source ('head' = Headphones, 'line' = Line Out, 'lnhd' = Lightning EarPods) */
+         OSDictionary *cDOut = make_ctrl_dict(40u, 0x736c6374u /* 'slct' */,
+                                              0x64737263u /* 'dsrc' */, 0x6f757470u, 0u,
+                                              0x68656164u /* 'head' */, false, "Output Source");
+         if (cDOut) {
+-            OSArray *sels = OSArray::withCapacity(2);
++            OSArray *sels = OSArray::withCapacity(3);
+             OSDictionary *s0 = OSDictionary::withCapacity(2);
+             OSDictionary *s1 = OSDictionary::withCapacity(2);
+-            if (sels && s0 && s1) {
++            OSDictionary *s2 = OSDictionary::withCapacity(2);
++            if (sels && s0 && s1 && s2) {
+                 OSNumber *v0 = OSNumber::withNumber((unsigned long long)0x68656164u, 32);
+                 OSString *n0 = OSString::withCString("Headphones");
+                 if (v0) { s0->setObject("value", v0); v0->release(); }
+@@ -1012,12 +1029,18 @@
+                 OSString *n1 = OSString::withCString("Line Out");
+                 if (v1) { s1->setObject("value", v1); v1->release(); }
+                 if (n1) { s1->setObject("name", n1); n1->release(); }
++                OSNumber *v2 = OSNumber::withNumber((unsigned long long)0x6c6e6864u, 32);
++                OSString *n2 = OSString::withCString("Lightning EarPods");
++                if (v2) { s2->setObject("value", v2); v2->release(); }
++                if (n2) { s2->setObject("name", n2); n2->release(); }
+                 sels->setObject(s0);
+                 sels->setObject(s1);
++                sels->setObject(s2);
+                 cDOut->setObject("selectors", sels);
+             }
+             if (s0) s0->release();
+             if (s1) s1->release();
++            if (s2) s2->release();
+             if (sels) sels->release();
+             ctrls->setObject(cDOut);
+             cDOut->release();
+@@ -1082,6 +1105,9 @@
+     }
+ }
+ 
++static bool gLightningRoute = false;
++static IOAudio2Device *gAudio2Dev = NULL;
++
+ bool IOAudio2Device::start(IOService *provider)
+ {
+     if (!IOService::start(provider)) return false;
+@@ -1125,6 +1151,7 @@
+     if (!fLoop || !fTimer || fLoop->addEventSource(fTimer) != kIOReturnSuccess) return false;
+ 
+     publishAudioProperties();
++    gAudio2Dev = this;
+     IOLog("IOAudio2Device: published N31 Codec (out_pa=0x%08x in_pa=0x%08x ring=%u frames)\n",
+           fOutPhys, fInPhys, N31_AUDIO_RING_FRAMES);
+     return true;
+@@ -1289,6 +1316,30 @@
+     return kIOReturnSuccess;
+ }
+ 
++extern "C" void n31_audio_route_lightning(bool active)
++{
++    gLightningRoute = active;
++    if (active) {
++        n31_codec_set_volume(0x40u);
++        n31_codec_set_mute(true);
++        n31_lightning_set_volume(64u, 96u);
++        if (gAudio2Dev) {
++            gAudio2Dev->setProperty("output route", "Lightning EarPods");
++        }
++        IOLog("IOAudio2Device: routed to Lightning EarPods (MikeyBus 48kHz/24-bit)\n");
++    } else {
++        n31_codec_set_mute(false);
++        n31_codec_set_volume(0x6cu);
++        if (gAudio2Dev) {
++            gAudio2Dev->setProperty("output route", "Headphones");
++        }
++        /* Pause active playback on detach (OldDeviceUnavailable behavior) */
++        mikey_push(0x00cdu, 1u);
++        mikey_push(0x00cdu, 0u);
++        IOLog("IOAudio2Device: routed back to 3.5mm Headphones (paused playback)\n");
++    }
++}
++
+ IOReturn IOAudio2Device::setControlValue(uint32_t ctrlId, uint32_t val, uint32_t *outVal)
+ {
+     IOLockLock(fLock);
+@@ -1301,7 +1352,10 @@
+         else if (ctrlId == 12u) fVolOut = actual;
+         if (ctrlId == 10u || ctrlId == 12u) {
+             bool muted = fMuteOut || fMuteDmut || (fVolOut == 0u) || (fVolMaster == 0u);
+-            if (muted) {
++            if (gLightningRoute) {
++                uint32_t eff = muted ? 0u : (fVolOut * fVolMaster) / 96u;
++                n31_lightning_set_volume(eff, 96u);
++            } else if (muted) {
+                 n31_codec_set_volume(0x40u); /* -90 dB hardware mute */
+                 n31_codec_set_mute(true);
+             } else {
+@@ -1324,7 +1378,12 @@
+         else if (ctrlId == 17u) fMuteSpk = m;
+         else if (ctrlId == 50u) fMuteDmut = m;
+         bool muted = fMuteOut || fMuteDmut || (fVolOut == 0u) || (fVolMaster == 0u);
+-        n31_codec_set_mute(muted);
++        if (gLightningRoute) {
++            uint32_t eff = muted ? 0u : (fVolOut * fVolMaster) / 96u;
++            n31_lightning_set_volume(eff, 96u);
++        } else {
++            n31_codec_set_mute(muted);
++        }
+     }
+     if (outVal) *outVal = actual;
+     IOLockUnlock(fLock);
+diff -ruN p50/xnu/iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/n31_lightning_abi.h p51/xnu/iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/n31_lightning_abi.h
+--- a/xnu/iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/n31_lightning_abi.h	1970-01-01 08:00:00
++++ b/xnu/iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/n31_lightning_abi.h	2026-12-13 09:07:10
+@@ -0,0 +1,31 @@
++/*
++ * n31_lightning_abi.h - user-space interface of the N31Lightning service
++ * (TriStar I2C1 0x1a + CS42L81 MikeyBus + CS46L05 Lightning EarPods).
++ *
++ * Boot-arg: n31_lightning=1 (off by default).
++ * CS46L05 sequences reference nfzerox/nano7-untethered earpods.c (MIT),
++ * Copyright (c) 2026 nfzerox. No Apple binary blobs included.
++ */
++#ifndef N31_LIGHTNING_ABI_H
++#define N31_LIGHTNING_ABI_H
++
++#include <stdint.h>
++
++#define N31_LN_SEL_GET_STATE    0u /* scalar out: {state, tx_seq, attaches, detaches, btn_events, vol_ana, vol_dig, active_route} */
++#define N31_LN_SEL_LOAD_EP11    1u /* struct in: 149-byte user-provided ep11 blob */
++#define N31_LN_SEL_SET_VOL      2u /* scalar in: {vol, max_vol} -> scalar out: {ana, dig} */
++#define N31_LN_SEL_FORCE_POLL   3u /* trigger immediate state-machine tick */
++
++#define N31_LN_EP11_LEN         149u
++
++enum {
++    N31_LN_STATE_IDLE       = 0,
++    N31_LN_STATE_DETECTED   = 1,
++    N31_LN_STATE_ID         = 2,
++    N31_LN_STATE_LINK_UP    = 3,
++    N31_LN_STATE_CONFIGURED = 4,
++    N31_LN_STATE_STREAMING  = 5,
++    N31_LN_STATE_VBUS       = 6,
++};
++
++#endif /* N31_LIGHTNING_ABI_H */
+diff -ruN p50/xnu/iokit/conf/files.arm p51/xnu/iokit/conf/files.arm
+--- a/xnu/iokit/conf/files.arm	2026-12-13 09:05:48
++++ b/xnu/iokit/conf/files.arm	2026-12-13 09:07:45
+@@ -60,3 +60,4 @@
+ iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/N31BlitService.cpp optional iokitcpp
+ iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/N31AvcService.cpp optional iokitcpp
+ iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/N31AdspService.cpp optional iokitcpp
++iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/N31Lightning.cpp optional iokitcpp
