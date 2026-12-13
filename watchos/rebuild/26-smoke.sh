@@ -7,7 +7,8 @@
 set -u
 here="$(cd "$(dirname "$0")" && pwd)"; L="$here/../../../run/logs"
 tag="smoke$$"; k="${1:?kernel bundle}"; d="${2:-}"
-NGLR_BUNDLE="$k" ${d:+NGLR_DYLIB="$d"} NGLR_NOBTN=1 bash "$here/18-nglr-run.sh" "$tag" "nglr img2x zeuslist" 300 >/dev/null 2>&1 &
+if [ -n "$d" ]; then export NGLR_DYLIB="$d"; fi
+NGLR_BUNDLE="$k" NGLR_NOBTN=1 bash "$here/18-nglr-run.sh" "$tag" "nglr img2x zeuslist" 300 >/dev/null 2>&1 &
 run=$!
 v=$(STOP_ON_FAIL=1 EXIT_ON_UP=1 timeout 330 bash "$here/25-early-stop.sh" "$tag" | grep -m1 -E ' UP| FAIL')
 for p in $(pgrep -f 'qemu-system-arm'); do lsof -p "$p" 2>/dev/null | grep -q "/${tag}.hfs$" && kill "$p"; done

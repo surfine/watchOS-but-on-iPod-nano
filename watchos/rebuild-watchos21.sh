@@ -166,4 +166,4 @@ rm -rf "$work"
 shasum -a 256 "$img"
 echo
 echo "Put xnu_watchos.bin from the release in $out, then copy both to the nano with:"
-echo "  DIST=\"$out\" ./deploy-watchos21.sh"
+echo "  DIST=\"$out\" \"$here/deploy-watchos21.sh\""
