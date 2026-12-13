@@ -1,0 +1,13 @@
+--- a/xnu/osfmk/arm/cswitch.s	2026-12-13 07:06:16
++++ b/xnu/osfmk/arm/cswitch.s	2026-12-13 07:06:16
+@@ -116,7 +116,9 @@
+ 
+     /* Set cthread value */
+     ldr     r1, [r0, MACHINE_THREAD_CTHREAD_SELF]
+-    mrc     p15, 0, r2, c13, c0, 3
++    /* Patch 0045 (F-032): write the new thread's cthread_self into TPIDRURO like
++     * Switch_context does (line 88); this read (mrc) left the previous value in place. */
++    mcr     p15, 0, r1, c13, c0, 3
+ 
+     /* Load registers and go. */
+     ldr     r3, [r0, TH_PCB_ISS]

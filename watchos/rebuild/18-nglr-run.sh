@@ -38,7 +38,7 @@ export N31_ACTIVE_JOBS="${N31_ACTIVE_JOBS-com.apple.syslogd com.apple.calaccessd
 export N31_TCC_GRANTS="${N31_TCC_GRANTS-kTCCServiceCalendar:com.apple.NanoCalendar kTCCServiceCalendar:com.apple.Carousel kTCCServicePhotos:com.apple.Carousel kTCCServicePhotos:com.apple.NanoPhotos}"
 case " $flag " in *nglr*) for d in $N31_NGLR_DEFAULTS; do case " $flag " in *" $d "*) ;; *) flag="$flag $d";; esac; done;; esac
 echo "== flags: $flag"
-bash "$here/03-install-shim.sh" "$img" "$root/run/re/libn31ui_nglr.dylib" "" "mode=$flag" | grep -E 'probe mode|glance|== app|== standalone|== snapcache|== bblib|== job|== tcc|== warpfit|== calendar|== overlay|== done'
+bash "$here/03-install-shim.sh" "$img" "${NGLR_DYLIB:-$root/run/re/libn31ui_nglr.dylib}" "" "mode=$flag" | grep -E 'probe mode|glance|== app|== standalone|== snapcache|== bblib|== job|== jetsam|== tcc|== warpfit|== calendar|== overlay|== done'
 detach_img
 python3 "$here/${NGLR_DRIVER:-17-nglr-boot.py}" --tag "$tag" --image "$img" --seconds "$secs" ${NGLR_BUNDLE:+--bundle "$NGLR_BUNDLE"} ${NGLR_HOLD:+--hold "$NGLR_HOLD"} || true
 set +e +o pipefail   # best-effort export below; a missing file must not abort cleanup

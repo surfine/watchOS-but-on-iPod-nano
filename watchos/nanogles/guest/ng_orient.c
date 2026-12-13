@@ -38,6 +38,7 @@ static void lb_x(unsigned long v) {
 }
 static void lb_flush(void) { g_lb[g_ln++] = '\n'; if (g_con >= 0 && p_write) p_write(g_con, g_lb, (unsigned long)g_ln); g_ln = 0; }
 static void lg(const char *a) { g_ln = 0; lb_s("[NGLR] "); lb_s(a); lb_flush(); }
+static void avc_lg(const char *a, long v) { g_ln = 0; lb_s(a); lb_s(" "); lb_d(v); lb_flush(); }
 static int has_sub(const char *h, const char *n) {
     for (; h && *h; h++) { const char *a = h, *b = n; while (*a && *b && *a == *b) { a++; b++; } if (!*b) return 1; }
     return 0;
@@ -222,8 +223,12 @@ __attribute__((constructor)) static void ng_orient_init(void) {
     const char *(*gp)(void) = (const char *(*)(void))dlsym(RTLD_DEFAULT, "getprogname");
     const char *pn = gp ? gp() : NULL;
     int is_tccd = pn && pn[0] == 't' && pn[1] == 'c' && pn[2] == 'c' && pn[3] == 'd' && !pn[4];
-    if (!pn || !p_open || !(is_tccd || has_sub(pn, "backboardd"))) return;
+    int is_msd = pn && has_sub(pn, "mediaserverd");
+    if (!pn || !p_open || !(is_tccd || is_msd || has_sub(pn, "backboardd"))) return;
     g_con = p_open("/dev/console", 1 /* O_WRONLY */, 0);
+    /* mediaserverd (kernel 0038 inserts this library when n31_avc=1): AVPlayer decodes here,
+     * so the avc1 decoder for the H.264 engine registers here (ng_avc.c) */
+    if (is_msd) { extern int ng_avc_register(void (*)(const char *, long)); ng_avc_register(avc_lg); return; }
     RS(p_getClass, "objc_getClass"); RS(p_sel, "sel_registerName"); RS(p_msg, "objc_msgSend");
     RS(p_replace, "class_replaceMethod"); RS(p_free, "free"); RS(p_malloc, "malloc");
     if (is_tccd) { if (p_getClass && p_sel && p_msg && p_replace) install_tccnosync(); else lg("tccnosync: objc symbol missing"); return; }

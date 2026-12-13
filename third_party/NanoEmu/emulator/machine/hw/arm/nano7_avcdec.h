@@ -27,9 +27,12 @@
  * order) is NOT known; in the emulator only our own watchOS driver reads these
  * planes, so this is the contract for it, to be checked on the device.
  *
- * Limits (stated, not hidden): one slice per picture (a slice with first_mb != 0 is
- * counted in `multislice` and its picture may be incomplete); the host decoder keeps
- * its own reference pictures, so the guest's reference lists (+0x100..) are not used.
+ * Each kick decodes one slice; the whole picture (all slices so far) is written after
+ * every slice, so it is complete after the last one. `multislice` counts the slices
+ * after the first of a picture.
+ * Limits (stated, not hidden): one stream at a time (the host decoder keeps its own
+ * reference pictures, so the guest's reference lists (+0x100..) are not used, and a
+ * second interleaved stream would corrupt the first); progressive frames only.
  * SPDX-License-Identifier: GPL-2.0-or-later
  */
 #ifndef NANO7_AVCDEC_H

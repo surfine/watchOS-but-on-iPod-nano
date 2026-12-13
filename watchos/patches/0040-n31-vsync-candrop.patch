@@ -1,0 +1,132 @@
+--- a/xnu/iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/IOS7LeoDisplay.cpp	2026-12-13 05:30:56
++++ b/xnu/iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/IOS7LeoDisplay.cpp	2026-12-13 05:31:20
+@@ -2502,7 +2502,18 @@
+     IOLockUnlock(transactionLock);
+     retain();sender->retain();
+     leo_graphics_send_attempt();
+-    IOReturn result=sendAsyncResult64(reference,kIOReturnSuccess,values,6);
++    /* Patch 0040: a vsync tick is only useful while it is fresh.  Sent with
++     * kIOUserNotifyOptionCanDrop, a receiver that stops draining its port (a stuck
++     * client) loses ticks at its queue limit instead of filling the "ipc kmsgs" zone:
++     * 60 Hz x ~870 s filled it (52096 elements, 13 MB wired) and panicked, vav14/vav15. */
++    IOReturn result=sendAsyncResult64WithOptions(reference,kIOReturnSuccess,values,6,
++        kIOUserNotifyOptionCanDrop);
++    if(result==MACH_SEND_TIMED_OUT){
++        static volatile uint32_t dropped;
++        uint32_t n=__sync_add_and_fetch(&dropped,1);
++        if(n<=3 || !(n&(n-1)))IOLog("IOS7LAB vsync tick dropped (receiver queue full) total=%u\n",n);
++        result=kIOReturnSuccess;
++    }
+     releaseNotificationPort(heldPort);
+     leo_graphics_send_result((uint32_t)result);
+     static unsigned int logs;
+--- a/xnu/iokit/IOKit/IOUserClient.h	2026-12-13 05:30:56
++++ b/xnu/iokit/IOKit/IOUserClient.h	2026-12-13 05:31:20
+@@ -255,6 +255,12 @@
+ 
+     static IOReturn sendAsyncResult64(OSAsyncReference64 reference,
+                                         IOReturn result, io_user_reference_t args[], UInt32 numArgs);
++    /* n31 (patch 0040), from later xnu: kIOUserNotifyOptionCanDrop drops the
++     * notification when the receiver's queue is full instead of queueing it anyway. */
++    enum { kIOUserNotifyOptionCanDrop = 0x1 };
++    static IOReturn sendAsyncResult64WithOptions(OSAsyncReference64 reference,
++                                        IOReturn result, io_user_reference_t args[], UInt32 numArgs,
++                                        IOOptionBits options);
+     static void setAsyncReference64(OSAsyncReference64 asyncRef,
+ 					mach_port_t wakePort,
+ 					mach_vm_address_t callback, io_user_reference_t refcon);
+--- a/xnu/iokit/Kernel/IOUserClient.cpp	2026-12-13 05:30:56
++++ b/xnu/iokit/Kernel/IOUserClient.cpp	2026-12-13 05:31:20
+@@ -1380,6 +1380,13 @@
+ IOReturn IOUserClient::sendAsyncResult64(OSAsyncReference64 reference,
+                                         IOReturn result, io_user_reference_t args[], UInt32 numArgs)
+ {
++    return (sendAsyncResult64WithOptions(reference, result, args, numArgs, 0));
++}
++
++IOReturn IOUserClient::sendAsyncResult64WithOptions(OSAsyncReference64 reference,
++                                        IOReturn result, io_user_reference_t args[], UInt32 numArgs,
++                                        IOOptionBits options)
++{
+     struct ReplyMsg
+     {
+ 	mach_msg_header_t msgHdr;
+@@ -1451,9 +1458,18 @@
+ 	    replyMsg.m.msg32.args[idx] = REF32(args[idx]);
+     }
+ 
+-     kr = mach_msg_send_from_kernel_proper( &replyMsg.msgHdr,
+-            replyMsg.msgHdr.msgh_size);
+-    if( KERN_SUCCESS != kr)
++    if (kIOUserNotifyOptionCanDrop & options)
++    {
++	kr = mach_msg_send_from_kernel_with_options_proper( &replyMsg.msgHdr,
++		replyMsg.msgHdr.msgh_size, MACH_SEND_TIMEOUT, MACH_MSG_TIMEOUT_NONE);
++    }
++    else
++    {
++	/* Fail on full queue. */
++	kr = mach_msg_send_from_kernel_proper( &replyMsg.msgHdr,
++		replyMsg.msgHdr.msgh_size);
++    }
++    if ((KERN_SUCCESS != kr) && (MACH_SEND_TIMED_OUT != kr))
+         IOLog("%s: mach_msg_send_from_kernel_proper {%x}\n", __FILE__, kr );
+     return kr;
+ }
+--- a/xnu/osfmk/kern/ipc_mig.c	2026-12-13 05:30:56
++++ b/xnu/osfmk/kern/ipc_mig.c	2026-12-13 05:31:20
+@@ -163,6 +163,37 @@
+ 	return mr;
+ }
+ 
++/* n31 (patch 0040): as mach_msg_send_from_kernel_proper, but sends with the caller's
++ * options.  With MACH_SEND_TIMEOUT and a zero timeout a full destination queue fails
++ * with MACH_SEND_TIMED_OUT instead of growing past its limit (ipc_mqueue_send). */
++mach_msg_return_t
++mach_msg_send_from_kernel_with_options_proper(
++	mach_msg_header_t	*msg,
++	mach_msg_size_t		send_size,
++	mach_msg_option_t	option,
++	mach_msg_timeout_t	timeout_val)
++{
++	ipc_kmsg_t kmsg;
++	mach_msg_return_t mr;
++
++	mr = ipc_kmsg_get_from_kernel(msg, send_size, &kmsg);
++	if (mr != MACH_MSG_SUCCESS)
++		return mr;
++
++	mr = ipc_kmsg_copyin_from_kernel(kmsg);
++	if (mr != MACH_MSG_SUCCESS) {
++		ipc_kmsg_free(kmsg);
++		return mr;
++	}
++
++	mr = ipc_kmsg_send(kmsg, option, timeout_val);
++	if (mr != MACH_MSG_SUCCESS) {
++		ipc_kmsg_destroy(kmsg);
++	}
++
++	return mr;
++}
++
+ #if IKM_SUPPORT_LEGACY
+ 
+ mach_msg_return_t
+--- a/xnu/osfmk/kern/ipc_mig.h	2026-12-13 05:30:56
++++ b/xnu/osfmk/kern/ipc_mig.h	2026-12-13 05:31:20
+@@ -156,6 +156,14 @@
+ 
+ #define mach_msg_rpc_from_kernel mach_msg_rpc_from_kernel_proper
+ 
++/* n31 (patch 0040): kernel send that honours the destination queue limit when
++ * MACH_SEND_TIMEOUT is given (later xnu's non-legacy ..._with_options). */
++extern mach_msg_return_t mach_msg_send_from_kernel_with_options_proper(
++	mach_msg_header_t	*msg,
++	mach_msg_size_t		send_size,
++	mach_msg_option_t	option,
++	mach_msg_timeout_t	timeout_val);
++
+ extern mach_msg_return_t mach_msg_send_from_kernel_with_options(
+ 	mach_msg_header_t	*msg,
+ 	mach_msg_size_t		send_size,

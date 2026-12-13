@@ -1,0 +1,189 @@
+--- a/xnu/iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/IOS7LeoDisplay.cpp	2026-12-13 03:39:49
++++ b/xnu/iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/IOS7LeoDisplay.cpp	2026-12-13 04:11:28
+@@ -236,8 +236,19 @@
+ enum { IOS7LAB_MAX_OFFSCREEN = 64 };
+ #endif
+ 
++/* 0039: multi-planar surfaces (420v/420f video frames).  CoreVideo creates them with an
++ * IOSurfacePlaneInfo array; IOSurface.framework 13V604 reads each plane from the lock result at
++ * client+0x50+40*i: control page pointer (GetSeedOfPlane/BindAccelOnPlane dereference it, like
++ * client+0x10 for a single plane), -, width, height, base, offset, bytesPerRow, size, u16 bpe/u8 ew/
++ * u8 eh, seed; the plane count is at client+0x38 (IOSurfaceClientGet*OfPlane, 13V604).  Without planes, GetBaseAddressOfPlane(1)
++ * is NULL and backboardd's YCbCr->ARGB conversion faults at address 0. */
++enum { IOS7LAB_MAX_PLANES = 3 };
++struct IOS7LabPlane { uint32_t width, height, base, offset, rowBytes, size, bpe, ew, eh; };
++struct IOS7LabPlaneSet { uint32_t count; IOS7LabPlane plane[IOS7LAB_MAX_PLANES]; };
++
+ struct IOS7LabOffscreenSurface {
+     uint32_t id;
++    IOS7LabPlaneSet planes;
+     uint32_t references;
+     uint32_t width, height, rowBytes, allocationSize, pixelFormat, bytesPerElement, scanoutPhysical, chargedBytes;
+     bool preparedUserBuffer;
+@@ -688,7 +699,8 @@
+     IOReturn describeOffscreen(uint32_t id, IOExternalMethodArguments *args, bool acquireReference);
+     IOReturn createOffscreen(IOExternalMethodArguments *args);
+     IOReturn createSimple(IOExternalMethodArguments *args);
+-    IOReturn createSurface(const IOS7LabSimpleSurfaceRequest *geometry, IOExternalMethodArguments *args);
++    IOReturn createSurface(const IOS7LabSimpleSurfaceRequest *geometry, IOExternalMethodArguments *args,
++                           const IOS7LabPlaneSet *planes = 0);
+     void releaseOffscreen(unsigned index);
+     void releaseMaps(void);
+ public:
+@@ -911,7 +923,7 @@
+ static bool ios7lab_fill_surface_info(IOExternalMethodArguments *args,
+     uint32_t pixelsVA, uint32_t controlVA, uint32_t id, uint32_t allocSize,
+     uint32_t width, uint32_t height, uint32_t bytesPerRow,
+-    uint32_t pixelFormat, uint32_t seed, uint32_t bpe = 4)
++    uint32_t pixelFormat, uint32_t seed, uint32_t bpe = 4, const IOS7LabPlaneSet *planes = 0)
+ {
+     if (!args || !args->structureOutput) return false;
+     if (!bpe) bpe = 4;
+@@ -929,6 +941,18 @@
+         info[14] = 0x01010000U | (bpe & 0xffffU); /* uint16 bytes=bpe, uint8 elementWidth=1, uint8 elementHeight=1 */
+         info[15] = 1;
+         info[16] = seed;
++        if (planes && planes->count) {
++            /* wire word = (client offset - 8) / 4 */
++            info[12] = planes->count;                       /* client + 0x38 */
++            for (uint32_t p = 0; p < planes->count; ++p) {
++                const IOS7LabPlane *pl = &planes->plane[p];
++                uint32_t *e = &info[18 + 10 * p];           /* client + 0x50 + 40 * p */
++                e[0] = controlVA;                           /* planes share the surface's control page */
++                e[2] = pl->width; e[3] = pl->height; e[4] = pl->base; e[5] = pl->offset; e[6] = pl->rowBytes;
++                e[7] = pl->size; e[8] = (pl->bpe & 0xffffU) | ((pl->ew & 0xffU) << 16) | ((pl->eh & 0xffU) << 24);
++                e[9] = seed;
++            }
++        }
+         memcpy(args->structureOutput, info, sizeof(info));
+         args->structureOutputSize = sizeof(info);
+         return true;
+@@ -1060,9 +1084,12 @@
+     bool isReadOnly = false;
+     IOS7LabSimpleSurfaceRequest geometry;
+     bzero(&geometry, sizeof(geometry));
++    IOS7LabPlaneSet planes;
++    bzero(&planes, sizeof(planes));
+     IOLockLock(primaryLock);
+     for (unsigned i = 0; i < IOS7LAB_MAX_OFFSCREEN; ++i) {
+         if (offscreenSurfaces[i].id != id) continue;
++        planes = offscreenSurfaces[i].planes;
+         pixels = offscreenSurfaces[i].pixels;
+         control = offscreenSurfaces[i].control;
+         kernelControl = offscreenSurfaces[i].kernelControl;
+@@ -1106,7 +1133,7 @@
+     uint32_t seed = ((uint32_t *)kernelControl->getAddress())[2];
+     if (!ios7lab_fill_surface_info(args, pixelsVA, controlVA, id,
+             geometry.allocationSize, geometry.width, geometry.height,
+-            geometry.bytesPerRow, geometry.pixelFormat, seed, geometry.bytesPerElement)) {
++            geometry.bytesPerRow, geometry.pixelFormat, seed, geometry.bytesPerElement, &planes)) {
+         IOLog("N31SURF lookup-offscreen pid=%d id=%u ref=%u -> BAD_ARG\n",
+               ios7lab_owner_pid(ownerTask), id, (unsigned)acquireReference);
+         return kIOReturnBadArgument;
+@@ -1148,6 +1175,13 @@
+ 
+     OSObject *obj = OSUnserializeXMLWithSize((const char *)args->structureInput, args->structureInputSize);
+     OSDictionary *dict = OSDynamicCast(OSDictionary, obj);
++    static unsigned planarDumps;
++    if (dict && dict->getObject("IOSurfacePlaneInfo") && planarDumps++ < 2) {
++        /* one-time evidence of what CoreVideo asks for (no pixel data in it) */
++        const char *x = (const char *)args->structureInput;
++        for (uint32_t o = 0; o < args->structureInputSize; o += 200)
++            IOLog("N31SURF planar req %4u: %.200s\n", o, x + o);
++    }
+     if (!dict) {
+         if (obj) obj->release();
+         return kIOReturnUnsupported;
+@@ -1176,11 +1210,72 @@
+         req.bytesPerRow = (req.bytesPerRow + 31U) & ~31U;
+         req.allocationSize = 0;
+     }
++    IOS7LabPlaneSet planes;
++    bzero(&planes, sizeof(planes));
++    OSArray *pinfo = OSDynamicCast(OSArray, dict->getObject("IOSurfacePlaneInfo"));
++    bool planesOk = true;
++    uint32_t planesEnd = 0;
++    if (pinfo && pinfo->getCount() && pinfo->getCount() <= IOS7LAB_MAX_PLANES) {
++        static const char *const keys[9] = { "IOSurfacePlaneWidth", "IOSurfacePlaneHeight",
++            "IOSurfacePlaneOffset", "IOSurfacePlaneBytesPerRow", "IOSurfacePlaneSize",
++            "IOSurfacePlaneBytesPerElement", "IOSurfacePlaneElementWidth", "IOSurfacePlaneElementHeight",
++            "IOSurfacePlaneBase" };
++        for (unsigned p = 0; p < pinfo->getCount() && planesOk; ++p) {
++            OSDictionary *pd = OSDynamicCast(OSDictionary, pinfo->getObject(p));
++            uint32_t v[9] = { 0, 0, planesEnd, 0, 0, 1, 1, 1, 0 };   /* missing offset: after the previous plane */
++            bool hasBase = false;
++            if (!pd) { planesOk = false; break; }
++            for (unsigned k = 0; k < 9; ++k) {
++                OSNumber *n = OSDynamicCast(OSNumber, pd->getObject(keys[k]));
++                if (n) { v[k] = n->unsigned32BitValue(); if (k == 8) hasBase = true; }
++            }
++            if (!hasBase) v[8] = v[2];
++            if (!v[3] && v[0] && v[5] && v[6])                        /* missing row: derived, 32-aligned */
++                v[3] = (uint32_t)(((((uint64_t)v[0] + v[6] - 1U) / v[6]) * v[5] + 31U) & ~31ULL);
++            IOLog("N31SURF plane %u w=%u h=%u off=%u row=%u size=%u bpe=%u ew=%u eh=%u\n",
++                  p, v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7]);
++            if (!v[0] || !v[1] || !v[3] || v[0] > IOS7LAB_SURFACE_MAX_WIDTH || v[1] > IOS7LAB_SURFACE_MAX_HEIGHT ||
++                v[3] > IOS7LAB_SURFACE_MAX_ROW_BYTES || !v[5] || v[5] > 8 || !v[6] || !v[7]) { planesOk = false; break; }
++            uint64_t need = (uint64_t)v[3] * ((v[1] + v[7] - 1U) / v[7]);
++            if (!v[4] || v[4] < need) v[4] = (uint32_t)need;
++            if ((uint64_t)v[2] + v[4] > 16U * 1024 * 1024) { planesOk = false; break; }
++            IOS7LabPlane *pl = &planes.plane[p];
++            pl->width = v[0]; pl->height = v[1]; pl->base = v[8]; pl->offset = v[2]; pl->rowBytes = v[3]; pl->size = v[4];
++            pl->bpe = v[5]; pl->ew = v[6]; pl->eh = v[7];
++            if (v[2] + v[4] > planesEnd) planesEnd = v[2] + v[4];
++        }
++        if (planesOk) {
++            planes.count = pinfo->getCount();
++            /* For a planar surface the top-level BytesPerRow is not a real row (vav8: CoreVideo sends
++             * 488 for a 272-wide 420v whose planes use 320), and rounding it for the MBX made the
++             * row x height check exceed the planes' allocation.  Plane 0 gives the geometry the
++             * single-plane checks see; the backing covers every plane. */
++            req.bytesPerRow = planes.plane[0].rowBytes;
++            req.bytesPerElement = planes.plane[0].bpe;
++            if (req.allocationSize < planesEnd) req.allocationSize = planesEnd;
++            req.allocationSize = (req.allocationSize + 4095U) & ~4095U;
++        }
++    }
++    bool planarBad = pinfo && !planes.count;
+     obj->release();
++    /* a planar request we cannot describe must fail: a planeCount-0 surface brings back the NULL plane */
++    if (planarBad) { IOLog("N31SURF planar request with unusable IOSurfacePlaneInfo rejected\n"); return kIOReturnUnsupported; }
+ 
+     IOS7LabSimpleSurfaceRequest geometry;
+-    if (!ios7lab_surface_geometry(&req, &geometry)) return kIOReturnUnsupported;
+-    return createSurface(&geometry, args);
++    if (!ios7lab_surface_geometry(&req, &geometry)) {
++        if (pinfo) IOLog("N31SURF planar rejected: planesOk=%d %ux%u fmt=0x%08x bpe=%u row=%u alloc=%u end=%u\n",
++                         planesOk, req.width, req.height, req.pixelFormat, req.bytesPerElement, req.bytesPerRow,
++                         req.allocationSize, planesEnd);
++        return kIOReturnUnsupported;
++    }
++    if (planes.count && geometry.allocationSize < planesEnd) return kIOReturnUnsupported;
++    static unsigned planeLogs;
++    if (planes.count && planeLogs++ < 8)
++        IOLog("N31SURF planar fmt=0x%08x planes=%u p0=%ux%u@%u row %u p1=%ux%u@%u row %u alloc=%u\n",
++              geometry.pixelFormat, planes.count, planes.plane[0].width, planes.plane[0].height,
++              planes.plane[0].offset, planes.plane[0].rowBytes, planes.plane[1].width, planes.plane[1].height,
++              planes.plane[1].offset, planes.plane[1].rowBytes, geometry.allocationSize);
++    return createSurface(&geometry, args, planes.count ? &planes : 0);
+ }
+ #else
+ IOReturn IOS7LabSurfaceClient::createOffscreen(IOExternalMethodArguments *args)
+@@ -1240,7 +1335,7 @@
+ }
+ 
+ IOReturn IOS7LabSurfaceClient::createSurface(const IOS7LabSimpleSurfaceRequest *inGeometry,
+-                                           IOExternalMethodArguments *args)
++                                           IOExternalMethodArguments *args, const IOS7LabPlaneSet *planes)
+ {
+     uint32_t id = 0;
+     IOS7LabSimpleSurfaceRequest alignedGeom = *inGeometry;
+@@ -1457,6 +1552,8 @@
+         offscreenSurfaces[i].chargedBytes = charge;
+         offscreenSurfaces[i].pixelFormat = geometry->pixelFormat;
+         offscreenSurfaces[i].bytesPerElement = geometry->bytesPerElement ? geometry->bytesPerElement : 4U;
++        if (planes) offscreenSurfaces[i].planes = *planes;
++        else bzero(&offscreenSurfaces[i].planes, sizeof(offscreenSurfaces[i].planes));
+         offscreenSurfaces[i].scanoutPhysical = physical;
+         offscreenSurfaces[i].preparedUserBuffer = preparedUserBuffer;
+         offscreenSurfaces[i].readOnlyUserBuffer = readOnlyUserBuffer;

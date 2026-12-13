@@ -84,6 +84,21 @@ for j in ${N31_ACTIVE_JOBS:-}; do
         echo "== job $j -> System/Library/LaunchDaemons (active)"
     fi
 done
+# N31_JETSAMPROPS=1: bring back Apple's central jetsam settings (F-037).  The file is a
+# Version4 dictionary, not a job; it was parked with the jobs, so every process ran with limit=-1.
+# launchd 13V604 builds the name from hw.targettype (N27AAP -> "N27A", 0x1b5e0) and strcmp()s the
+# full path (0x1b60a), so the image's ".N27a" spelling may never match: install it as ".N27A".
+if [ "${N31_JETSAMPROPS:-}" = 1 ]; then
+    js_src="$MNT/System/Library/N31InactiveJobs/LaunchDaemons/com.apple.jetsamproperties.N27a.plist"
+    js_dst="$MNT/System/Library/LaunchDaemons/com.apple.jetsamproperties.N27A.plist"
+    if [ -f "$js_src" ]; then
+        rm -f "$MNT/System/Library/LaunchDaemons/com.apple.jetsamproperties.N27a.plist"
+        cp "$js_src" "$js_dst"
+        plutil -remove Disabled "$js_dst" >/dev/null 2>&1 || true
+        chmod 644 "$js_dst"
+        echo "== jetsamproperties -> System/Library/LaunchDaemons/com.apple.jetsamproperties.N27A.plist"
+    fi
+fi
 # N31_WARPFIT=1: refit Carousel's honeycomb warp table (small.warpcache, 38 mm watch pixels) to
 # this 240 x 432 scale-1 screen from the image's own copy (F-027, D-016).  Derived data, local
 # image only.

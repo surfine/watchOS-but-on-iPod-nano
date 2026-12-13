@@ -1,0 +1,326 @@
+--- a/xnu/bsd/kern/kern_exec.c	2026-12-13 02:37:38
++++ b/xnu/bsd/kern/kern_exec.c	2026-12-13 02:37:38
+@@ -3199,6 +3199,19 @@
+ 				is_app = TRUE;
+ 				n31_bb = TRUE;
+ 			}
++			/* 0038: mediaserverd runs the AVPlayer pipeline (FigPlayerRemote), so the avc1
++			 * decoder for the H.264 engine (ng_avc.c, in the same library) must live there. */
++			if (n31_bbinj && strcmp(imgp->ip_strings, "/usr/sbin/mediaserverd") == 0) {
++				static int n31_avc_on = -1;
++				if (n31_avc_on < 0) {
++					int v = 0;
++					n31_avc_on = PE_parse_boot_argn("n31_avc", &v, sizeof(v)) && v;
++				}
++				if (n31_avc_on) {
++					is_app = TRUE;
++					n31_bb = TRUE;
++				}
++			}
+ 		}
+ 		if (is_app) {
+ 			boolean_t has_insert = FALSE;
+--- a/xnu/iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/AppleARMPE.cpp	2026-12-13 02:08:27
++++ b/xnu/iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/AppleARMPE.cpp	2026-12-13 02:08:27
+@@ -42,6 +42,7 @@
+ extern void n31_register_peripherals(IOService *platform);
+ extern "C" void n31_register_mbx(IOService *platform);
+ extern "C" void n31_register_blit(IOService *platform);
++extern "C" void n31_register_avc(IOService *platform);
+ extern void ios7leo_register_display(IOService *platform);
+ extern void ios7leo_register_hid_touch(IOService *platform);
+ #endif
+@@ -105,6 +106,7 @@
+     n31_register_pmu(this);
+     n31_register_peripherals(this);
+     n31_register_blit(this);
++    n31_register_avc(this);
+     n31_register_storage(this);
+     ios7leo_register_hid_touch(this);
+ #endif
+--- a/xnu/iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/N31AvcService.cpp	1970-01-01 08:00:00
++++ b/xnu/iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/N31AvcService.cpp	2026-12-13 02:08:27
+@@ -0,0 +1,247 @@
++/*
++ * N31AvcService.cpp - the S5L8740 H.264 engine (0x38f00000) for user space (n31_avc_abi.h).
++ * Boot-arg n31_avc=1 publishes the service; its three physically contiguous buffers
++ * (bitstream, Y, CbCr; about 330 KB) are taken at boot, while memory is unfragmented.
++ *
++ * Per NAL: reset the bitstream unit (+0x1004), point it at the NAL (+0x1200 page,
++ * +0x180c/+0x1810 window), parse the header (+0x1600 = 0x801, +0x1628 bit 8 = ready, low
++ * 5 bits = type). Per slice: Y and CbCr buffers in the address table (ids 3 and 23,
++ * +0x120c/+0x125c, address >> 10), +0x106c = Y id | CbCr id << 8, +0x1000 = 1, then the
++ * status at +0x1074 (written back to clear) and +0x10c0 = 0 to drop IRQ 35. Polled; the
++ * IRQ stays masked. This is the register sequence of the stock iPod nano 7 driver for the
++ * parts the emulator's engine model needs; slice-level programming (reference lists,
++ * weights) is not done, so on the device this is unverified and expected not to decode.
++ */
++#include <IOKit/IOService.h>
++#include <IOKit/IOUserClient.h>
++#include <IOKit/IOBufferMemoryDescriptor.h>
++#include <IOKit/IOLib.h>
++#include <IOKit/IOLocks.h>
++#include <string.h>
++#include <pexpert/pexpert.h>
++#include "n31_avc_abi.h"
++
++extern "C" {
++extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
++extern void flush_dcache(vm_offset_t va, unsigned length, int phys);
++extern void invalidate_dcache(vm_offset_t va, unsigned length, int phys);
++extern void delay(int usec);
++}
++
++#define N31_AVC_PHYS 0x38f00000u
++#define AR(off)      (*(volatile uint32_t *)(gAvc + (off)))
++#define ID_Y         3u
++#define ID_C         23u
++
++static vm_offset_t gAvc;
++static IOLock *gAvcLock;
++static IOBufferMemoryDescriptor *gIn, *gY, *gC;
++static uint32_t gInPhys, gYPhys, gCPhys;
++static uint32_t gPics, gSlices, gErrs, gTimeouts;
++
++static IOBufferMemoryDescriptor *contig(uint32_t bytes, uint32_t *phys)
++{
++	bytes = (bytes + PAGE_SIZE - 1u) & ~(uint32_t)(PAGE_SIZE - 1u);
++	IOBufferMemoryDescriptor *md = IOBufferMemoryDescriptor::withOptions(
++		kIODirectionInOut | kIOMemoryPhysicallyContiguous, bytes, PAGE_SIZE);
++	if (!md) return NULL;
++	IOByteCount seg = 0;
++	IOPhysicalAddress pa = md->getPhysicalSegment(0, &seg);
++	if (!pa || seg < bytes) { md->release(); return NULL; }
++	bzero(md->getBytesNoCopy(), bytes);
++	flush_dcache((vm_offset_t)pa, bytes, 1);
++	*phys = (uint32_t)pa;
++	return md;
++}
++
++static bool wait_bits(uint32_t off, uint32_t mask, bool set)
++{
++	for (uint32_t us = 0; us < 100000u; us += 2) {
++		if (((AR(off) & mask) != 0) == set) return true;
++		delay(2);
++	}
++	gTimeouts++;
++	return false;
++}
++
++/* parse one NAL at gIn + off; returns its type, or -1 */
++static int parse_nal(uint32_t off, uint32_t len)
++{
++	uint32_t pa = gInPhys + off;
++	AR(0x1004) = 0x7ffu;
++	if (!wait_bits(0x1004, 1u, false)) return -1;
++	AR(0x1200) = pa >> 10;
++	AR(0x180c) = pa & 0x3ffu;
++	AR(0x1810) = (pa & 0x3ffu) + len;
++	AR(0x1628) = AR(0x1628) & ~0x1ffu;
++	AR(0x1814) = 0x20u;
++	AR(0x1818) = 8u;
++	AR(0x1804) = AR(0x1804) | 1u;
++	AR(0x1600) = (AR(0x1600) & ~0xfffu) | 0x801u;
++	if (!wait_bits(0x1628, 0x100u, true)) return -1;
++	return (int)(AR(0x1628) & 0x1fu);
++}
++
++static uint32_t decode_slice(void)
++{
++	AR(0x1200 + 4u * ID_Y) = gYPhys >> 10;
++	AR(0x1200 + 4u * ID_C) = gCPhys >> 10;
++	AR(0x106c) = ID_Y | ID_C << 8;
++	AR(0x1078) = 0u;
++	AR(0x1000) = 1u;
++	if (!wait_bits(0x1074, 0xffu, true)) return 0;
++	uint32_t st = AR(0x1074);
++	AR(0x1074) = st;
++	AR(0x10c0) = 0u;
++	return st;
++}
++
++class N31Avc : public IOService {
++	OSDeclareDefaultStructors(N31Avc)
++public:
++	virtual IOReturn newUserClient(task_t task, void *security, UInt32 type,
++	                               OSDictionary *properties, IOUserClient **handler) override;
++};
++
++class N31AvcUserClient : public IOUserClient {
++	OSDeclareDefaultStructors(N31AvcUserClient)
++	IOReturn doDecode(IOExternalMethodArguments *a);
++public:
++	virtual IOReturn clientClose(void) override;
++	virtual IOReturn externalMethod(uint32_t selector, IOExternalMethodArguments *args,
++	                                IOExternalMethodDispatch *dispatch, OSObject *target, void *reference) override;
++};
++
++OSDefineMetaClassAndStructors(N31Avc, IOService)
++OSDefineMetaClassAndStructors(N31AvcUserClient, IOUserClient)
++
++IOReturn N31Avc::newUserClient(task_t task, void *security, UInt32 type,
++                               OSDictionary *properties, IOUserClient **handler)
++{
++	if (!handler) return kIOReturnBadArgument;
++	*handler = NULL;
++	N31AvcUserClient *uc = new N31AvcUserClient;
++	if (!uc) return kIOReturnNoMemory;
++	if (!uc->initWithTask(task, security, type, properties)) { uc->release(); return kIOReturnNoMemory; }
++	if (!uc->attach(this)) { uc->release(); return kIOReturnError; }
++	if (!uc->start(this)) { uc->detach(this); uc->release(); return kIOReturnError; }
++	*handler = uc;
++	return kIOReturnSuccess;
++}
++
++IOReturn N31AvcUserClient::clientClose(void)
++{
++	terminate();
++	return kIOReturnSuccess;
++}
++
++IOReturn N31AvcUserClient::doDecode(IOExternalMethodArguments *a)
++{
++	if (a->scalarInputCount != 3 || a->scalarOutputCount < 2) return kIOReturnBadArgument;
++	uint32_t w = (uint32_t)a->scalarInput[0], h = (uint32_t)a->scalarInput[1];
++	uint32_t ls = (uint32_t)a->scalarInput[2];
++	if (!w || !h || w > N31_AVC_MAX_W || h > N31_AVC_MAX_H || (ls != 1 && ls != 2 && ls != 4))
++		return kIOReturnBadArgument;
++	uint32_t W = (w + 15u) & ~15u, H = (h + 15u) & ~15u, ybytes = W * H, cbytes = W * H / 2u;
++	uint32_t inLen = a->structureInputDescriptor ? (uint32_t)a->structureInputDescriptor->getLength()
++	                                             : a->structureInputSize;
++	if (!inLen || inLen > N31_AVC_MAX_IN) return kIOReturnBadArgument;
++	uint32_t outCap = a->structureOutputDescriptor ? (uint32_t)a->structureOutputDescriptor->getLength()
++	                                               : a->structureOutputSize;
++	if (outCap && outCap < ybytes + cbytes) return kIOReturnBadArgument;
++
++	IOLockLock(gAvcLock);
++	uint8_t *in = (uint8_t *)gIn->getBytesNoCopy();
++	if (a->structureInputDescriptor) {
++		IOReturn r = a->structureInputDescriptor->prepare();
++		if (r == kIOReturnSuccess) {
++			a->structureInputDescriptor->readBytes(0, in, inLen);
++			a->structureInputDescriptor->complete();
++		}
++		if (r != kIOReturnSuccess) { IOLockUnlock(gAvcLock); return r; }
++	} else memcpy(in, a->structureInput, inLen);
++	flush_dcache((vm_offset_t)gInPhys, inLen, 1);
++
++	uint32_t slices = 0, st = 0, off = 0;
++	IOReturn ret = kIOReturnSuccess;
++	while (off + ls <= inLen) {
++		uint32_t n = 0;
++		for (uint32_t k = 0; k < ls; k++) n = n << 8 | in[off + k];
++		off += ls;
++		if (!n || n > inLen - off) { ret = kIOReturnBadArgument; break; }
++		int type = parse_nal(off, n);
++		if (type < 0) { ret = kIOReturnTimeout; break; }
++		if (type == 1 || type == 5) {
++			uint32_t s = decode_slice();
++			if (!s) { ret = kIOReturnTimeout; break; }
++			st |= s; slices++;
++			if (s != N31_AVC_ST_DONE) gErrs++;
++		}
++		off += n;
++	}
++	if (slices) {
++		gSlices += slices; gPics++;
++		if (outCap && ret == kIOReturnSuccess) {
++			invalidate_dcache((vm_offset_t)gYPhys, ybytes, 1);
++			invalidate_dcache((vm_offset_t)gCPhys, cbytes, 1);
++			if (a->structureOutputDescriptor) {
++				IOMemoryDescriptor *od = a->structureOutputDescriptor;
++				ret = od->prepare();
++				if (ret == kIOReturnSuccess) {
++					od->writeBytes(0, gY->getBytesNoCopy(), ybytes);
++					od->writeBytes(ybytes, gC->getBytesNoCopy(), cbytes);
++					od->complete();
++					a->structureOutputDescriptorSize = ybytes + cbytes;
++				}
++			} else {
++				ret = kIOReturnBadArgument;    /* the picture never fits the 4 KB inline buffer */
++			}
++		}
++	}
++	IOLockUnlock(gAvcLock);
++	if ((gPics & 1023u) == 1u && slices)
++		IOLog("N31Avc: pictures %u slices %u errors %u timeouts %u\n", gPics, gSlices, gErrs, gTimeouts);
++	a->scalarOutput[0] = slices;
++	a->scalarOutput[1] = st;
++	a->scalarOutputCount = 2;
++	return ret;
++}
++
++IOReturn N31AvcUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments *args,
++                                          IOExternalMethodDispatch *, OSObject *, void *)
++{
++	if (!args) return kIOReturnBadArgument;
++	if (selector == N31_AVC_SEL_DECODE) return doDecode(args);
++	return kIOReturnUnsupported;
++}
++
++/* The table registers read back on the engine (the emulator's unimplemented-device logger
++ * reads 0), so a write/read of entry 0 tells whether the engine is there. */
++static bool engine_present(void)
++{
++	AR(0x1200) = 0x2a5u;
++	bool ok = AR(0x1200) == 0x2a5u;
++	AR(0x1200) = 0u;
++	return ok;
++}
++
++extern "C" void n31_register_avc(IOService *platform)
++{
++	uint32_t on = 0;
++	if (!platform || !PE_parse_boot_argn("n31_avc", &on, sizeof(on)) || !on) return;
++	gAvc = ml_io_map(N31_AVC_PHYS, 0x4000u);
++	if (!gAvc || !engine_present()) { IOLog("N31Avc: no engine at 0x%x\n", N31_AVC_PHYS); return; }
++	gAvcLock = IOLockAlloc();
++	gIn = contig(N31_AVC_MAX_IN, &gInPhys);
++	gY = contig(N31_AVC_MAX_W * N31_AVC_MAX_H, &gYPhys);
++	gC = contig(N31_AVC_MAX_W * N31_AVC_MAX_H / 2u, &gCPhys);
++	if (!gAvcLock || !gIn || !gY || !gC) { IOLog("N31Avc: no buffers\n"); return; }
++	N31Avc *svc = new N31Avc;
++	if (!svc) return;
++	if (svc->init() && svc->attach(platform)) {
++		svc->setName("N31Avc");
++		if (svc->start(platform)) { svc->registerService(); IOLog("N31Avc: published\n"); }
++		else svc->detach(platform);
++	}
++	svc->release();
++}
+--- a/xnu/iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/n31_avc_abi.h	1970-01-01 08:00:00
++++ b/xnu/iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/n31_avc_abi.h	2026-12-13 02:08:27
+@@ -0,0 +1,26 @@
++/*
++ * n31_avc_abi.h - user-space interface of the N31Avc service (H.264 engine at 0x38f00000).
++ * Shared by the kernel (N31AvcService.cpp) and user space (nanogles/guest/ng_avc.c).
++ *
++ * Open: IOServiceGetMatchingService(IOServiceMatching("N31Avc")), IOServiceOpen(type 0).
++ *  sel 0 DECODE  scalar in  {width, height, nal_length_size}
++ *                struct in  one access unit (or SPS/PPS): NAL units, each preceded by its
++ *                           length in nal_length_size (1, 2 or 4) big-endian bytes, as in
++ *                           an avcC sample; at most N31_AVC_MAX_IN bytes
++ *                struct out the picture as NV12 when a slice was decoded: Y rows of
++ *                           W = (width + 15) & ~15 bytes, H = (height + 15) & ~15 rows, then
++ *                           H / 2 rows of interleaved Cb Cr, W bytes each (W * H * 3 / 2)
++ *                scalar out {slices decoded, status bits OR-ed over the slices (1 = done)}
++ *  Synchronous and serialized: the engine decodes one stream at a time.
++ */
++#ifndef N31_AVC_ABI_H
++#define N31_AVC_ABI_H
++#include <stdint.h>
++
++#define N31_AVC_SEL_DECODE 0u
++#define N31_AVC_MAX_W      320u
++#define N31_AVC_MAX_H      448u
++#define N31_AVC_MAX_IN     (128u * 1024u)
++#define N31_AVC_ST_DONE    1u
++
++#endif
+--- a/xnu/iokit/conf/files.arm	2026-12-13 02:08:27
++++ b/xnu/iokit/conf/files.arm	2026-12-13 02:08:27
+@@ -59,3 +59,4 @@
+ iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/AppleMBXDevice.cpp optional iokitcpp
+ iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/N31Peripherals.cpp optional iokitcpp
+ iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/N31BlitService.cpp optional iokitcpp
++iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/N31AvcService.cpp optional iokitcpp

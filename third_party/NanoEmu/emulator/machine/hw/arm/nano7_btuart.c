@@ -1117,7 +1117,10 @@ static bool bt_peer_command(Nano7BtUartState *s, uint16_t op,
             return false;
         }
         bt_addr_event(s, 0x0e, (uint8_t[]){ 1, op, op >> 8, 0 }, 4, NULL, 0);
-        if (s->ssp_mode) {
+        /* SSP needs both ends: the host enabled it (Write_Simple_Pairing_Mode) and the peer
+         * advertises it in its controller and host features, which NANO7_BT_PEER_NOSSP clears
+         * (Read_Remote_(Extended_)Features above).  Otherwise legacy PIN pairing. */
+        if (s->ssp_mode && !getenv("NANO7_BT_PEER_NOSSP")) {
             s->auth_step = 2;
             bt_addr_event(s, 0x31, NULL, 0, NULL, 0);   /* IO_Capability_Req */
         } else {

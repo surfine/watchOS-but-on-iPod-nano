@@ -1,0 +1,480 @@
+--- a/xnu/bsd/dev/arm/unix_syscalls.c	2026-12-13 07:05:29
++++ b/xnu/bsd/dev/arm/unix_syscalls.c	2026-12-13 07:53:16
+@@ -822,6 +822,29 @@
+             if (copyin((user_addr_t)state->r[first + 3], &band, sizeof(band)) == 0)
+                 n31_js_set_band((int)state->r[first + 1], band, p->p_pid, p->p_comm);
+         }
++        /* 0042: cmd 5 SET_JETSAM_HIGH_WATER_MARK (non-fatal, MiB in flags),
++         * 6 SET_JETSAM_TASK_LIMIT (fatal, MiB in flags), 7 SET_MEMLIMIT_PROPERTIES and
++         * 8 GET_MEMLIMIT_PROPERTIES ({int32 active; uint32 active_attr; int32 inactive;
++         * uint32 inactive_attr}, attr 0x1 = fatal), xnu-3248 kern_memorystatus.h 170-176, 236-241. */
++        {
++            extern void n31_js_set_limits(int, int, int, int, int);
++            extern void n31_js_get_limits(int, int *, int *, int *, int *);
++            int tpid = (int)state->r[first + 1];
++            int32_t lim = (int32_t)state->r[first + 2];
++            struct { int32_t act; uint32_t act_attr; int32_t inact; uint32_t inact_attr; } ml;
++            if (tpid == 0) tpid = p->p_pid;
++            if (n31_cmd == 5u || n31_cmd == 6u) {
++                n31_js_set_limits(tpid, lim, n31_cmd == 6u, lim, n31_cmd == 6u);
++            } else if (n31_cmd == 7u && state->r[first + 3] && state->r[first + 4] >= sizeof(ml)) {
++                if (copyin((user_addr_t)state->r[first + 3], &ml, sizeof(ml)) == 0)
++                    n31_js_set_limits(tpid, ml.act, ml.act_attr & 1u, ml.inact, ml.inact_attr & 1u);
++            } else if (n31_cmd == 8u && state->r[first + 3] && state->r[first + 4] >= sizeof(ml)) {
++                int a, af, i, inf;
++                n31_js_get_limits(tpid, &a, &af, &i, &inf);
++                ml.act = a; ml.act_attr = af ? 1u : 0u; ml.inact = i; ml.inact_attr = inf ? 1u : 0u;
++                (void)copyout(&ml, (user_addr_t)state->r[first + 3], sizeof(ml));
++            }
++        }
+         if (n31_msc_logged < 200u) {
+             int32_t prio = 0;
+             uint32_t cmd = state->r[first];
+@@ -1180,7 +1203,28 @@
+         uthread->uu_rval[0] = 0;
+     } else
+ #endif
++#if defined(BOARD_CONFIG_S5L8740_N31)
++    /* 0042: which jetsamproperties path launchd looks at, and what it gets back (F-037: the
++     * central file did not take effect although its name matches hw.targettype). */
++    {	/* the else branch of the special cases above, or the only statement */
++    char n31_jsp_path[128];
++    boolean_t n31_jsp = FALSE;
++    if (p->p_pid == 1 && (code == SYS_open || code == SYS_open_nocancel || code == SYS_stat64 ||
++        code == SYS_lstat64 || code == SYS_access)) {
++        size_t n31_c = 0;
++        if (copyinstr((user_addr_t)uthread->uu_arg[0], n31_jsp_path, sizeof(n31_jsp_path), &n31_c) == 0) {
++            const char *q;
++            for (q = n31_jsp_path; *q; q++)	/* no strstr in this kernel */
++                if (strncmp(q, "jetsam", 6) == 0) { n31_jsp = TRUE; break; }
++        }
++    }
+     error = (*(callp->sy_call)) (p, (void *) uthread->uu_arg, &(uthread->uu_rval[0]));
++    if (n31_jsp)
++        printf("[N31-JSP] launchd %s %s -> error=%d\n", syscallnames[code], n31_jsp_path, error);
++    }
++#else
++    error = (*(callp->sy_call)) (p, (void *) uthread->uu_arg, &(uthread->uu_rval[0]));
++#endif
+     AUDIT_SYSCALL_EXIT(code, p, uthread, error);
+ #if BOARD_CONFIG_ARMPBA8
+     if (lab_syslog_io_index)
+--- a/xnu/bsd/kern/kern_exec.c	2026-12-13 05:41:19
++++ b/xnu/bsd/kern/kern_exec.c	2026-12-13 05:41:26
+@@ -1782,6 +1782,9 @@
+ 	struct vfs_context context;
+ 	struct user__posix_spawn_args_desc px_args;
+ 	struct _posix_spawnattr px_sa;
++#if defined(BOARD_CONFIG_S5L8740_N31)
++	int n31_lim_inact = -1, n31_lim_mib = 0;	/* 0042: iOS 8+ inactive limit (MiB) */
++#endif
+ 	_posix_spawn_file_actions_t px_sfap = NULL;
+ 	_posix_spawn_port_actions_t px_spap = NULL;
+ 	struct __kern_sigaction vec;
+@@ -1886,6 +1889,8 @@
+ 					px_sa.psa_jetsam_flags = j.flags;
+ 					px_sa.psa_priority = j.prio;
+ 					px_sa.psa_high_water_mark = j.lim_act;
++					n31_lim_inact = j.lim_inact;	/* 0042: MiB, kept for N31-JS */
++					n31_lim_mib = 1;
+ 				} else {
+ 					px_sa.psa_jetsam_flags = 0;
+ 				}
+@@ -2218,19 +2223,31 @@
+ 		
+ #if defined(BOARD_CONFIG_S5L8740_N31)
+ 		if (imgp->ip_px_sa != NULL) {
+-			extern void n31_js_note_spawn(int pid, int flags, int band, int limit_mb);
++			extern void n31_js_note_spawn2(int pid, int flags, int band, int lim_act_mb, int lim_inact_mb);
+ 			static unsigned int n31_spj_logged;
+ 			if (n31_spj_logged++ < 120u)
+-				printf("[N31-SPJ] %s(%d) jetsam_flags=%#x band=%d limit=%dMB\n", p->p_comm, p->p_pid,
+-				    (unsigned)(uint16_t)px_sa.psa_jetsam_flags, px_sa.psa_priority, px_sa.psa_high_water_mark);
+-			n31_js_note_spawn(p->p_pid, (uint16_t)px_sa.psa_jetsam_flags, px_sa.psa_priority, px_sa.psa_high_water_mark);
++				printf("[N31-SPJ] %s(%d) jetsam_flags=%#x band=%d active=%dMB inactive=%dMB%s%s\n", p->p_comm, p->p_pid,
++				    (unsigned)(uint16_t)px_sa.psa_jetsam_flags, px_sa.psa_priority, px_sa.psa_high_water_mark,
++				    n31_lim_mib ? n31_lim_inact : -1,
++				    (px_sa.psa_jetsam_flags & 0x4) ? " active-fatal" : "",
++				    (px_sa.psa_jetsam_flags & 0x8) ? " inactive-fatal" : "");
++			n31_js_note_spawn2(p->p_pid, (uint16_t)px_sa.psa_jetsam_flags, px_sa.psa_priority,
++			    px_sa.psa_high_water_mark, n31_lim_mib ? n31_lim_inact : -1);
+ 		}
+ #endif
+ #if CONFIG_EMBEDDED
+ 		/* Has jetsam attributes? */
+ 		if (imgp->ip_px_sa != NULL) {
++#if defined(BOARD_CONFIG_S5L8740_N31)
++			/* 0042: the iOS 8+ attributes carry MiB; this iOS 6 list stores its
++			 * argument as hiwat_pages (resident page count).  200 MiB would become 200 pages
++			 * (800 KiB).  N31-JS enforces the MiB limits; give the old list none. */
+         		memorystatus_list_change((px_sa.psa_jetsam_flags & POSIX_SPAWN_JETSAM_USE_EFFECTIVE_PRIORITY),
++        				p->p_pid, px_sa.psa_priority, -1, n31_lim_mib ? -1 : px_sa.psa_high_water_mark);
++#else
++        		memorystatus_list_change((px_sa.psa_jetsam_flags & POSIX_SPAWN_JETSAM_USE_EFFECTIVE_PRIORITY),
+         				p->p_pid, px_sa.psa_priority, -1, px_sa.psa_high_water_mark);
++#endif
+ 		}
+ #endif
+ 	}
+--- a/xnu/bsd/kern/kern_memorystatus.c	2026-12-13 05:41:19
++++ b/xnu/bsd/kern/kern_memorystatus.c	2026-12-13 07:07:28
+@@ -2039,7 +2039,14 @@
+ #define N31_JS_BAND_KEEP	10	/* JETSAM_PRIORITY_FOREGROUND and above are never killed */
+ #define N31_JS_TRIGGER_TICKS	4	/* 2 s of exhausted memory before a kill */
+ #define N31_JS_COOLDOWN_TICKS	8	/* 4 s to see the effect of a kill */
+-static struct { int pid; int band; int limit_mb; int managed; } n31_js_tab[N31_JS_MAX];
++static struct { int pid; int band; int limit_mb; int managed; int limit_inact_mb; int flags; } n31_js_tab[N31_JS_MAX];
++/* 0042 (D-037): escalation ladder once the usual candidates are gone.  0 = old policy only.
++ * Boot-arg n31_js_ladder=1 enables it (default off until accepted). */
++static int n31_js_ladder = -1;
++/* Processes sent SIGKILL and not yet gone: never pick them again (zps1 picked syslogd
++ * pid 41 twenty-six times; the log counted each as a kill). */
++#define N31_JS_PENDING 8
++static struct { int pid; uint64_t at; char comm[MAXCOMLEN + 1]; } n31_js_pending[N31_JS_PENDING];
+ static uint32_t n31_js_kills;
+ /* Recently killed names: launchd respawns KeepAlive / on-demand daemons at once (nglr48 killed
+  * lsd 3 times in 20 s), so a name killed in the last 60 s is skipped.  Same idea as lmkd not
+@@ -2085,8 +2092,23 @@
+ 	n31_js_tab[slot].band = band;
+ 	n31_js_tab[slot].limit_mb = limit_mb;
+ 	n31_js_tab[slot].managed = 0;
++	n31_js_tab[slot].limit_inact_mb = limit_mb;
++	n31_js_tab[slot].flags = flags;
+ }
+ 
++void
++n31_js_note_spawn2(int pid, int flags, int band, int lim_act_mb, int lim_inact_mb)
++{
++	int i;
++	n31_js_note_spawn(pid, flags, band, lim_act_mb);
++	for (i = 0; i < N31_JS_MAX; i++)
++		if (n31_js_tab[i].pid == pid) {
++			n31_js_tab[i].limit_inact_mb = lim_inact_mb;
++			n31_js_tab[i].flags = flags;
++			break;
++		}
++}
++
+ /*
+  * memorystatus_control SET_PRIORITY_PROPERTIES (patches/0027).  assertiond moves an app between
+  * FOREGROUND (10) and BACKGROUND/IDLE (3/0) as it comes and goes; until now that call was a no-op,
+@@ -2200,19 +2222,162 @@
+ 	gN31StkReady = 0;
+ }
+ 
+-struct n31_js_pick { int pid; int band; uint32_t pages; char comm[MAXCOMLEN + 1]; };
++struct n31_js_pick { int pid; int band; uint32_t pages; char comm[MAXCOMLEN + 1]; int stage; int limit_mb; };
+ 
++/* memorystatus_control cmd 5/6/7/8 (xnu-3248 kern_memorystatus.h 170-176), first
++ * priority.  Limits in MiB, <= 0 means none.  Flag bits as in the spawn attributes:
++ * 0x4 active limit fatal, 0x8 inactive limit fatal. */
+ static int
++n31_js_slot(int pid)
++{
++	int i, slot = -1;
++	for (i = 0; i < N31_JS_MAX; i++) {
++		if (n31_js_tab[i].pid == pid)
++			return i;
++		if (slot < 0 && n31_js_tab[i].pid == 0)
++			slot = i;
++	}
++	if (slot < 0)
++		for (i = 0; i < N31_JS_MAX; i++) {
++			proc_t q = proc_find(n31_js_tab[i].pid);
++			if (q == PROC_NULL) { slot = i; break; }
++			proc_rele(q);
++		}
++	if (slot >= 0) {
++		n31_js_tab[slot].pid = pid; n31_js_tab[slot].band = -1; n31_js_tab[slot].managed = 0;
++		n31_js_tab[slot].limit_mb = -1; n31_js_tab[slot].limit_inact_mb = -1; n31_js_tab[slot].flags = 0;
++	}
++	return slot;
++}
++
++void n31_js_set_limits(int pid, int act_mb, int act_fatal, int inact_mb, int inact_fatal);
++void
++n31_js_set_limits(int pid, int act_mb, int act_fatal, int inact_mb, int inact_fatal)
++{
++	int s = n31_js_slot(pid);
++	if (s < 0)
++		return;
++	n31_js_tab[s].limit_mb = act_mb > 0 ? act_mb : -1;
++	n31_js_tab[s].limit_inact_mb = inact_mb > 0 ? inact_mb : -1;
++	n31_js_tab[s].flags = (n31_js_tab[s].flags & ~0xc) | (act_fatal ? 0x4 : 0) | (inact_fatal ? 0x8 : 0);
++}
++
++void n31_js_get_limits(int pid, int *act_mb, int *act_fatal, int *inact_mb, int *inact_fatal);
++void
++n31_js_get_limits(int pid, int *act_mb, int *act_fatal, int *inact_mb, int *inact_fatal)
++{
++	int i;
++	*act_mb = *inact_mb = -1; *act_fatal = *inact_fatal = 0;
++	for (i = 0; i < N31_JS_MAX; i++)
++		if (n31_js_tab[i].pid == pid) {
++			*act_mb = n31_js_tab[i].limit_mb; *inact_mb = n31_js_tab[i].limit_inact_mb;
++			*act_fatal = !!(n31_js_tab[i].flags & 0x4); *inact_fatal = !!(n31_js_tab[i].flags & 0x8);
++			return;
++		}
++}
++
++/* Footprint (private anonymous pages, osfmk/vm/vm_map.c 0042) instead of resident size. */
++extern uint32_t n31_vm_map_footprint_pages(vm_map_t map);
++static uint32_t
++n31_js_footprint(proc_t p)
++{
++	return n31_vm_map_footprint_pages(get_task_map(p->task));
++}
++static int n31_js_enforce = -1;	/* boot-arg n31_js_enforce=1: stage 0 kills, else report only */
++
++/* 0042 ladder stages (Apple xnu-3248 kern_memorystatus.c 2317-2427, 2909-2950: over-limit first,
++ * then by band from the bottom, foreground deferred but not exempt):
++ *   0  per-process fatal limit exceeded (resident > limit MiB)
++ *   1  old policy: below FOREGROUND, clean idle-exit daemons and assertiond-managed apps
++ *   2  below FOREGROUND, any non-core process (launchd relaunches KeepAlive jobs)
++ *   3  foreground apps, FOREGROUND..HOME-1, not Carousel
++ *   4  Carousel itself (launchd KeepAlive restarts it: a respring, not a hang)  D-037
++ * The core set (n31_js_core) is never picked. */
++static boolean_t
++n31_js_core(proc_t p)
++{
++	static const char *core[] = { "launchd", "kernel_task", "backboardd", "mediaserverd",
++	    "notifyd", "configd", "assertiond", "cfprefsd", "lsd", "containermanager",
++	    "keybagd", "powerd", "syslogd", NULL };
++	int i;
++	if (p->p_pid <= 1)
++		return TRUE;
++	for (i = 0; core[i]; i++)
++		if (strncmp(p->p_comm, core[i], MAXCOMLEN) == 0)
++			return TRUE;
++	return FALSE;
++}
++
++static boolean_t
++n31_js_is_pending(int pid)
++{
++	int i;
++	for (i = 0; i < N31_JS_PENDING; i++)
++		if (n31_js_pending[i].pid == pid)
++			return TRUE;
++	return FALSE;
++}
++
++static int
++n31_js_limit_mb(proc_t p, int band)
++{
++	int i, pid = p->p_pid;
++	boolean_t active;
++	/* Active as in xnu-3248 memorystatus_update_priority_locked: a dirty-tracked process is
++	 * active while dirty; any other process while at FOREGROUND or above. */
++	if (p->p_dirty & P_DIRTY_TRACK)
++		active = (p->p_dirty & P_DIRTY) ? TRUE : FALSE;
++	else
++		active = band >= N31_JS_BAND_KEEP;
++	for (i = 0; i < N31_JS_MAX; i++)
++		if (n31_js_tab[i].pid == pid) {
++			/* fatal only (flags 0x4 active-fatal, 0x8 inactive-fatal) */
++			if (active)
++				return (n31_js_tab[i].flags & 0x4) ? n31_js_tab[i].limit_mb : -1;
++			return (n31_js_tab[i].flags & 0x8) ? n31_js_tab[i].limit_inact_mb : -1;
++		}
++	return -1;
++}
++
++static int
+ n31_js_pick_cb(proc_t p, void *arg)
+ {
+ 	struct n31_js_pick *best = arg;
+-	int band;
++	int band, stage = best->stage, lim;
+ 	uint32_t pages;
+ 
+-	if (n31_js_protected(p) || (p->p_lflag & P_LEXIT) || p->task == TASK_NULL ||
+-	    n31_js_recently_killed(p->p_comm))
++	if ((p->p_lflag & P_LEXIT) || p->task == TASK_NULL || n31_js_is_pending(p->p_pid))
+ 		return PROC_RETURNED;
+ 	band = n31_js_band(p->p_pid);
++	if (stage == 0) {
++		if (n31_js_core(p))
++			return PROC_RETURNED;
++		lim = n31_js_limit_mb(p, band);
++		if (lim <= 0)
++			return PROC_RETURNED;
++		pages = n31_js_footprint(p);
++		if (lim <= 0 || pages <= (uint32_t)lim * 256u)
++			return PROC_RETURNED;
++		if (best->pid == 0 || pages > best->pages) {
++			best->pid = p->p_pid; best->band = band; best->pages = pages; best->limit_mb = lim;
++			strlcpy(best->comm, p->p_comm, sizeof(best->comm));
++		}
++		return PROC_RETURNED;
++	}
++	if (stage >= 2) {
++		if (n31_js_core(p))
++			return PROC_RETURNED;
++		if (stage == 2 && (band >= N31_JS_BAND_KEEP || strncmp(p->p_comm, "Carousel", MAXCOMLEN) == 0))
++			return PROC_RETURNED;
++		if (stage == 3 && (band < N31_JS_BAND_KEEP || band >= 16 ||
++		    strncmp(p->p_comm, "Carousel", MAXCOMLEN) == 0))
++			return PROC_RETURNED;
++		if (stage == 4 && strncmp(p->p_comm, "Carousel", MAXCOMLEN) != 0)
++			return PROC_RETURNED;
++		goto take;
++	}
++	if (n31_js_protected(p) || n31_js_recently_killed(p->p_comm))
++		return PROC_RETURNED;
+ 	if (band >= N31_JS_BAND_KEEP)
+ 		return PROC_RETURNED;
+ 	/* launchd gives every daemon band 3, so the band does not say what is expendable
+@@ -2222,6 +2387,7 @@
+ 	    ((p->p_dirty & (P_DIRTY_TRACK | P_DIRTY_ALLOW_IDLE_EXIT)) != (P_DIRTY_TRACK | P_DIRTY_ALLOW_IDLE_EXIT) ||
+ 	    (p->p_dirty & (P_DIRTY | P_DIRTY_SHUTDOWN))))
+ 		return PROC_RETURNED;	/* 0027: a background app assertiond manages is killable as is */
++take:
+ 	pages = memorystatus_task_page_count(p->task);
+ 	if (best->pid == 0 || band < best->band || (band == best->band && pages > best->pages)) {
+ 		best->pid = p->p_pid;
+@@ -2240,33 +2406,92 @@
+ 	proc_t p;
+ 	boolean_t exhausted;
+ 
++	int i, stage;
++	static const char *why[] = { "over fatal limit", "idle-exit/background", "below foreground",
++	    "foreground app", "Carousel (launchd restarts it)" };
++
++	if (n31_js_ladder < 0) {
++		int v = 0;
++		n31_js_ladder = (PE_parse_boot_argn("n31_js_ladder", &v, sizeof(v)) && v) ? 1 : 0;
++		printf("[N31-JS] ladder %s (0042, D-037)\n", n31_js_ladder ? "on" : "off");
++	}
++	/* 0042: report what happened to processes we signalled; free their slots once gone. */
++	for (i = 0; i < N31_JS_PENDING; i++) {
++		if (!n31_js_pending[i].pid)
++			continue;
++		p = proc_find(n31_js_pending[i].pid);
++		if (p == PROC_NULL) {
++			printf("[N31-JS] pid=%d %s exited (free=%u stored=%u)\n", n31_js_pending[i].pid,
++			    n31_js_pending[i].comm, vm_page_free_count, stored);
++			n31_js_pending[i].pid = 0;
++		} else
++			proc_rele(p);
++	}
+ 	if (cool) {
+ 		cool--;
+ 		return;
+ 	}
++	if (n31_js_enforce < 0) {
++		int v = 0;
++		n31_js_enforce = (PE_parse_boot_argn("n31_js_enforce", &v, sizeof(v)) && v) ? 1 : 0;
++		printf("[N31-JS] fatal limits %s (footprint = private anonymous pages)\n",
++		    n31_js_enforce ? "enforced" : "report only");
++	}
++	if (n31_js_ladder) {
++		/* Stage 0: a fatal per-process limit is fatal without global pressure (Apple
++		 * memorystatus_on_ledger_footprint_exceeded).  Measured on footprint (0042 vm_map.c),
++		 * not resident size, which includes the shared cache.  Enforced only with
++		 * n31_js_enforce=1 until the limits are accepted on this 62 MiB device. */
++		static int last_pid;
++		bzero(&best, sizeof(best));
++		best.stage = 0;
++		proc_iterate(PROC_ALLPROCLIST, n31_js_pick_cb, &best, NULL, NULL);
++		if (best.pid && n31_js_enforce)
++			goto kill;
++		if (best.pid && best.pid != last_pid) {
++			last_pid = best.pid;
++			printf("[N31-JS] over limit (report only): pid=%d %s band=%d footprint=%uK limit=%dMB\n",
++			    best.pid, best.comm, best.band, best.pages * 4u, best.limit_mb);
++		}
++	}
+ 	exhausted = (used >= N31_MP_CRIT_USED) ||
+ 	    (vm_page_free_count <= 150u && !n31_zpager_can_compress());
+ 	hot = exhausted ? hot + 1 : 0;
+ 	if (hot < N31_JS_TRIGGER_TICKS)
+ 		return;
+ 	hot = 0;
+-	bzero(&best, sizeof(best));
+-	proc_iterate(PROC_ALLPROCLIST, n31_js_pick_cb, &best, NULL, NULL);
++	for (stage = 1; stage <= (n31_js_ladder ? 4 : 1); stage++) {
++		bzero(&best, sizeof(best));
++		best.stage = stage;
++		proc_iterate(PROC_ALLPROCLIST, n31_js_pick_cb, &best, NULL, NULL);
++		if (best.pid)
++			break;
++	}
+ 	if (best.pid == 0) {
+ 		printf("[N31-JS] exhausted (used=%u%% stored=%u free=%u) but no killable process\n",
+ 		    used, stored, vm_page_free_count);
+ 		cool = N31_JS_COOLDOWN_TICKS;
+ 		return;
+ 	}
++kill:
+ 	p = proc_find(best.pid);
+ 	if (p != PROC_NULL) {
+ 		n31_js_kills++;
+-		printf("[N31-JS] kill #%u pid=%d %s band=%d resident=%uK (used=%u%% stored=%u free=%u)\n",
+-		    n31_js_kills, best.pid, best.comm, best.band, best.pages * 4u, used, stored, vm_page_free_count);
++		printf("[N31-JS] SIGKILL #%u pid=%d %s band=%d %s=%uK stage=%d (%s) (used=%u%% stored=%u free=%u)\n",
++		    n31_js_kills, best.pid, best.comm, best.band, best.stage ? "resident" : "footprint",
++		    best.pages * 4u, best.stage, why[best.stage],
++		    used, stored, vm_page_free_count);
+ 		psignal(p, SIGKILL);
+ 		proc_rele(p);
+ 		strlcpy(n31_js_recent[n31_js_kills % N31_JS_RECENT].comm, best.comm, MAXCOMLEN + 1);
+ 		n31_js_recent[n31_js_kills % N31_JS_RECENT].at = mach_absolute_time();
++		for (i = 0; i < N31_JS_PENDING; i++)
++			if (!n31_js_pending[i].pid) {
++				n31_js_pending[i].pid = best.pid;
++				n31_js_pending[i].at = mach_absolute_time();
++				strlcpy(n31_js_pending[i].comm, best.comm, sizeof(n31_js_pending[i].comm));
++				break;
++			}
+ 	}
+ 	cool = N31_JS_COOLDOWN_TICKS;
+ }
+--- a/xnu/osfmk/vm/vm_map.c	2026-12-13 07:05:29
++++ b/xnu/osfmk/vm/vm_map.c	2026-12-13 07:05:50
+@@ -13293,3 +13293,45 @@
+ 	return TRUE;
+ }
+ #endif /* !CONFIG_EMBEDDED */
++
++#if defined(BOARD_CONFIG_S5L8740_N31)
++/*
++ * Patch 0042 (F-037, "footprint first"): an approximation of phys_footprint for
++ * jetsam limits.  Resident size counts the shared cache and every mapped file, which every
++ * process shares; Apple's per-process limits (5-9 MiB for most daemons) are against private
++ * anonymous memory.  Count resident pages of internal (anonymous) objects mapped by this map,
++ * skipping submaps (shared region) and file-backed objects; an object referenced from more than
++ * one place is charged pro rata.  Pages already compressed into the zpager are not attributed
++ * (the zpager keeps no per-object count); the global zpager stats cover them.  Unlocked reads of
++ * object fields: a statistic, not an invariant.
++ */
++uint32_t n31_vm_map_footprint_pages(vm_map_t map);
++uint32_t
++n31_vm_map_footprint_pages(vm_map_t map)
++{
++	vm_map_entry_t e;
++	uint32_t n = 0;
++
++	if (map == VM_MAP_NULL)
++		return 0;
++	vm_map_lock_read(map);
++	for (e = vm_map_first_entry(map); e != vm_map_to_entry(map); e = e->vme_next) {
++		vm_object_t o;
++		uint32_t rc, epages;
++		int refs;
++		if (e->is_sub_map)
++			continue;
++		o = e->object.vm_object;
++		if (o == VM_OBJECT_NULL || !o->internal)
++			continue;
++		rc = o->resident_page_count;
++		epages = (uint32_t)((e->vme_end - e->vme_start) >> PAGE_SHIFT);
++		if (rc > epages)
++			rc = epages;
++		refs = o->ref_count;
++		n += (refs > 1) ? rc / (uint32_t)refs : rc;
++	}
++	vm_map_unlock_read(map);
++	return n;
++}
++#endif

@@ -62,8 +62,10 @@ static void capture_nal(AvcDec *s)
  * The hardware writes a picture into its own buffers as it decodes it, in decode order.
  * libavcodec outputs pictures in display order, up to the reorder depth later, so the
  * model does not wait for output: get_buffer2 notes the buffer the decoder takes for the
- * picture of this packet, and once avcodec_send_packet has returned (one complete access
- * unit per packet, single thread) that buffer holds the reconstructed picture.
+ * picture, and once avcodec_send_packet has returned (single thread) that buffer holds every
+ * slice decoded so far. Each slice is its own packet (AV_CODEC_FLAG2_CHUNKS), as each slice
+ * is its own kick on the engine, and the picture is written after every slice, so after the
+ * last slice of a picture the guest buffers hold all of it.
  */
 static int get_buffer(AVCodecContext *ctx, AVFrame *f, int flags)
 {
@@ -110,7 +112,7 @@ static void keep_params(AvcDec *s)
     s->params_buf = q; s->params_len += s->nal_len;
 }
 
-static int send_slice(AvcDec *s, uint32_t ids)
+static int send_slice(AvcDec *s, uint32_t ids, int first)
 {
     AVPacket *pkt = s->pkt;
     AVFrame *f = s->frame;
@@ -121,11 +123,10 @@ static int send_slice(AvcDec *s, uint32_t ids)
     if (s->params_len) memcpy(pkt->data, s->params_buf, s->params_len);
     memcpy(pkt->data + s->params_len, s->nal, s->nal_len);
     s->params_len = 0;
-    s->cur = NULL;
+    if (first) s->cur = NULL;                /* a new picture: get_buffer2 names its buffer */
     if (avcodec_send_packet(s->codec, pkt) < 0) err = -1;
     if (s->cur) write_picture(s, s->cur, ids);
     else err = -1;
-    s->cur = NULL;
     while (avcodec_receive_frame(s->codec, f) == 0)   /* display order: not needed, drop */
         av_frame_unref(f);
     return err;
@@ -136,9 +137,9 @@ static void kick(AvcDec *s)
 {
     uint32_t st = ST_DONE;
     if (s->nal_type == 1 || s->nal_type == 5) {
-        if (s->nal_len > 5 && first_mb(s->nal + 4, s->nal_len - 4) != 0) s->multislice++;
-        else s->pictures++;
-        if (send_slice(s, R(0x106c) & 0xffff) < 0) { st |= ST_VLC; s->errors++; }
+        int first = !(s->nal_len > 5 && first_mb(s->nal + 4, s->nal_len - 4) != 0);
+        if (first) s->pictures++; else s->multislice++;
+        if (send_slice(s, R(0x106c) & 0xffff, first) < 0) { st |= ST_VLC; s->errors++; }
     }
     R(0x1074) = st;
     set_irq(s, 1);
@@ -156,6 +157,8 @@ int avcd_init(AvcDec *s, avcb_fetch_fn fetch, avcd_write_fn store, avcd_irq_fn i
     ctx->thread_count = 1;                   /* the picture must be complete when send_packet returns */
     ctx->opaque = s;
     ctx->get_buffer2 = get_buffer;
+    ctx->flags2 |= AV_CODEC_FLAG2_CHUNKS;    /* one slice per packet; the frame ends at its last MB */
+    ctx->error_concealment = 0;              /* a picture is only partly decoded until its last slice */
     if (avcodec_open2(ctx, c, NULL) < 0) { avcodec_free_context(&ctx); return -1; }
     s->codec = ctx;
     s->pkt = av_packet_alloc();
@@ -167,7 +170,7 @@ void avcd_reset(AvcDec *s)
 {
     memset(s->regs, 0, sizeof(s->regs));
     avcb_init(&s->bits, s->fetch, s->opaque);
-    s->nal_len = 0; s->nal_type = 0; s->params_len = 0;
+    s->nal_len = 0; s->nal_type = 0; s->params_len = 0; s->cur = NULL;
     if (s->codec) avcodec_flush_buffers(s->codec);
     set_irq(s, 0);
 }

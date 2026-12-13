@@ -1,0 +1,141 @@
+--- a/xnu/iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/N31Peripherals.cpp	2026-12-13 05:39:43
++++ b/xnu/iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/N31Peripherals.cpp	2026-12-13 07:06:34
+@@ -1561,9 +1561,13 @@
+ 
+ class AppleKeyStoreUserClient : public IOUserClient {
+     OSDeclareDefaultStructors(AppleKeyStoreUserClient);
++    mach_port_t notifyPort[2];   /* patch 0041: keybagd registers refCon 0x2A / 0x2B */
++    int32_t assertions;          /* patch 0041: lock assertions this client holds (sel 26 / 27) */
+ public:
+     virtual IOReturn externalMethod(uint32_t selector, IOExternalMethodArguments *args,
+                                     IOExternalMethodDispatch *dispatch, OSObject *target, void *reference);
++    virtual IOReturn registerNotificationPort(mach_port_t port, UInt32 type, io_user_reference_t refCon);
++    virtual IOReturn clientClose(void);
+ };
+ 
+ class AppleKeyStore : public IOService {
+@@ -1613,6 +1617,31 @@
+ OSDefineMetaClassAndStructors(AppleMobileFileIntegrity, IOService);
+ OSDefineMetaClassAndStructors(AppleDiagnosticDataAccessReadOnly, IOService);
+ 
++/* Patch 0041 (F-035).  The simulated keybag has no passcode and has been unlocked
++ * since boot; every lock-state answer is derived from this one model.
++ * 13V604 MobileKeyBag MKBGetDeviceLockState(NULL) calls selector 17 with a 42-byte
++ * structure output (0x21F15776, length checked == 0x2A at 0x21F1577E) and returns the
++ * 32-bit word at +4 (0x21F0E97A).  Consumers: MCPasscodeManager isPasscodeSet is
++ * "state != 3" (0x2301DFCC); Carousel isPasscodeLocked is "state in 1..2" (0xAC8C).
++ * So 0 = passcode set and unlocked, 1/2 = locked, 3 = no passcode.  The old stub
++ * wrote only a scalar; XNU zeroes the reply, Carousel read 0 ("passcode set, not
++ * locked") and looped 26 -> 32 -> 27 forever trying to lock.
++ * The other 38 bytes are not known (MKBGetDeviceLockStateInfo reads ls/boff/fa/pb/sw
++ * from them); they stay zero: inference, not verified against original AKS. */
++enum { kN31AksLockStateStructSize = 0x2A };
++static const bool kN31AksHasPasscode = false;
++static const bool kN31AksLocked = false;
++static uint32_t n31_aks_mkb_lock_state(void)
++{
++    if (!kN31AksHasPasscode) return 3;
++    return kN31AksLocked ? 1 : 0;
++}
++static uint32_t n31_aks_selector7_flags(void)
++{
++    /* locked 0x01, no_pin 0x02, been_unlocked 0x04 (bit 2 confirmed in MobileKeyBag) */
++    return (kN31AksHasPasscode ? 0 : 0x02) | 0x04 | (kN31AksLocked ? 0x01 : 0);
++}
++
+ static const uint8_t kN31AksMagic[8] = { 'N', '3', '1', 'A', 'K', 'S', '0', '1' };
+ static const uint8_t kN31AksMask[32] = {
+     0x4e, 0x33, 0x31, 0x4b, 0x65, 0x79, 0x53, 0x74,
+@@ -1669,7 +1698,7 @@
+     }
+ 
+     case 7: /* GetLockState: 0x06 = no_pin (0x02) | been_unlocked (0x04), locked (0x01)=0 */
+-        if (args->scalarOutputCount >= 1) args->scalarOutput[0] = 0x06;
++        if (args->scalarOutputCount >= 1) args->scalarOutput[0] = n31_aks_selector7_flags();
+         return kIOReturnSuccess;
+ 
+     case 10: { /* KeyWrap: inKey (N bytes) -> outBuf (N + 8 bytes) */
+@@ -1703,15 +1732,80 @@
+         if (args->scalarOutputCount >= 1) args->scalarOutput[0] = 0;
+         return kIOReturnSuccess;
+ 
+-    case 17: /* device lock state: 0 = unlocked */
+-    case 35: /* iOS 10 extended lock state: 0 = unlocked */
+-        if (args->scalarOutputCount >= 1) args->scalarOutput[0] = 0;
++    case 17: /* device lock state */
++    case 35: { /* extended lock state; 13V604 uses the same 42-byte structure (0x21F157EE) */
++        uint32_t state = n31_aks_mkb_lock_state();
++        if (args->structureOutput && args->structureOutputSize >= kN31AksLockStateStructSize) {
++            bzero(args->structureOutput, kN31AksLockStateStructSize);
++            memcpy((uint8_t *)args->structureOutput + 4, &state, sizeof(state));
++            args->structureOutputSize = kN31AksLockStateStructSize;
++        }
++        /* Older callers read a scalar: keep it, as the same derived state. */
++        if (args->scalarOutputCount >= 1) args->scalarOutput[0] = state;
++        static unsigned logs;
++        if (logs++ < 4)
++            IOLog("AppleKeyStore: lock state sel=%u -> %u (struct %u B, scalars %u)\n", (unsigned)selector,
++                  (unsigned)state, (unsigned)args->structureOutputSize, (unsigned)args->scalarOutputCount);
+         return kIOReturnSuccess;
++    }
+ 
++    case 32: /* lock device now (MKBLockDeviceNow, 0x21F158A8; selector 8 stays in the success list above) */
++        /* No passcode: there is nothing to lock.  Succeed without inventing a lock
++         * transition (no locked bit, unlocked-since-boot kept).  Count it so a
++         * remaining caller loop is visible. */
++        {
++            static uint32_t n;
++            uint32_t c = __sync_add_and_fetch(&n, 1);
++            if (c <= 3 || !(c & (c - 1)))
++                IOLog("AppleKeyStore: lock request sel=%u pid=%d total=%u (no passcode, no-op)\n",
++                      (unsigned)selector, proc_selfpid(), c);
++        }
++        return kIOReturnSuccess;
++
++    case 26: /* hold lock assertion (3 scalars, MobileKeyBag 0x21F14D2E) */
++    case 27: /* drop lock assertion (2 scalars, 0x21F14D9C) */ {
++        /* track the holder's count so the assertion has a lifetime and is
++         * dropped with the client.  With no passcode it delays nothing (state 3 never locks). */
++        static unsigned n31_aks_alog;
++        if (selector == 26) assertions++;
++        else if (assertions > 0) assertions--;
++        if (n31_aks_alog++ < 8 || (n31_aks_alog & (n31_aks_alog - 1)) == 0)
++            IOLog("AppleKeyStore: assertion %s pid=%d held=%d total=%u\n", selector == 26 ? "take" : "drop",
++                  proc_selfpid(), (int)assertions, n31_aks_alog);
++        return kIOReturnSuccess;
++    }
++
+     default:
+         IOLog("AppleKeyStore: unhandled selector=%u\n", (unsigned)selector);
+         return kIOReturnSuccess;
+     }
++}
++
++IOReturn AppleKeyStoreUserClient::registerNotificationPort(mach_port_t port, UInt32 type,
++                                                           io_user_reference_t refCon)
++{
++    /* keybagd (0x17006, 0x1AD98) registers type 0 with refCon 0x2A and 0x2B; it logs
++     * "Can't register for notifications with AppleKeyStore" when this fails.  The
++     * original AKS message format is not known, so ports are kept (and released on
++     * close) but nothing is sent: with no passcode the lock state never changes. */
++    unsigned slot = (refCon == 0x2B) ? 1 : 0;
++    if (notifyPort[slot] && notifyPort[slot] != port) releaseNotificationPort(notifyPort[slot]);
++    notifyPort[slot] = port;
++    IOLog("AppleKeyStore: notification port registered type=%u refCon=0x%llx pid=%d\n",
++          (unsigned)type, (unsigned long long)refCon, proc_selfpid());
++    return kIOReturnSuccess;
++}
++
++IOReturn AppleKeyStoreUserClient::clientClose(void)
++{
++    for (unsigned i = 0; i < 2; ++i)
++        if (notifyPort[i]) { releaseNotificationPort(notifyPort[i]); notifyPort[i] = 0; }
++    if (assertions > 0) {
++        IOLog("AppleKeyStore: client closed holding %d lock assertion(s), dropped\n", (int)assertions);
++        assertions = 0;
++    }
++    terminate();
++    return kIOReturnSuccess;
+ }
+ 
+ IOReturn AppleKeyStore::newUserClient(task_t owningTask, void *securityID, UInt32 type,

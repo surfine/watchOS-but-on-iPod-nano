@@ -283,6 +283,11 @@ static void (*p_CGDataProviderRelease)(void *);
 static void *g_rgb;
 static void (*p_dispatch_async_f)(void *, void *, void (*)(void *));
 static void *p_main_q;
+static char g_selface[40];  /* probe word "selface=<class substring>": test-only face selection */
+static int g_cxscale;        /* complications one size up (default on; "nocxscale" turns it off) */
+static int g_modfit;         /* 2: stretch Modular to the screen (default), 1: "modlog" log only, 0: "nomodfit" */
+static int g_novidfill;  /* probe word "novidfill": keep AVPlayerLayer's default gravity */
+static int g_noavc;      /* probe word "noavc": leave avc1 without a decoder (ng_avc.c) */
 static int g_vidlog, g_novidfix;      /* probe word "vidlog": AVPlayerItem status/error for the Motion and Time-Lapse faces */
 static int g_wdlog;       /* probe word "wdlog": log what Carousel's transaction watchdog fires on (F-030) */
 static int g_mbxrt;       /* probe word "mbxrt": keep the RT boost AppleMBXDevice gives the first submitter */
@@ -1884,8 +1889,63 @@ static void install_sk2x(void) {
  * Apple's own -setSelectedFaceIndex:.  Later boots never touch the selection: a user who picks
  * the Hermes face keeps it. */
 static void (*orig_lib_load)(id, SEL);
+static id g_sel_face;   /* selface: the library face picked in hook_lib_load (owned by the library) */
+/* Selecting in the library alone does not change the face on screen (accT/accM showed Utility):
+ * NTKClockViewController keeps its own visible face.  Apple's path is
+ * -[NTKClockViewController _selectFaceFromLibrary:] (= setSelectedFace: + _makeSelectedLibraryFaceVisible),
+ * so call that once the clock view controller is on screen. */
+static void (*orig_cvc_vda)(id, SEL, signed char);
+static id g_cvc;          /* the NTKClockViewController once it has appeared */
+static int g_sel_applied;
+/* accT2/accM2: the clock view appeared before the library finished loading, so the face was not
+ * picked yet at viewDidAppear:.  Whichever comes second applies the selection, on the main thread. */
+/* the probe text is lowercased when read (flag_on), so match class names without case */
+static int has_sub_ci(const char *h, const char *n) {
+    for (; *h; h++) {
+        const char *a = h, *b = n;
+        while (*a && *b && ((*a | 32) == (*b | 32))) { a++; b++; }
+        if (!*b) return 1;
+    }
+    return 0;
+}
+static void selface_apply(const char *who) {
+    if (g_sel_applied || !g_cvc || !g_sel_face) return;
+    g_sel_applied = 1;
+    int ok = MSG(signed char, id, SEL, SEL)(g_cvc, SELR("respondsToSelector:"), SELR("_selectFaceFromLibrary:"));
+    if (ok) MSG(void, id, SEL, SEL, id, signed char)(g_cvc, SELR("performSelectorOnMainThread:withObject:waitUntilDone:"),
+                                                       SELR("_selectFaceFromLibrary:"), g_sel_face, 0);
+    g_ln = 0; lb_s(ok ? "[NGLR] selface: NTKClockViewController _selectFaceFromLibrary: called from "
+                      : "[NGLR] selface: _selectFaceFromLibrary: missing, from "); lb_s(who); lb_flush();
+}
+static void hook_cvc_vda(id self, SEL _cmd, signed char anim) {
+    orig_cvc_vda(self, _cmd, anim);
+    if (!g_cvc) { g_cvc = self; lg("selface: NTKClockViewController appeared"); }
+    selface_apply("viewDidAppear");
+}
 static void hook_lib_load(id self, SEL _cmd) {
     orig_lib_load(self, _cmd);
+    /* Test harness: "selface=<substring>" selects the first library face whose class name contains
+     * it (e.g. selface=Timelapse), with Apple's own -setSelectedFaceIndex:, once per boot.  Swiping
+     * through the switcher was not reliable enough to reach a given face (vav12-vav17). */
+    static int sel_done;
+    if (g_selface[0] && !sel_done) {
+        long nf = MSG(long, id, SEL)(self, SELR("numberOfLibraryFaces"));
+        g_ln = 0; lb_s("[NGLR] selface: faces="); lb_d(nf);
+        for (long i = 0; i < nf; i++) {
+            id f = MSG(id, id, SEL, long)(self, SELR("libraryFaceAtIndex:"), i);
+            static const char *(*cnf)(const void *); static const void *(*ocf)(const void *);
+            if (!cnf) { cnf = (const char *(*)(const void *))dlsym(RTLD_DEFAULT, "class_getName");
+                        ocf = (const void *(*)(const void *))dlsym(RTLD_DEFAULT, "object_getClass"); }
+            const char *cn = (f && cnf && ocf) ? cnf(ocf(f)) : "";
+            lb_s(" "); lb_d(i); lb_s(":"); lb_s(cn);
+            if (!sel_done && cn && has_sub_ci(cn, g_selface)) {
+                MSG(void, id, SEL, long)(self, SELR("setSelectedFaceIndex:"), i);
+                g_sel_face = f; sel_done = 1; lb_s("<-selected");
+            }
+        }
+        lb_flush();
+        selface_apply("library load");
+    }
     static const char *mk = "/var/mobile/Library/Preferences/n31.zeuslist.done";
     int fd = p_open(mk, 0 /* O_RDONLY */, 0);
     if (fd >= 0) { p_close(fd); return; }
@@ -1899,9 +1959,101 @@ static void hook_lib_load(id self, SEL _cmd) {
     g_ln = 0; lb_s("[NGLR] zeuslist: first library faces="); lb_d(n); lb_s(" first style="); lb_d(st);
     lb_s(" selected "); lb_d(sel); lb_s(" -> "); lb_d(MSG(long, id, SEL)(self, SELR("selectedFaceIndex"))); lb_flush();
 }
+/* Modular (NTKDigitalModularFaceView) lays out its time row, large module and bottom row of small
+ * modules from per-device constants for a 4:5 watch screen: on 240x432 they fill only the top ~200 pt
+ * and leave the rest black.  -_loadLayoutRules calls -_loadLayoutRulesForState:withTopGap:
+ * largeModuleHeight: once per state (0 normal, 1 edit) with the gap above the large module and its
+ * height (r2 = state, s0 = topGap, s1 = largeModuleHeight; NanoTimeKit 13V604 0x2dd4b0e8).  The small
+ * row sits right under the large module, so giving the large module the spare height moves that row
+ * to the bottom edge without touching any other measurement. */
+static void (*orig_mod_llr)(id, SEL, long, float, float);
+static float g_mod_extra;   /* spare height measured on the first call (0 until then) */
+static void hook_mod_llr(id self, SEL _cmd, long state, float gap, float large) {
+    cg_rect b = MSG(cg_rect, id, SEL)(self, SELR("bounds"));
+    float add = 0;
+    if (g_modfit == 2 && b.h > b.w * 1.4f) {
+        /* Only the widths follow the screen: the heights are the 42 mm watch's own points, so the
+         * layout ends near y = 200 (mA: bottom row at 185-199).  Everything below that is spare and
+         * lengthens the large module, whose text is top-aligned, so the small-module row lands on the
+         * bottom edge.  topGap is the gap above the time row (mB: adding to it pushed the time down),
+         * so it stays as Apple set it. */
+        float spare = b.h - 200.0f;
+        if (spare > 0) { add = spare; g_mod_extra = spare; }
+    }
+    orig_mod_llr(self, _cmd, state, gap, large + add);
+    g_ln = 0; lb_s("[NGLR] modfit state="); lb_d(state); lb_s(" bounds="); lb_d((long)b.w); lb_s("x"); lb_d((long)b.h);
+    lb_s(" topGap*10="); lb_d((long)(gap * 10)); lb_s(" large*10="); lb_d((long)((large + add) * 10));
+    lb_s(" added*10="); lb_d((long)(add * 10)); lb_flush();
+}
+static void install_modfit(void) {
+    Class c = p_getClass("NTKDigitalModularFaceView");
+    if (c) orig_mod_llr = (__typeof__(orig_mod_llr))p_replace(c, SELR("_loadLayoutRulesForState:withTopGap:largeModuleHeight:"),
+                                                          (IMP)hook_mod_llr, "v20@0:4l8f12f16");
+    lg(orig_mod_llr ? "modfit: NTKDigitalModularFaceView layout hooked" : "modfit: NTKDigitalModularFaceView missing");
+}
+/* cxscale: complications one size up.  Their fonts and keylines are the 42 mm watch's points, but
+ * every dial is drawn to the 240 pt screen width (1.54x the watch), so next to the dial they look a
+ * size too small.  After NanoTimeKit has placed a complication (-[NTKFaceView
+ * _layoutComplicationViewWithWrapper:forSlot:]), scale its wrapper by CX_K:
+ *  - a narrow one grows from its edge nearest the screen edge (corner and edge complications grow
+ *    inward, a centred one grows evenly), so it never leaves the screen;
+ *  - a wide one (more than 60% of the face) keeps its frame: its bounds shrink by CX_K and the scale
+ *    brings it back, so the text is larger but the box does not move or grow.
+ * The transform is reset before Apple's layout runs, so frame arithmetic always starts clean. */
+#define CX_K 1.18f
+typedef struct { float a, b, c, d, tx, ty; } cg_affine;
+typedef struct { float x, y; } cx_pt;
+static void (*orig_cx_layout)(id, SEL, id, id);
+static void hook_cx_layout(id self, SEL _cmd, id wrap, id slot) {
+    /* the wrapper is an NSObject (uC: -setTransform: unrecognized); the view it places is
+     * -viewForLayout, a subview of the face's complication container */
+    id v = 0;
+    if (wrap && MSG(signed char, id, SEL, SEL)(wrap, SELR("respondsToSelector:"), SELR("viewForLayout")))
+        v = MSG(id, id, SEL)(wrap, SELR("viewForLayout"));
+    if (v && !MSG(signed char, id, SEL, SEL)(v, SELR("respondsToSelector:"), SELR("setTransform:"))) v = 0;
+    cg_affine ident = { 1, 0, 0, 1, 0, 0 };
+    if (v) MSG(void, id, SEL, cg_affine)(v, SELR("setTransform:"), ident);
+    orig_cx_layout(self, _cmd, wrap, slot);
+    if (!v) { static int m; if (m++ < 5) lg("cxscale: wrapper without a view"); return; }
+    wrap = v;
+    id sv = MSG(id, id, SEL)(v, SELR("superview"));
+    cg_rect fb = MSG(cg_rect, id, SEL)(sv ? sv : self, SELR("bounds"));
+    cg_rect f = MSG(cg_rect, id, SEL)(wrap, SELR("frame"));
+    { static int n; if (n++ < 8) { g_ln = 0; lb_s("[NGLR] cxscale #"); lb_d(n); lb_s(" frame "); lb_d((long)f.x); lb_s(","); lb_d((long)f.y);
+        lb_s(" "); lb_d((long)f.w); lb_s("x"); lb_d((long)f.h); lb_s(" in "); lb_d((long)fb.w); lb_s("x"); lb_d((long)fb.h); lb_flush(); } }
+    if (f.w <= 1 || f.h <= 1 || fb.w <= 1) return;
+    cg_affine k = { CX_K, 0, 0, CX_K, 0, 0 };
+    cx_pt c = { f.x + f.w / 2, f.y + f.h / 2 };
+    if (f.w > fb.w * 0.6f) {
+        cg_rect nb = { 0, 0, f.w / CX_K, f.h };      /* same width on screen, taller text */
+        nb.h = f.h;                                    /* height grows: keep the top edge */
+        MSG(void, id, SEL, cg_rect)(wrap, SELR("setBounds:"), nb);
+        MSG(void, id, SEL, cg_affine)(wrap, SELR("setTransform:"), k);
+        c.y = f.y + f.h * CX_K / 2;
+        if (f.y + f.h * CX_K > fb.h) c.y = f.y + f.h - f.h * CX_K / 2;   /* bottom-anchored if it would spill */
+        MSG(void, id, SEL, cx_pt)(wrap, SELR("setCenter:"), c);
+        return;
+    }
+    float gw = f.w * (CX_K - 1), gh = f.h * (CX_K - 1);
+    if (f.x + f.w / 2 < fb.w * 0.33f) c.x += gw / 2;                  /* left: keep left edge */
+    else if (f.x + f.w / 2 > fb.w * 0.67f) c.x -= gw / 2;             /* right: keep right edge */
+    if (f.y + f.h / 2 < fb.h * 0.33f) c.y += gh / 2;                  /* top: keep top edge */
+    else if (f.y + f.h / 2 > fb.h * 0.67f) c.y -= gh / 2;             /* bottom: keep bottom edge */
+    MSG(void, id, SEL, cg_affine)(wrap, SELR("setTransform:"), k);
+    MSG(void, id, SEL, cx_pt)(wrap, SELR("setCenter:"), c);
+}
+static void install_cxscale(void) {
+    Class c = p_getClass("NTKFaceView");
+    if (c) orig_cx_layout = (__typeof__(orig_cx_layout))p_replace(c, SELR("_layoutComplicationViewWithWrapper:forSlot:"),
+                                                              (IMP)hook_cx_layout, "v16@0:4@8@12");
+    lg(orig_cx_layout ? "cxscale: NTKFaceView complication layout hooked" : "cxscale: NTKFaceView method missing");
+}
 static void install_zeuslist(void) {
     Class fl = p_getClass("NTKFaceLibrary");
     if (fl) orig_lib_load = (__typeof__(orig_lib_load))p_replace(fl, SELR("_loadLibraryFaces"), (IMP)hook_lib_load, "v8@0:4");
+    Class cvc = p_getClass("NTKClockViewController");
+    if (g_selface[0] && cvc) orig_cvc_vda = (__typeof__(orig_cvc_vda))p_replace(cvc, SELR("viewDidAppear:"), (IMP)hook_cvc_vda, "v12@0:4c8");
+    if (g_selface[0]) lg(orig_cvc_vda ? "selface: NTKClockViewController viewDidAppear: hooked" : "selface: NTKClockViewController missing");
     lg(orig_lib_load ? "zeuslist installed (Hermes face listed, not selected by default)" : "zeuslist: NTKFaceLibrary _loadLibraryFaces missing");
 }
 static int g_face45;
@@ -2157,6 +2309,14 @@ static int flag_on(void) {
         g_wdlog = has_sub(b, "wdlog");
         g_vidlog = has_sub(b, "vidlog");
         g_novidfix = has_sub(b, "novidfix");
+        g_noavc = has_sub(b, "noavc");
+        g_novidfill = has_sub(b, "novidfill");
+        /* on by default (2026-12-13, mD/uE): "nomodfit" / "nocxscale" turn them off, "modlog" logs only */
+        g_modfit = has_sub(b, "nomodfit") ? 0 : has_sub(b, "modlog") ? 1 : 2;
+        g_cxscale = !has_sub(b, "nocxscale");
+        { const char *q = 0; for (const char *t = b; *t; t++) if (!strncmp(t, "selface=", 8)) { q = t + 8; break; }
+          unsigned k = 0; if (q) while (q[k] && q[k] != ' ' && q[k] != '\n' && k + 1 < sizeof g_selface) { g_selface[k] = q[k]; k++; }
+          g_selface[k] = 0; }
         return (has_sub(b, "nglr") ? 1 : 0) | (has_sub(b, "img2x") ? 2 : 0) | (has_sub(b, "nosnap") ? 4 : 0) | (has_sub(b, "memwarn") ? 8 : 0) | (has_sub(b, "snapflush") ? 16 : 0) | (has_sub(b, "viewlife") ? 32 : 0) | (has_sub(b, "bbsw") ? 64 : 0) | (has_sub(b, "linklife") ? 128 : 0) | (has_sub(b, "noorblp") ? 256 : 0) | (has_sub(b, "nightlog") ? 512 : 0) | (has_sub(b, "snappool") ? 1024 : 0) | (has_sub(b, "ctxrr") ? 2048 : 0) | (has_sub(b, "commitdrain") ? 4096 : 0) | (has_sub(b, "drainvc") ? 8192 : 0) | (has_sub(b, "chglog") ? 16384 : 0) | (has_sub(b, "skprobe") ? 32768 : 0) | (has_sub(b, "scrlog") ? 65536 : 0) | (has_sub(b, "geolog") ? 131072 : 0) | (has_sub(b, "face45") ? 262144 : 0) | (has_sub(b, "f45card") ? 524288 : 0) | (has_sub(b, "sk2x") ? 1048576 : 0) | (has_sub(b, "uidump") ? 2097152 : 0) | (has_sub(b, "zss") ? 4194304 : 0) | (has_sub(b, "zeuslist") ? 8388608 : 0) | (has_sub(b, "hexpack") ? 16777216 : 0) | (has_sub(b, "zoomprobe") ? 33554432 : 0) | (has_sub(b, "svclog") ? 67108864 : 0) | (has_sub(b, "crownlog") ? 134217728 : 0) | (has_sub(b, "shdump") ? 268435456 : 0) | (has_sub(b, "aotcheck") ? 536870912 : 0) | (has_sub(b, "noaot") ? 1073741824 : 0);
     }
     return 0;
@@ -2234,7 +2394,7 @@ static void install_bbsw(void) {
 #define RS(var, name) var = (__typeof__(var))dlsym(RTLD_DEFAULT, name)
 
 
-/* orblp: long press in place of Force Touch, through Apple's own fallback (INTENT-LEDGER U37).
+/* orblp: long press in place of Force Touch, through Apple's own fallback.
  * PepperUICore 13V604 already has it: -[ORBTapGestureRecognizer touchesBegan:withEvent:] reads a
  * once-computed flag = !+[PUICApplication supportsOrb]; when set it runs
  * -_updateLongPressForTouchesBegan:event:, which drives the Orb progress from a 0.65 s timer
@@ -3456,6 +3616,27 @@ static void vt_try_codecs(void) {
         if (ses) VTDecompressionSessionInvalidate(ses);   /* one-off test: the two objects leak */
     }
 }
+/* Face videos fill the screen (D-022 superseded by the H.264 engine, 2026-12-13).  The Motion and
+ * Time-Lapse clips are 272x340, the shape of the watch screen, and NanoTimeKit leaves its AVPlayerLayer
+ * at the default AVLayerVideoGravityResizeAspect: on a watch fit and fill are the same.  On the
+ * 240x432 nano, fit letterboxes the video while the face's own poster/preview fills the screen, so
+ * every AVPlayerLayer in Carousel is set to ResizeAspectFill when it gets its player (crops the sides,
+ * like the preview).  Probe word "novidfill" keeps Apple's default. */
+static IMP g_vf_setplayer; static unsigned g_vf_n;
+static void hv_setplayer(id self, SEL c, id player) {
+    ((void (*)(id, SEL, id))g_vf_setplayer)(self, c, player);
+    id *fill = (id *)dlsym(RTLD_DEFAULT, "AVLayerVideoGravityResizeAspectFill");
+    if (player && fill && *fill) {
+        MSG(void, id, SEL, id)(self, SELR("setVideoGravity:"), *fill);
+        if (g_vf_n++ < 4) { g_ln = 0; lb_s("[NGLR] vidfill: AVPlayerLayer -> ResizeAspectFill"); lb_flush(); }
+    }
+}
+static void install_vidfill(void) {
+    Class pl = p_getClass("AVPlayerLayer");
+    if (pl) g_vf_setplayer = p_replace(pl, SELR("setPlayer:"), (IMP)hv_setplayer, "v12@0:4@8");
+    g_ln = 0; lb_s(g_vf_setplayer ? "[NGLR] vidfill installed (face videos fill the screen)" : "[NGLR] vidfill: AVPlayerLayer not found"); lb_flush();
+}
+static void avc_log(const char *m, long v) { g_ln = 0; lb_s(m); lb_s(" "); lb_d(v); lb_flush(); }
 static void install_vidlog(void) {
     vt_try_codecs();
     dlopen("/System/Library/Frameworks/AVFoundation.framework/AVFoundation", 1);
@@ -3826,6 +4007,8 @@ __attribute__((constructor)) static void ng_route_init(void) {
     if (flags & 1048576) install_sk2x();
     if (flags & 4194304) install_zss();
     if (flags & 8388608) install_zeuslist();
+    if (g_modfit) install_modfit();
+    if (g_cxscale) install_cxscale();
     if (flags & 16777216) install_hexpack();
     if (flags & 33554432) install_zoomprobe();
     if (flags & 134217728) install_crownlog();
@@ -3870,6 +4053,8 @@ __attribute__((constructor)) static void ng_route_init(void) {
     if (g_wdlog) install_wdlog();
     if ((flags & 1) && !g_novidfix) install_vidfix();
     if (g_vidlog) install_vidlog();
+    if ((flags & 1) && !g_novidfill) install_vidfill();
+    if (!g_noavc) { extern int ng_avc_register(void (*)(const char *, long)); ng_avc_register(avc_log); }
     if (flags & 268435456) ngsl_compile_hook = shdump_hook;
 #ifdef NB05_TRACE
     { extern void (*ngl_fs_trace_hook)(unsigned long long, int, const float *, const float *, int, int, const float *); ngl_fs_trace_hook = nb05_trace_hook; }

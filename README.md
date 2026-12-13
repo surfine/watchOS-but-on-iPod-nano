@@ -166,6 +166,8 @@ The two watchOS 1.0 NonUI builds install the same way from their own releases. T
 
 If Auto-Boot does not start watchOS, open the iOS app on the nano and pick the image by hand.
 
+watchOS 2.2.2 has its own [test release](../../releases/tag/watchos-2.2.2), with every watch face and the H.264 video faces. It has been tested only in NanoEmu so far. Its release page has the steps, and it can run in NanoEmu on a Mac without a nano.
+
 ## Frequently asked questions
 
 ### Which version should I install?

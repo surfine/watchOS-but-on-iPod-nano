@@ -1,0 +1,30 @@
+--- a/xnu/osfmk/arm/rtclock.c	2026-12-13 05:42:26
++++ b/xnu/osfmk/arm/rtclock.c	2026-12-13 05:42:31
+@@ -337,6 +337,9 @@
+     return 1;
+ }
+ 
++#include <pexpert/pexpert.h>
++#include <arm/ios7_compat.h>
++
+ void clock_timebase_info(mach_timebase_info_t info)
+ {
+ #if defined(BOARD_CONFIG_S5L8740_N31)
+@@ -345,6 +348,17 @@
+      * within 15 ppm of 1 ns/tick and terminates gcd() in 2 iterations. */
+     info->numer = 65537;
+     info->denom = 65536;
++    /* Patch 0043 (F-034): watchOS 2.2.2 BTServer converts with
++     * divisor = (uint32_t)((denom / gcd) * 1000000) (0x177c4, 32-bit muls); 65536 * 1e6
++     * wraps to 1,111,490,560 and its clock runs ~59x fast (L2CAP RTX 6 s -> ~102 ms).
++     * Its gcd loop still spins on numer == denom (0x1779c), so 1/1 is not an option either.
++     * The ratio (a+1)/a with the largest a for which a * 1e6 fits in 32 bits is 4295/4294:
++     * no overflow, gcd 1, 233 ppm from 1 ns/tick (a 6 s timeout ends 1.4 ms early).
++     * Only for watchOS 2 (ios_ver 9): other images keep the value they were verified with. */
++    if (ios7_compat_ios_ver() == 9) {
++        info->numer = 4295;
++        info->denom = 4294;
++    }
+ #else
+     info->numer = info->denom = 1;
+ #endif

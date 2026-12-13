@@ -13,12 +13,13 @@
 # and points the one-shot autostart marker at the watchOS image.
 #
 # Usage: ./deploy-watchos21.sh [<volume-mount>]
+#   watchOS 2.2.2: DIST=<dir> IMG="<dir>/watchOS 2.2.2.img" ./deploy-watchos21.sh
 #   default volume: first /Volumes/* that contains an iOS/ directory
 set -euo pipefail
 here="$(cd "$(dirname "$0")" && pwd)"
 dist="${DIST:-$here/../../dist/watchos-2.1}"
 bundle="$dist/xnu_watchos.bin"
-img="$dist/watchOS 2.1.img"
+img="${IMG:-$dist/watchOS 2.1.img}"   # IMG: another image, e.g. watchOS 2.2.2.img
 # The NanoApps loader app (iOS.nanoapp) only lists files in /iOS that start with "iOS"
 # and end with ".img" (scan_dir_for_images), and it derives ios_ver from that name.  So on
 # the device the image must be called "iOS 9.img" (ios_ver=9) - "watchOS 2.1.img" is

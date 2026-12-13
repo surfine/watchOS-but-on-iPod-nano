@@ -2381,15 +2381,18 @@ static unsigned int try_face_style(unsigned int style)
 
     /* d) the Carousel's own switching blocks.  The test harness builds a
      * face and zooms out and in to it; the block it returns does the
-     * actual switch.  On this platform a block is a plain function
-     * pointer, so the returned block can be called directly. */
+     * actual switch.  The returned block is called through its invoke pointer. */
     if (app && idx >= 0 && obj_responds(app, "_clockSwitchingBlockWithFaceIndex:testName:testOptions:")) {
         void *blk = p_objc_msgSend(app,
             p_sel_registerName("_clockSwitchingBlockWithFaceIndex:testName:testOptions:"),
             (unsigned int)idx, nsstr(""), 0);
         log1("[FACE] got a switching block");
         if (blk) {
-            ((void (*)(void))blk)();
+            /* A block is an object {isa, flags, reserved, invoke, descriptor}: call its invoke
+             * with the block itself as the first argument (it used to be called
+             * as a bare function pointer). */
+            struct { void *isa; int flags; int reserved; void (*invoke)(void *); } *bl = blk;
+            if (bl->invoke) bl->invoke(blk);
             after = current_face_style();
             log2("[FACE]   style=", after);
             if (after == style) return after;
@@ -6142,7 +6145,15 @@ __attribute__((constructor)) static void caprobe_init(void)
     }
     if (CAP_HOOKS & 0x80000)
         n31_arm_sample_start();
-    if (CAP_HOOKS & 0x200000) {
+    /* Probe word "nativemc": leave ManagedConfiguration alone now that profiled can run again
+     * (with a working profiled the bypass should go). */
+    int n31_nativemc = 0;
+    {
+        char pb[256]; int fd = p_open("/var/mobile/n31_probe", O_RDONLY, 0);
+        if (fd >= 0) { long n = p_read(fd, pb, sizeof(pb) - 1); p_close(fd); if (n > 0) { pb[n] = 0; n31_nativemc = has_sub(pb, "nativemc"); } }
+    }
+    if (n31_nativemc) log1("[CAP] nativemc: MCProfileConnection bypass off (profiled is running)");
+    if ((CAP_HOOKS & 0x200000) && !n31_nativemc) {
         dlopen("/System/Library/PrivateFrameworks/ManagedConfiguration.framework/ManagedConfiguration", 2);
         void *mc = p_objc_getClass("MCProfileConnection");
         if (!mc) {

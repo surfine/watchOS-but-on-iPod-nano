@@ -55,12 +55,10 @@ static void avc_write(void *opaque, hwaddr off, uint64_t v, unsigned size)
 {
     Nano7AvcState *s = opaque;
     if (!s->ok) return;
-    uint32_t before = s->dec.pictures + s->dec.multislice, err = s->dec.errors;
+    uint32_t err = s->dec.errors;
     avcd_write(&s->dec, (uint32_t)off, (uint32_t)v);
     if (s->dec.errors != err)
         qemu_log_mask(LOG_GUEST_ERROR, "nano7-avc: decode error (picture %u)\n", s->dec.pictures);
-    if (s->dec.multislice && s->dec.pictures + s->dec.multislice != before && s->dec.multislice == 1)
-        qemu_log_mask(LOG_UNIMP, "nano7-avc: picture with more than one slice; only one slice per picture is modelled\n");
 }
 
 static const MemoryRegionOps avc_ops = {

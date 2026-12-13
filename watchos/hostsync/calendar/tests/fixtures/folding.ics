@@ -1,0 +1,16 @@
+BEGIN:VCALENDAR
+VERSION:2.0
+PRODID:-//Fixtures//folding//EN
+X-WR-CALNAME:Folding
+BEGIN:VEVENT
+UID:fold-1@example.invalid
+DTSTAMP:20261101T000000Z
+DTSTART:20261120T090000Z
+DTEND:20261120T100000Z
+SUMMARY:這是一個很長的摘要，用來測試 RFC 5545 的折行，
+ 會把同一個屬性值折成多行
+DESCRIPTION:第一段說明文字，接下來還有很長的內容
+ 需要被折行處理，才能驗證解析器在讀回之後
+ 可以完整還原整個屬性值，不會遺失任何字元。
+END:VEVENT
+END:VCALENDAR

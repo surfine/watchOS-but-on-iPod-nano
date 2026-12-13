@@ -166,6 +166,8 @@ nano 不是為 watchOS 設計的，它少了數位錶冠、壓力感應和能跑
 
 如果 Auto-Boot 沒有啟動 watchOS，請打開 nano 上的 iOS App，手動選擇映像檔。
 
+watchOS 2.2.2 另有一個[測試版 release](../../releases/tag/watchos-2.2.2)，包含所有錶面和 H.264 影片錶面。目前只在 NanoEmu 裡測過。步驟寫在它的 release 頁面上，沒有 nano 也能在 Mac 上用 NanoEmu 試。
+
 ## 常見問題
 
 ### 該裝哪個版本？
