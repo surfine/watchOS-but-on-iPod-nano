@@ -20,4 +20,7 @@ void nano7_codec_mikeybus_lane(uint8_t lane_mux, bool earpods_present);
 /* Inject CS46L05 inline remote button bits (bit1=+, bit0=-, bit4=release) */
 void nano7_codec_earpods_button(uint8_t irq_bits);
 
+/* Current linear output gain (0.0..1.0) from active DAC (CS46L05 or CS42L81) */
+void nano7_codec_output_gain(float *gain_l, float *gain_r);
+
 #endif

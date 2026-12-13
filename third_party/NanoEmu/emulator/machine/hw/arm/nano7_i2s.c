@@ -34,7 +34,9 @@
  * SPDX-License-Identifier: GPL-2.0-or-later
  */
 #include "qemu/osdep.h"
+#include <math.h>
 #include "nano7_i2s.h"
+#include "nano7_codec.h"
 #include "nano7_dma.h"
 #include "migration/vmstate.h"
 #include "audio/audio.h"
@@ -279,6 +281,35 @@ static void i2s_write(void *opaque, hwaddr off, uint64_t v, unsigned size)
     unsigned i;
 
     if ((off & ~3) == I2S_TX_FIFO) {
+        if (size == 2) {
+            float gl = 1.0f, gr = 1.0f;
+            nano7_codec_output_gain(&gl, &gr);
+            float g = (s->bytes & 2) ? gr : gl;
+            int32_t scaled = (int32_t)lrintf((float)(int16_t)v * g);
+            if (scaled > 32767) {
+                scaled = 32767;
+            } else if (scaled < -32768) {
+                scaled = -32768;
+            }
+            v = (uint16_t)(int16_t)scaled;
+        } else if (size == 4) {
+            float gl = 1.0f, gr = 1.0f;
+            nano7_codec_output_gain(&gl, &gr);
+            int32_t sl = (int32_t)lrintf((float)(int16_t)(v & 0xffffu) * gl);
+            int32_t sr = (int32_t)lrintf((float)(int16_t)((v >> 16) & 0xffffu) * gr);
+            if (sl > 32767) {
+                sl = 32767;
+            } else if (sl < -32768) {
+                sl = -32768;
+            }
+            if (sr > 32767) {
+                sr = 32767;
+            } else if (sr < -32768) {
+                sr = -32768;
+            }
+            v = (uint32_t)(uint16_t)(int16_t)sl |
+                ((uint32_t)(uint16_t)(int16_t)sr << 16);
+        }
         for (i = 0; i < size; i++) {
             if (s->voice) {
                 i2s_ring_put(s, v >> (8 * i));

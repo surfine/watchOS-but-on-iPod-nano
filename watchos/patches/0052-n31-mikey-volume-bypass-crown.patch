@@ -1,0 +1,128 @@
+--- a/xnu/iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/IOS7LeoHIDTouch.cpp
++++ b/xnu/iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/IOS7LeoHIDTouch.cpp
+@@ -694,15 +694,25 @@
+  }
+  if(opened && !pending){
+   uint16_t bpage=0,busage=0;uint32_t bdown=0;
+-  for(unsigned bn=0;bn<4 && (n31_tapwake_poll(&bpage,&busage,&bdown) || n31_pmu_poll_button(&bpage,&busage,&bdown) || n31_mikey_poll_button(&bpage,&busage,&bdown));bn++){
++  for(unsigned bn=0;bn<4;bn++){
++   bool from_mikey = false;
++   if (n31_tapwake_poll(&bpage,&busage,&bdown)) {
++   } else if (n31_pmu_poll_button(&bpage,&busage,&bdown)) {
++   } else if (n31_mikey_poll_button(&bpage,&busage,&bdown)) {
++    from_mikey = true;
++   } else {
++    break;
++   }
+    bool ok=false;
+    int wmode = n31_hid_wire_mode();
+    /* n31_volcrown=<step>: the nano's volume buttons act as the Digital Crown (watchOS 2).
+     * Vol+ / Vol- press = one crown scroll of +-step (200 = one turn); a crown has no key-up,
+     * so release only ends the hold. After 400 ms, a held key emits triple steps
+     * every 80 ms. Volume itself
+-    * is a crown control on the watch (CKNanoVolumeControlView). */
+-   if (n31_volcrown_step() > 0 && wmode == 5 && bpage == 0xc && (busage == 0xe9 || busage == 0xea)) {
++    * is a crown control on the watch (CKNanoVolumeControlView).
++    * EarPods remote volume buttons (3.5mm Mikey & Lightning via n31_mikey_poll_button)
++    * bypass crown translation and are delivered as Consumer Page volume HID events. */
++   if (!from_mikey && n31_volcrown_step() > 0 && wmode == 5 && bpage == 0xc && (busage == 0xe9 || busage == 0xea)) {
+     if (bdown) {
+      n31_volcrown_dir = busage == 0xe9 ? 1 : -1;
+      n31_volcrown_down = n31_volcrown_last = mach_absolute_time();
+--- a/xnu/iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/N31Lightning.cpp
++++ b/xnu/iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/N31Lightning.cpp
+@@ -66,6 +66,8 @@
+ static uint8_t  gMbTxSeq = 0u;
+ static uint32_t gAttaches = 0u, gDetaches = 0u, gBtnEvents = 0u;
+ static uint8_t  gVolAna = 0x6au, gVolDig = 0x00u;
++static uint32_t gLnVol = 64u;
++static int32_t  gPendingVolDelta = 0;
+ static bool     gRouteActive = false;
+ static bool     gLayoutSaved = false;
+ static uint8_t  gSaved407[0x448u - 0x407u + 1u];
+@@ -252,6 +254,7 @@
+         gHeldMs = 0u;
+         gRepeatAccumMs = 0u;
+         n31_mikey_inject_consumer(0x00e9u, 1u);
++        gPendingVolDelta += 6;
+         IOLog("N31Lightning: remote Vol+ DOWN\n");
+     }
+     if (bits & 0x01u) { /* Vol- */
+@@ -260,6 +263,7 @@
+         gHeldMs = 0u;
+         gRepeatAccumMs = 0u;
+         n31_mikey_inject_consumer(0x00eau, 1u);
++        gPendingVolDelta -= 6;
+         IOLog("N31Lightning: remote Vol- DOWN\n");
+     }
+     if ((bits & 0x10u) && gHeldBtnUsage) { /* Release */
+@@ -361,6 +365,12 @@
+ extern "C" void n31_lightning_set_volume(uint32_t vol, uint32_t max_vol)
+ {
+     uint8_t ana = 0x40u, dig = 0x19u;
++    if (max_vol > 0u) {
++        uint32_t scaled = (vol * 96u + max_vol / 2u) / max_vol;
++        gLnVol = (scaled > 96u) ? 96u : scaled;
++    } else {
++        gLnVol = 0u;
++    }
+     cs46_calc_volume(vol, max_vol, &ana, &dig);
+     gVolAna = ana;
+     gVolDig = dig;
+@@ -711,8 +721,22 @@
+                 if (gRepeatAccumMs >= 140u) {
+                     gRepeatAccumMs -= 140u;
+                     n31_mikey_inject_consumer(gHeldBtnUsage, 1u);
++                    if (gHeldBtnUsage == 0x00e9u) gPendingVolDelta += 6;
++                    else if (gHeldBtnUsage == 0x00eau) gPendingVolDelta -= 6;
+                 }
+             }
++        }
++
++        /* Fallback: watchOS 2.2.2 ignores HID 0xe9/0xea, so drive CS46L05 volume directly */
++        if (gPendingVolDelta != 0) {
++            int32_t d = gPendingVolDelta;
++            gPendingVolDelta = 0;
++            int32_t nv = (int32_t)gLnVol + d;
++            if (nv < 0) nv = 0;
++            if (nv > 96) nv = 96;
++            n31_lightning_set_volume((uint32_t)nv, 96u);
++            IOLog("N31Lightning: remote vol %+d -> %u/96 (ana=0x%02x dig=0x%02x)\n",
++                  (int)d, (unsigned)gLnVol, (unsigned)gVolAna, (unsigned)gVolDig);
+         }
+     }
+ 
+--- a/xnu/iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/N31Peripherals.cpp
++++ b/xnu/iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/N31Peripherals.cpp
+@@ -447,6 +447,8 @@
+ } gMikeyRing[16];
+ static uint32_t gMikeyHead = 0, gMikeyTail = 0;
+ static uint16_t gMikeyHeldVol = 0;
++extern "C" void n31_codec_set_mute(bool mute);
++static uint32_t gHpVol35 = 56u; /* 0..96 scale; 56 -> -20 dB (reg 0x6c) */
+ 
+ static void mikey_push(uint16_t usage, uint32_t down)
+ {
+@@ -476,8 +478,20 @@
+                 IOLog("N31Mikey: EarPods IRQ r7b=0x%02x r7c=0x%02x\n", r7b & 0xff, r7c & 0xff);
+                 if (r7c & 0x01) mikey_push(0x00cdu, 1u); /* Play/Pause DOWN */
+                 if (r7c & 0x02) mikey_push(0x00cdu, 0u); /* Play/Pause UP */
+-                if (r7b & 0x01) { mikey_push(0x00e9u, 1u); gMikeyHeldVol = 0x00e9u; } /* Vol+ DOWN */
+-                if (r7b & 0x02) { mikey_push(0x00eau, 1u); gMikeyHeldVol = 0x00eau; } /* Vol- DOWN */
++                if (r7b & 0x01) {
++                    mikey_push(0x00e9u, 1u); gMikeyHeldVol = 0x00e9u;
++                    int32_t nv = (int32_t)gHpVol35 + 6; if (nv > 96) nv = 96; gHpVol35 = (uint32_t)nv;
++                    uint8_t rv = n31_codec_db_to_reg(((int32_t)gHpVol35 - 96) / 2);
++                    n31_codec_set_mute(false); n31_codec_set_volume(rv);
++                    IOLog("N31Mikey: 3.5mm remote vol +6 -> %u/96 (reg=0x%02x)\n", (unsigned)gHpVol35, (unsigned)rv);
++                } /* Vol+ DOWN */
++                if (r7b & 0x02) {
++                    mikey_push(0x00eau, 1u); gMikeyHeldVol = 0x00eau;
++                    int32_t nv = (int32_t)gHpVol35 - 6; if (nv < 0) nv = 0; gHpVol35 = (uint32_t)nv;
++                    if (gHpVol35 == 0u) { n31_codec_set_volume(0x40u); n31_codec_set_mute(true); }
++                    else { uint8_t rv = n31_codec_db_to_reg(((int32_t)gHpVol35 - 96) / 2); n31_codec_set_mute(false); n31_codec_set_volume(rv); }
++                    IOLog("N31Mikey: 3.5mm remote vol -6 -> %u/96\n", (unsigned)gHpVol35);
++                } /* Vol- DOWN */
+                 if ((r7b & 0x10) && gMikeyHeldVol) {
+                     mikey_push(gMikeyHeldVol, 0u);
+                     gMikeyHeldVol = 0;

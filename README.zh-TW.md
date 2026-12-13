@@ -268,13 +268,13 @@ watchos/run/run-emu-ctl.sh demo \
 
 ### 在 NanoEmu 裡插 Lightning EarPods（預設關閉）
 
-NanoEmu 可以插上一副虛擬的 Lightning EarPods。插上後，watchOS 的聲音會改從 EarPods 出來，線控的音量鍵可以調音量；拔掉時播放會暫停。在 NanoEmu 選單選「Lightning EarPods」可以插上或拔掉；啟動時加 `NANO7_LIGHTNING=earpods`，開機時就已經插著。
+NanoEmu 可以插上一副虛擬的 Lightning EarPods。插上後，watchOS 的聲音會改從 EarPods 出來，線控的音量鍵會直接調 EarPods 本身的輸出音量。watchOS 2.2.2 不理音量鍵，所以這個音量和手錶自己的音量是分開的，手錶上的音量顯示不會跟著變；拔掉時播放會暫停。在 NanoEmu 選單選「Lightning EarPods」可以插上或拔掉；啟動時加 `NANO7_LIGHTNING=earpods`，開機時就已經插著。
 
 這需要依序套用補丁 0038、0050、0051 建出的核心，並在開機參數加上 `n31_adsp=1 n31_lightning=1`：
 
 ```sh
 P=$PWD/watchos/patches
-N31_EXTRA_PATCHES="$P/0038-n31-avc-engine.patch:$P/0050-n31-adsp-driver.patch:$P/0051-n31-lightning-earpods.patch" \
+N31_EXTRA_PATCHES="$P/0038-n31-avc-engine.patch:$P/0050-n31-adsp-driver.patch:$P/0051-n31-lightning-earpods.patch:$P/0052-n31-mikey-volume-bypass-crown.patch" \
 N31_BOOTARGS_EXTRA="n31_adsp=1 n31_lightning=1" N31_KOUT=$PWD/xnu_earpods.bin \
   bash watchos/rebuild/21-build-kernel-all.sh
 ```

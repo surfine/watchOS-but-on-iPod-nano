@@ -28,6 +28,7 @@
  * SPDX-License-Identifier: GPL-2.0-or-later
  */
 #include "qemu/osdep.h"
+#include <math.h>
 #include "nano7_codec.h"
 #include "nano7_clock.h"
 #include "nano7_gpio.h"
@@ -297,6 +298,8 @@ static void cs46_handle_packet(Nano7CodecState *s, const mb_packet *pkt)
             } else if (ep == 0x06 && cmd == 0x13 && dlen >= 2) {
                 s->cs46.hp_ana_vol[0] = data[0];
                 s->cs46.hp_ana_vol[1] = data[1];
+                fprintf(stderr, "[nano7-cs46] t=%.3f s hp_ana_vol=0x%02x/0x%02x\n",
+                        nano7_now_ns() / 1e9, data[0], data[1]);
             } else if (ep == 0x06 && cmd == 0x1B && dlen >= 2) {
                 s->cs46.hp_dig_vol[0] = data[0];
                 s->cs46.hp_dig_vol[1] = data[1];
@@ -408,6 +411,39 @@ void nano7_codec_earpods_button(uint8_t irq_bits)
         uint8_t note[4] = { 0x04, 0xF0, 0x10, irq_bits };
         cs46_send_rx_data(s, MB_SUB_VENDOR, note, sizeof(note));
     }
+}
+
+static float cirrus_7bit_gain(uint8_t code)
+{
+    code &= 0x7fu;
+    if (code == 0x40u) {
+        return 0.0f; /* -90 dB hardware mute */
+    }
+    if (code == 0x00u) {
+        return 1.0f; /* 0 dB full scale */
+    }
+    int db = (code >= 0x4eu) ? ((int)code - 128) : (-50 - 2 * (78 - (int)code));
+    return powf(10.0f, (float)db / 20.0f);
+}
+
+void nano7_codec_output_gain(float *gain_l, float *gain_r)
+{
+    Nano7CodecState *s = codec_singleton;
+
+    if (!s) {
+        *gain_l = 1.0f;
+        *gain_r = 1.0f;
+        return;
+    }
+    if (s->mb_link_up) {
+        *gain_l = (s->cs46.hp_dig_vol[0] == 0x19u) ? 0.0f
+                  : cirrus_7bit_gain(s->cs46.hp_ana_vol[0]);
+        *gain_r = (s->cs46.hp_dig_vol[1] == 0x19u) ? 0.0f
+                  : cirrus_7bit_gain(s->cs46.hp_ana_vol[1]);
+        return;
+    }
+    *gain_l = cirrus_7bit_gain(s->creg[0x0227]);
+    *gain_r = cirrus_7bit_gain(s->creg[0x0228]);
 }
 
 static uint8_t codec_read(Nano7CodecState *s, uint16_t reg)
