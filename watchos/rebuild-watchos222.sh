@@ -15,6 +15,7 @@
 #
 # Usage:
 #   ./rebuild-watchos222.sh --shim libn31ui.dylib [--ota <file>] [--out <dir>]
+#   (libn31bb.dylib must sit in the same folder as libn31ui.dylib)
 #
 # Needs macOS and Python 3. About 8 GB free space.
 set -euo pipefail
@@ -41,6 +42,11 @@ done
 die() { echo "error: $*" >&2; exit 1; }
 [ "$(uname)" = Darwin ] || die "this script needs macOS (hdiutil, newfs_hfs, diskutil)"
 [ -n "$shim" ] || die "pass --shim <libn31ui.dylib> (it is in the release assets)"
+[ -f "$shim" ] || die "no such file: $shim"
+# The release kernel boots with n31_bbinj=1 and needs libn31bb.dylib in the image; without it
+# backboardd cannot start and the screen stays black.
+[ -f "$(dirname "$shim")/libn31bb.dylib" ] || [ "${N31_BBINJ:-1}" = 0 ] ||
+    die "libn31bb.dylib must be in the same folder as $(basename "$shim") (both are release assets)"
 [ -f "$shim" ] || die "shim not found: $shim"
 shim="$(cd "$(dirname "$shim")" && pwd)/$(basename "$shim")"
 

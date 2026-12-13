@@ -17,6 +17,7 @@ Python 只用標準函式庫（不需要任何第三方套件）。
 from __future__ import annotations
 
 import argparse
+import errno
 import hashlib
 import json
 import os
@@ -299,11 +300,29 @@ def extract_cover(src, cover, tmpdir, out_dir):
     name = "%s.jpg" % digest
     dest = os.path.join(art_dir, name)
     if not os.path.exists(dest) or sha256_file(dest) != digest:
-        os.replace(tmp, dest)
+        move_file(tmp, dest)
     return "art/%s" % name, warnings
 
 
 # ---------------------------------------------------------------- 單檔處理
+
+def move_file(src, dst):
+    """搬移檔案，跨裝置（EXDEV）時改用同目錄暫存檔原子替換。"""
+    try:
+        os.replace(src, dst)
+    except OSError as exc:
+        if exc.errno != errno.EXDEV:
+            raise
+        tmp_dst = "%s.tmp.%d" % (dst, os.getpid())
+        try:
+            shutil.copyfile(src, tmp_dst)
+            os.replace(tmp_dst, dst)
+        finally:
+            if os.path.exists(tmp_dst):
+                os.remove(tmp_dst)
+        if os.path.exists(src):
+            os.remove(src)
+
 
 def write_output(tmp_path, out_path, expected_sha):
     """把暫存輸出放到正式位置；已存在且內容相同就不覆寫。
@@ -312,7 +331,7 @@ def write_output(tmp_path, out_path, expected_sha):
     """
     if os.path.exists(out_path) and sha256_file(out_path) == expected_sha:
         return True
-    os.replace(tmp_path, out_path)
+    move_file(tmp_path, out_path)
     return False
 
 

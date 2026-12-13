@@ -44,3 +44,6 @@ echo
 
 echo "===== 6. 斷言檢查 ====="
 python3 "$HERE/check.py" "$WORK"
+echo
+echo "===== 7. 單元測試 ====="
+PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s "$HERE" -p "test_*.py" -v

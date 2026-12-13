@@ -16,10 +16,12 @@ Python 只用標準函式庫（不需 Pillow 等第三方套件）。
 from __future__ import annotations
 
 import argparse
+import errno
 import hashlib
 import json
 import os
 import re
+import shutil
 import struct
 import subprocess
 import sys
@@ -376,6 +378,24 @@ def convert_with_sips(src, stage, out_path, quality, long_edge, rotate, src_long
     return out_path
 
 
+def move_file(src, dst):
+    """搬移檔案，跨裝置（EXDEV）時改用同目錄暫存檔原子替換。"""
+    try:
+        os.replace(src, dst)
+    except OSError as exc:
+        if exc.errno != errno.EXDEV:
+            raise
+        tmp_dst = "%s.tmp.%d" % (dst, os.getpid())
+        try:
+            shutil.copyfile(src, tmp_dst)
+            os.replace(tmp_dst, dst)
+        finally:
+            if os.path.exists(tmp_dst):
+                os.remove(tmp_dst)
+        if os.path.exists(src):
+            os.remove(src)
+
+
 def process_file(src, out_dir, args, tmpdir):
     """處理單一來源檔，回傳 manifest item。"""
     rel = os.path.relpath(src, args.in_dir).replace(os.sep, "/")
@@ -430,13 +450,10 @@ def process_file(src, out_dir, args, tmpdir):
     out_sha = sha256_file(tmp_out)
 
     unchanged = False
-    if os.path.exists(out_path):
-        if sha256_file(out_path) == out_sha:
-            unchanged = True
-        else:
-            os.remove(tmp_out)
+    if os.path.exists(out_path) and sha256_file(out_path) == out_sha:
+        unchanged = True
     else:
-        os.replace(tmp_out, out_path)
+        move_file(tmp_out, out_path)
 
     captured_at = None
     captured_source = None

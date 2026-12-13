@@ -57,7 +57,8 @@ def parse_ts(text):
     """
     try:
         if (len(text) == 25 and text[4] == "-" and text[10] == " "
-                and text[19] == " " and text[13] == ":" and text[16] == ":"):
+                and text[19] == " " and text[13] == ":" and text[16] == ":"
+                and text[20] in ("+", "-")):
             sign = 1 if text[20] == "+" else -1
             tz = timezone(sign * timedelta(
                 hours=int(text[21:23]), minutes=int(text[23:25])))
@@ -130,6 +131,9 @@ class SeenKeys:
             self._con.execute("BEGIN")
             self._pending = 0
         return is_new
+
+    def has_type(self, type_name):
+        return type_name in self._files
 
     def close(self):
         try:
@@ -206,6 +210,7 @@ class SampleWriter:
         self.dir = os.path.join(out_dir, "samples")
         os.makedirs(self.dir, exist_ok=True)
         self._files = {}
+        self._written = set()
 
     def path_for(self, type_name):
         return os.path.join(self.dir, type_name + ".jsonl")
@@ -215,8 +220,12 @@ class SampleWriter:
         if f is None:
             f = open(self.path_for(type_name), "w", encoding="utf-8")
             self._files[type_name] = f
+            self._written.add(type_name)
         f.write(json.dumps(obj, ensure_ascii=False, separators=(",", ":")))
         f.write("\n")
+
+    def has_type(self, type_name):
+        return type_name in self._written
 
     def close(self):
         for f in self._files.values():
@@ -423,9 +432,10 @@ def convert(in_path, out_dir, date_from=None, date_to=None):
         seen.close()
 
     # 空的型別也會有一個空檔，讓錶端匯入不必判斷檔案是否存在。
+    # 若重跑同一輸出目錄且某型別本次無資料，必須清空舊檔。
     for t in WANTED_TYPES:
         p = writer.path_for(t)
-        if not os.path.exists(p):
+        if not writer.has_type(t):
             open(p, "w", encoding="utf-8").close()
 
     daily_path = os.path.join(out_dir, "daily.json")

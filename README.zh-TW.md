@@ -62,8 +62,8 @@ nano 不是為 watchOS 設計的，它少了數位錶冠、壓力感應和能跑
 | 實用 | <img src="watchos/screenshots/watchos222/face-01-utility.png" width="120" alt="實用"> | 全螢幕 |
 | 模組化 | <img src="watchos/screenshots/watchos222/face-02-modular.png" width="120" alt="模組化"> | 全螢幕 |
 | 簡約 | <img src="watchos/screenshots/watchos222/face-03-simple.png" width="120" alt="簡約"> | 全螢幕 |
-| 動態 | <img src="watchos/screenshots/watchos222/face-04-motion.png" width="120" alt="動態"> | 時間正常；影片不會播放，因為這個版本沒有 H.264 解碼器 |
-| 縮時攝影 | <img src="watchos/screenshots/watchos222/face-05-timelapse-switcher.png" width="120" alt="縮時攝影"> | 只截到錶面切換器；影片不會播放，原因同上 |
+| 動態 | <img src="watchos/screenshots/watchos222/face-04-motion.png" width="120" alt="動態"> | 影片全螢幕播放，經 H.264 解碼器（測試版 release，NanoEmu）；截圖是之前拍的 |
+| 縮時攝影 | <img src="watchos/screenshots/watchos222/face-05-timelapse-switcher.png" width="120" alt="縮時攝影"> | 影片全螢幕播放，經 H.264 解碼器（測試版 release，NanoEmu）；截圖是錶面切換器 |
 | 天文 | <img src="watchos/screenshots/watchos222/face-06-astronomy.png" width="120" alt="天文"> | 全螢幕 |
 | 色彩 | <img src="watchos/screenshots/watchos222/face-07-color.png" width="120" alt="色彩"> | 全螢幕 |
 | 相簿與照片 | <img src="watchos/screenshots/watchos222/face-08-09-photos-empty.png" width="120" alt="相簿與照片"> | 空白狀態：目前沒有 iPhone 就無法加入照片 |
@@ -128,7 +128,7 @@ nano 不是為 watchOS 設計的，它少了數位錶冠、壓力感應和能跑
 | watchOS 1.0 NonUI 12S34501f（Sightglass） | 可用 | 可用 |
 | watchOS 2.2（13V144） | 還沒測試 | 可用 |
 | watchOS 2.2.1（13V420） | 還沒測試 | 可用 |
-| watchOS 2.2.2（13V604） | 還沒測試 | 可用，錶面也畫得出來。開機停在 App 格狀畫面 |
+| watchOS 2.2.2（13V604） | 還沒測試 | 可用，錶面也畫得出來。開機進到錶面 |
 
 ## 在 iPod nano 上安裝 watchOS
 
@@ -143,10 +143,10 @@ nano 不是為 watchOS 設計的，它少了數位錶冠、壓力感應和能跑
 步驟：
 
 1. 從[最新的 release](../../releases/latest) 下載 `xnu_watchos.bin`、`libn31ui.dylib` 和原始碼。
-2. 製作系統映像檔。在原始碼的 `watchos` 資料夾裡執行：
+2. 製作系統映像檔。在原始碼的最上層資料夾裡執行：
 
    ```sh
-   ./rebuild-watchos21.sh --shim ~/Downloads/libn31ui.dylib --out ~/watchos-2.1
+   watchos/rebuild-watchos21.sh --shim ~/Downloads/libn31ui.dylib --out ~/watchos-2.1
    ```
 
    腳本會從 Apple 下載 watchOS 2.1（925 MB）、核對檔案，再把 `watchOS 2.1.img` 寫到 `~/watchos-2.1`。
@@ -155,7 +155,7 @@ nano 不是為 watchOS 設計的，它少了數位錶冠、壓力感應和能跑
 5. 把 watchOS 複製到 nano：
 
    ```sh
-   DIST=~/watchos-2.1 ./deploy-watchos21.sh
+   DIST=~/watchos-2.1 watchos/deploy-watchos21.sh
    ```
 
 6. 退出 nano，只用電源鍵關機再開機。
@@ -202,11 +202,10 @@ watchOS 2.1。它有完整的手錶介面，也在真機上測試過。watchOS 1
 
 下面每一項都是可以動手的地方。你不需要有 iPod：NanoEmu 能在 Mac 上跑每一個版本。
 
-- watchOS 2.2.2 開機停在 App 格狀畫面，還沒有直接進到錶面。
 - 長按已經能打開錶面切換器。App 裡的 Force Touch 選單（例如「新增鬧鐘」）還沒檢查。
 - 音樂 App 第一次打開時，可能超過 watchOS 允許的啟動時間，然後被關掉。從音樂 App 點歌播放還沒檢查。
 - 照片和相簿錶面停在空白狀態。沒有 iPhone，目前還沒辦法把照片放進去。
-- 動態和縮時攝影錶面的影片不會播放。這些影片是 H.264，而這個 watchOS 版本在 nano 上沒有 H.264 解碼器，只能解 H.263 和 Photo-JPEG。下一步是在 Mac 上先把影片轉檔。
+- 動態和縮時攝影錶面的 H.264 影片在 NanoEmu 裡會播放。實體 nano 上的 H.264 路徑還沒測試。
 - 開機時的黑畫面要好幾分鐘，幀率和觸控反應也還沒量過。
 - 計時器、鬧鐘、活動和音樂在 2.2.2 的模擬器裡進不到第一個畫面：watchOS 等了 60 秒就放棄，並重新啟動錶面。
 - 需要 iPhone 的 App（例如訊息、郵件、地圖）不能用。
@@ -255,6 +254,8 @@ python3 watchos/tools/sync_music.py \
 它也接受 `--mac-playlist "<名稱>"`（讀 macOS「音樂」App）和 `--itunes-xml <Library.xml>`。
 
 ### 在 NanoEmu 裡執行，從 Mac 出聲
+
+先用 `third_party/NanoEmu/emulator/build.sh` 建好 NanoEmu。原始碼資料夾的路徑不能有空白或冒號：QEMU 的建置處理不了，腳本遇到會直接停下。
 
 ```sh
 watchos/run/run-emu-ctl.sh demo \

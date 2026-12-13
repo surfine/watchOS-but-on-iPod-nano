@@ -29,6 +29,15 @@ img="${1:?image.hfs}"
 dylib="${2:?libn31ui.dylib}"
 [ -f "$img" ] || { echo "no image: $img" >&2; exit 1; }
 [ -f "$dylib" ] || { echo "no dylib: $dylib" >&2; exit 1; }
+# The kernel's default boot-args carry n31_bbinj=1, which inserts /usr/lib/libn31bb.dylib into
+# backboardd and mediaserverd.  Without that file both fail to start and the screen stays black,
+# so refuse to write such an image.  N31_BBINJ=0: the kernel was built without n31_bbinj=1.
+if [ ! -f "$(dirname "$dylib")/libn31bb.dylib" ] && [ "${N31_BBINJ:-1}" != 0 ]; then
+    echo "error: libn31bb.dylib is missing next to $dylib" >&2
+    echo "       put libn31bb.dylib in the same folder as libn31ui.dylib (both are release assets)," >&2
+    echo "       or set N31_BBINJ=0 if your kernel was built without n31_bbinj=1" >&2
+    exit 1
+fi
 
 MNT="/tmp/n31mnt_$$"
 mkdir -p "$MNT"

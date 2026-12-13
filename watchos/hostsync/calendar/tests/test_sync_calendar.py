@@ -292,5 +292,101 @@ class ManifestTests(CliTestCase):
         self.assertEqual(first, second)
 
 
+class EdgeCaseAndIdempotencyTests(CliTestCase):
+    def _write_ics(self, name, content):
+        path = os.path.join(self.tmp, name)
+        with open(path, "w", encoding="utf-8") as fh:
+            fh.write(content)
+        return path
+
+    def test_filename_collision_appends_suffix(self):
+        ics_a = self._write_ics(
+            "a.ics",
+            "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nX-WR-CALNAME:Work!\r\n"
+            "BEGIN:VEVENT\r\nUID:u1\r\nDTSTART:20261201T100000Z\r\nDTEND:20261201T110000Z\r\n"
+            "SUMMARY:A\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n",
+        )
+        ics_b = self._write_ics(
+            "b.ics",
+            "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nX-WR-CALNAME:Work?\r\n"
+            "BEGIN:VEVENT\r\nUID:u2\r\nDTSTART:20261202T100000Z\r\nDTEND:20261202T110000Z\r\n"
+            "SUMMARY:B\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n",
+        )
+        proc = subprocess.run(
+            [
+                sys.executable, SCRIPT,
+                "--in", ics_a, ics_b,
+                "--out", self.out,
+                "--from", WINDOW_FROM, "--to", WINDOW_TO,
+                "--fixed-time", FIXED_TIME,
+            ],
+            capture_output=True, text=True, check=False,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        files = sorted(c["file"] for c in self.manifest()["calendars"])
+        self.assertEqual(files, ["Work_-2.ics", "Work_.ics"])
+
+    def test_same_out_dir_rerun_is_idempotent(self):
+        inputs = ["twocalendars.ics", "noname.ics"]
+        self.sync(inputs, ["--fixed-time", FIXED_TIME])
+        first_files = {
+            name: self.read_bytes(name) for name in sorted(os.listdir(self.out))
+        }
+        self.sync(inputs, ["--fixed-time", FIXED_TIME])
+        second_files = {
+            name: self.read_bytes(name) for name in sorted(os.listdir(self.out))
+        }
+        self.assertEqual(first_files, second_files)
+
+    def test_duration_rdate_and_vtodo_warnings(self):
+        ics = self._write_ics(
+            "edge.ics",
+            "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nX-WR-CALNAME:Edge\r\n"
+            "BEGIN:VTODO\r\nUID:todo-1\r\nSUMMARY:Ignored\r\nEND:VTODO\r\n"
+            "BEGIN:VEVENT\r\nUID:dur-1\r\nDTSTART:20261205T090000Z\r\nDURATION:PT1H\r\n"
+            "SUMMARY:Duration Event\r\nEND:VEVENT\r\n"
+            "BEGIN:VEVENT\r\nUID:rdate-1\r\nDTSTART:20261206T090000Z\r\n"
+            "RDATE:20261207T090000Z\r\nSUMMARY:Rdate Event\r\nEND:VEVENT\r\n"
+            "END:VCALENDAR\r\n",
+        )
+        proc = subprocess.run(
+            [
+                sys.executable, SCRIPT,
+                "--in", ics,
+                "--out", self.out,
+                "--from", WINDOW_FROM, "--to", WINDOW_TO,
+            ],
+            capture_output=True, text=True, check=False,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("VTODO", proc.stderr)
+        self.assertIn("DURATION", proc.stderr)
+        self.assertIn("RDATE", proc.stderr)
+        self.assertEqual(self.uids("Edge.ics"), ["dur-1", "rdate-1"])
+
+    def test_invalid_cli_args_return_exit_2(self):
+        proc = subprocess.run(
+            [
+                sys.executable, SCRIPT,
+                "--in", os.path.join(FIXTURES, "noname.ics"),
+                "--out", self.out,
+                "--from", "2026-12-01", "--to", "2026-12-01",
+            ],
+            capture_output=True, text=True, check=False,
+        )
+        self.assertEqual(proc.returncode, 2)
+
+        proc2 = subprocess.run(
+            [
+                sys.executable, SCRIPT,
+                "--in", os.path.join(self.tmp, "missing.ics"),
+                "--out", self.out,
+                "--from", WINDOW_FROM, "--to", WINDOW_TO,
+            ],
+            capture_output=True, text=True, check=False,
+        )
+        self.assertEqual(proc2.returncode, 2)
+
+
 if __name__ == "__main__":
     unittest.main()

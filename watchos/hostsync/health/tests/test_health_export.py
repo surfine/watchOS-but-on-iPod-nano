@@ -393,5 +393,52 @@ class MemoryTest(Base):
         self.assertEqual(m["duplicates_removed"], 0)
 
 
+class IdempotencyAndValidationTest(Base):
+    def test_parse_ts_rejects_invalid_tz_sign(self):
+        with self.assertRaises(ValueError):
+            health_export.parse_ts("2026-12-01 08:15:00 x0800")
+
+    def _run_cli(self, *args):
+        return subprocess.run(
+            [sys.executable, TOOL, *args], capture_output=True, text=True)
+
+    def test_same_out_dir_rerun_is_idempotent(self):
+        xml = os.path.join(HERE, "data", "handwritten.xml")
+        r1 = self._run_cli("--in", xml, "--out", self.out,
+                           "--from", "2026-11-01", "--to", "2026-12-13")
+        self.assertEqual(r1.returncode, 0, r1.stderr)
+        snap1 = {}
+        for root, _dirs, files in os.walk(self.out):
+            for name in files:
+                p = os.path.join(root, name)
+                with open(p, "rb") as f:
+                    snap1[os.path.relpath(p, self.out)] = f.read()
+
+        r2 = self._run_cli("--in", xml, "--out", self.out,
+                           "--from", "2026-11-01", "--to", "2026-12-13")
+        self.assertEqual(r2.returncode, 0, r2.stderr)
+        snap2 = {}
+        for root, _dirs, files in os.walk(self.out):
+            for name in files:
+                p = os.path.join(root, name)
+                with open(p, "rb") as f:
+                    snap2[os.path.relpath(p, self.out)] = f.read()
+        self.assertEqual(snap1, snap2)
+
+    def test_narrower_rerun_truncates_empty_sample_files(self):
+        xml = os.path.join(HERE, "data", "handwritten.xml")
+        r1 = self._run_cli("--in", xml, "--out", self.out,
+                           "--from", "2026-11-01", "--to", "2026-12-13")
+        self.assertEqual(r1.returncode, 0, r1.stderr)
+        step_file = os.path.join(
+            self.out, "samples", "HKQuantityTypeIdentifierStepCount.jsonl")
+        self.assertGreater(os.path.getsize(step_file), 0)
+
+        r2 = self._run_cli("--in", xml, "--out", self.out,
+                           "--from", "2027-01-01", "--to", "2027-01-02")
+        self.assertEqual(r2.returncode, 0, r2.stderr)
+        self.assertEqual(os.path.getsize(step_file), 0)
+
+
 if __name__ == "__main__":
     unittest.main()

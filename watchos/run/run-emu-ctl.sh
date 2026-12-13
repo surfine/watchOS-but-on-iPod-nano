@@ -10,8 +10,8 @@
 set -uo pipefail
 here="$(cd "$(dirname "$0")" && pwd)"
 tag=${1:?tag}; bundle=${2:?bundle}; image=${3:?image}; script=${4:?script}
-qemu=${NANOEMU_QEMU:-"$here/../src/third_party/NanoEmu/emulator/build/qemu-system-arm"}
-[ -x "$qemu" ] || qemu=/tmp/n31w/src/third_party/NanoEmu/emulator/build/qemu-system-arm
+qemu=${NANOEMU_QEMU:-"$here/../../third_party/NanoEmu/emulator/build/qemu-system-arm"}
+[ -x "$qemu" ] || { echo "NanoEmu not built: run third_party/NanoEmu/emulator/build.sh" >&2; exit 1; }
 mkdir -p "$here/logs" "$here/images"
 img="$here/images/$tag.hfs"
 [ "${KEEP_IMG:-0}" = "1" ] || rm -f "$img"

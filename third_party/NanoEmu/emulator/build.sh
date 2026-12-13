@@ -4,6 +4,12 @@
 set -euo pipefail
 
 HERE=$(cd "$(dirname "$0")" && pwd)
+# QEMU's configure and meson cannot build in a path that contains a space or a colon.
+case "$HERE" in
+    *" "*|*:*) echo "[build] error: the path \"$HERE\" contains a space or a colon;" >&2
+               echo "[build]        move or clone the repository to a path without them and run again" >&2
+               exit 1 ;;
+esac
 QEMU_VER=9.1.2
 QEMU_DIR="$HERE/vendor/qemu-$QEMU_VER"
 TARBALL="$HERE/vendor/qemu-$QEMU_VER.tar.xz"

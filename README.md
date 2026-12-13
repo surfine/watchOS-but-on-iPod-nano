@@ -62,8 +62,8 @@ All 14 faces in the face library come from one start of watchOS 2.2.2 (13V604). 
 | Utility | <img src="watchos/screenshots/watchos222/face-01-utility.png" width="120" alt="Utility"> | Full screen |
 | Modular | <img src="watchos/screenshots/watchos222/face-02-modular.png" width="120" alt="Modular"> | Full screen |
 | Simple | <img src="watchos/screenshots/watchos222/face-03-simple.png" width="120" alt="Simple"> | Full screen |
-| Motion | <img src="watchos/screenshots/watchos222/face-04-motion.png" width="120" alt="Motion"> | Time shows; the video does not play, because this build has no H.264 decoder |
-| Time-Lapse | <img src="watchos/screenshots/watchos222/face-05-timelapse-switcher.png" width="120" alt="Time-Lapse"> | Face switcher only; the video does not play, for the same reason |
+| Motion | <img src="watchos/screenshots/watchos222/face-04-motion.png" width="120" alt="Motion"> | Video plays full screen through the H.264 decoder (test release, NanoEmu); the screenshot predates it |
+| Time-Lapse | <img src="watchos/screenshots/watchos222/face-05-timelapse-switcher.png" width="120" alt="Time-Lapse"> | Video plays full screen through the H.264 decoder (test release, NanoEmu); the screenshot is the face switcher |
 | Astronomy | <img src="watchos/screenshots/watchos222/face-06-astronomy.png" width="120" alt="Astronomy"> | Full screen |
 | Color | <img src="watchos/screenshots/watchos222/face-07-color.png" width="120" alt="Color"> | Full screen |
 | Photo Album and Photos | <img src="watchos/screenshots/watchos222/face-08-09-photos-empty.png" width="120" alt="Photo Album and Photos"> | Empty state: no photos can be added without an iPhone yet |
@@ -128,7 +128,7 @@ SwitchBoard and its Console app on 12S12130e, and Sightglass on 12S34501f.
 | watchOS 1.0 NonUI 12S34501f (Sightglass) | Works | Works |
 | watchOS 2.2 (13V144) | Not tested | Works |
 | watchOS 2.2.1 (13V420) | Not tested | Works |
-| watchOS 2.2.2 (13V604) | Not tested | Works, including watch faces. Starts on the App Grid |
+| watchOS 2.2.2 (13V604) | Not tested | Works, including watch faces. Starts on the watch face |
 
 ## Installing watchOS on your iPod nano
 
@@ -143,10 +143,10 @@ You need:
 Then:
 
 1. From the [latest release](../../releases/latest), download `xnu_watchos.bin`, `libn31ui.dylib` and the source code.
-2. Make the system image. In the `watchos` folder of the source code, run:
+2. Make the system image. In the top folder of the source code, run:
 
    ```sh
-   ./rebuild-watchos21.sh --shim ~/Downloads/libn31ui.dylib --out ~/watchos-2.1
+   watchos/rebuild-watchos21.sh --shim ~/Downloads/libn31ui.dylib --out ~/watchos-2.1
    ```
 
    The script downloads watchOS 2.1 from Apple (925 MB), checks it, and writes `watchOS 2.1.img` to `~/watchos-2.1`.
@@ -155,7 +155,7 @@ Then:
 5. Copy watchOS to the nano:
 
    ```sh
-   DIST=~/watchos-2.1 ./deploy-watchos21.sh
+   DIST=~/watchos-2.1 watchos/deploy-watchos21.sh
    ```
 
 6. Eject the nano, then turn it off and on again with the Power button alone.
@@ -202,11 +202,10 @@ With a long press, the way Haptic Touch replaced 3D Touch on the iPhone. For now
 
 Each item below is a place to help. You do not need an iPod: NanoEmu runs every build on a Mac.
 
-- watchOS 2.2.2 starts on the App Grid, not on the watch face.
 - Long press opens the face switcher. Force Touch menus inside apps, such as Add Alarm, are not checked yet.
 - The first time the Music app opens, it can take longer than watchOS allows, and then it closes. Playing a song from the Music app is not checked yet.
 - The Photos and Photo Album faces stay on their empty state. Without an iPhone, there is no way yet to add photos.
-- The Motion and Time-Lapse faces do not play their video. Their clips are H.264, and this build of watchOS has no H.264 decoder for the nano; it can decode H.263 and Photo-JPEG. Converting the clips on the Mac is the next step.
+- The Motion and Time-Lapse faces play their H.264 video in NanoEmu. On a real nano the H.264 path is not tested yet.
 - The dark screen at startup lasts minutes, and frame rate and touch response are not measured yet.
 - Timer, Alarm, Activity and Music do not reach their first screen on 2.2.2 in the emulator: watchOS stops waiting after 60 seconds and restarts the watch face.
 - Apps that need an iPhone, such as Messages, Mail and Maps, do not work.
@@ -255,6 +254,8 @@ python3 watchos/tools/sync_music.py \
 It also takes `--mac-playlist "<Name>"`, read from the macOS Music app, and `--itunes-xml <Library.xml>`.
 
 ### Run it in NanoEmu with sound on the Mac
+
+Build NanoEmu first with `third_party/NanoEmu/emulator/build.sh`. Keep the source folder in a path with no spaces or colons: QEMU's build cannot handle either, and the script stops if it finds one.
 
 ```sh
 watchos/run/run-emu-ctl.sh demo \
