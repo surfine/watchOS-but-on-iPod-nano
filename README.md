@@ -207,7 +207,7 @@ Each item below is a place to help. You do not need an iPod: NanoEmu runs every 
 - The Photos and Photo Album faces stay on their empty state. Without an iPhone, there is no way yet to add photos.
 - The Motion and Time-Lapse faces play their H.264 video in NanoEmu. On a real nano the H.264 path is not tested yet.
 - The dark screen at startup lasts minutes, and frame rate and touch response are not measured yet.
-- Timer, Alarm, Activity and Music do not reach their first screen on 2.2.2 in the emulator: watchOS stops waiting after 60 seconds and restarts the watch face.
+- Timer, Activity and Music do not reach their first screen on 2.2.2 in the emulator: watchOS stops waiting after 60 seconds and restarts the watch face. Alarm opens.
 - Apps that need an iPhone, such as Messages, Mail and Maps, do not work.
 - watchOS 3.0 and 4.3.2 do not reach their interface.
 - Lightning headphones are not supported; use the 3.5 mm jack. Supporting them needs USB Audio Class.
