@@ -148,7 +148,7 @@ NanoPad 是測試用的虛擬裝置。這幾次測試還沒驗證藍牙耳機播
 
 ## 在 Mac 上試用 2.2.2
 
-準備一台有 Python 3 和約 8 GB 可用空間的 Mac。從[測試版發行頁](../../releases/tag/watchos-2.2.2)下載原始碼、`xnu_watchos.bin`、`libn31ui.dylib` 和 `libn31bb.dylib`。把後三個檔案放在 `~/Downloads`。早期下載若缺少 `libn31bb.dylib`，請補下載並重建映像檔，否則開機會停在黑畫面。
+準備一台有 Python 3 和約 8 GB 可用空間的 Mac。從 main 分支下載原始碼，再從[測試版發行頁](../../releases/tag/watchos-2.2.2)下載 `xnu_watchos.bin`、`libn31ui.dylib` 和 `libn31bb.dylib`。把後三個檔案放在 `~/Downloads`。早期下載若缺少 `libn31bb.dylib`，請補下載並重建映像檔，否則開機會停在黑畫面。
 
 解壓縮原始碼。整段路徑都不能有空格或冒號。從原始碼根目錄執行下列指令。腳本會從 Apple 下載並核對系統更新。
 

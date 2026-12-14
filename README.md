@@ -148,7 +148,7 @@ Earlier runs show [Astronomy](watchos/screenshots/watchos222-face-astronomy.png)
 
 ## Try 2.2.2 on a Mac
 
-You need Python 3 and about 8 GB of free space. Download the source and three files from the [test release](../../releases/tag/watchos-2.2.2). Put `xnu_watchos.bin`, `libn31ui.dylib` and `libn31bb.dylib` in `~/Downloads`. If your early download lacked `libn31bb.dylib`, get it and rebuild the image to avoid a black screen.
+You need Python 3 and about 8 GB of free space. Download the source from the main branch and three files from the [test release](../../releases/tag/watchos-2.2.2). Put `xnu_watchos.bin`, `libn31ui.dylib` and `libn31bb.dylib` in `~/Downloads`. If your early download lacked `libn31bb.dylib`, get it and rebuild the image to avoid a black screen.
 
 Extract the source to a path without spaces or colons. Run these commands from its root. The script downloads and verifies the system update from Apple.
 
