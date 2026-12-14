@@ -6,36 +6,186 @@ English | [正體中文](README.zh-TW.md)
 
 <sub>Product image © Apple. Screens are real captures of watchOS 2.1 and 2.2.2.</sub>
 
-**The thinnest watchOS device: 5.4 mm.**
+A seventh-generation iPod nano can run Apple’s watchOS without a paired iPhone. We want a pocket watch that can play an album on the walk home, leaving you alone with your thoughts.
 
-The 7th-generation iPod nano has a 240×432 touch screen, five buttons and 64 MB of RAM. This project runs Apple's own watchOS on it, with no iPhone to pair. It does not have to be worn on a wrist, either: held in the hand, it is a pocket watch. watchOS 2.1 and two watchOS 1.0 NonUI builds, Apple's internal factory firmware, run on a real nano. watchOS 2.2, 2.2.1 and 2.2.2 run in the [NanoEmu](https://github.com/tenspav/NanoEmu) emulator.
+**Follow [watchOS 2.2.2](../../releases/tag/watchos-2.2.2) for the latest work.** You can try it on a Mac with [NanoEmu](https://github.com/tenspav/NanoEmu). Version 2.1 stays on the X-Large face. In 2.2.2 you can switch faces, watch video backgrounds and explore an App Grid laid out for the nano’s tall display.
 
-This project is an independent derivative of [iOSOniPodNano](https://github.com/nfzerox/iOSOniPodNano).
+We haven’t tested 2.2.2 on hardware yet. [Watch 2.1 run on a real nano](watchos/screenshots/watchos21-real-device.mp4). If you use your iPod for music every day, keep its original system for now.
 
-## What the nano lacks, and what fills the gap
+[Try it on a Mac](#try-222-on-a-mac) · [Screenshots](#222-in-nanoemu) · [What daily use requires](ROADMAP.md)
 
-The nano was never meant to run watchOS. It has no Digital Crown, no pressure-sensing screen, no GPU that can run shaders and no paired iPhone. For each gap, this project first looks for a path that watchOS already has, and adds its own code only when there is none. That keeps faces, menus and settings behaving as they do on an Apple Watch.
+## 2.2.2 in NanoEmu
 
-| The nano lacks | What fills the gap |
-| --- | --- |
-| A Digital Crown | Volume Up and Volume Down send watchOS's own crown scroll events. Holding Volume Up zooms from the App Grid into the watch face, as a long turn of the crown does. |
-| Force Touch | The nano reports that its screen has no Force Touch. watchOS then takes its own long-press path for such screens and opens the face switcher. |
-| A GPU that runs shaders | The OpenGL ES 2.0 that watch faces use runs on the CPU. Shaders can be compiled on the Mac ahead of time. |
-| Enough memory | The kernel compresses memory with LZ4, and each image runs only the daemons the nano can use. |
-| A paired iPhone | Songs sync from a Mac. The system is set up as a standalone watch, and the Music app reads the local library. |
-| An Apple Watch screen shape | Faces and the App Grid are laid out again for the whole 240×432 screen, on watchOS 2.2.2 for now. |
+These native 240 × 432 captures span several runs. Some show experiments that you may not be able to reproduce with the public test release.
 
-## What it does
+<p>
+  <img src="watchos/screenshots/watchos222/boot.png" width="138" alt="Boot logo">
+  <img src="watchos/screenshots/watchos222/app-appgrid.png" width="138" alt="App Grid">
+  <img src="watchos/screenshots/watchos222/face-01-utility.png" width="138" alt="Default Utility face">
+</p>
 
-- Runs the watchOS Carousel: watch faces, the App Grid, switching between apps, and Apple's own apps. Which app opens on which build is shown by the screenshots and Not done yet below: for example, Alarm was captured only on 2.1 and 2.2.1, and Music on 2.2.2 reaches only its main menu.
-- Uses the nano's five buttons as the watch's controls. Home presses the crown, Volume Up and Volume Down turn it, Play/Pause goes back, and Power sleeps and wakes.
-- On watchOS 2.2.2, tested in NanoEmu so far, a long press changes the watch face. There are 14 faces, including Hermès. A tap wakes the screen, and it stays on for 70 seconds after the last touch.
-- Plays sound through the 3.5 mm headphone jack, measured in the emulator with the system audio player.
-- Puts songs and playlists from a Mac straight into the disk image, with no iPhone. The Music app opens its main menu; picking and playing a song from the library does not work yet. A tool that lets Finder sync the nano like an iPod is experimental and not tested.
+Boot logo, App Grid, Default Utility face.
 
-## Screenshots
+### All 14 face choices
 
-Every screenshot below was taken from a running NanoEmu at the nano's native 240×432, with no editing.
+<p>
+  <img src="watchos/screenshots/watchos222/face-02-modular.png" width="138" alt="Modular">
+  <img src="watchos/screenshots/watchos222/face-03-simple.png" width="138" alt="Simple">
+  <img src="watchos/screenshots/watchos222/face-07-color.png" width="138" alt="Color">
+  <img src="watchos/screenshots/watchos222/face-13-xlarge.png" width="138" alt="X-Large">
+  <img src="watchos/screenshots/watchos222/face-14-hermes.png" width="138" alt="Hermès">
+</p>
+
+Modular, Simple, Color, X-Large, Hermès.
+
+<p>
+  <img src="watchos/screenshots/watchos222/face-11-chronograph.png" width="138" alt="Chronograph">
+  <img src="watchos/screenshots/watchos222/face-10-solar.png" width="138" alt="Solar">
+  <img src="watchos/screenshots/watchos222/sun.png" width="138" alt="Sun near the horizon">
+  <img src="watchos/screenshots/watchos222/face-06-astronomy.png" width="138" alt="Astronomy">
+  <img src="watchos/screenshots/watchos222/globe.png" width="138" alt="Earth close-up">
+</p>
+
+Chronograph, Solar, Sun near the horizon, Astronomy, Earth close-up.
+
+<p>
+  <img src="watchos/screenshots/watchos222/face-04-motion.png" width="138" alt="Early Motion with time only">
+  <img src="watchos/screenshots/motion-butterfly.png" width="138" alt="Butterfly on Motion">
+  <img src="watchos/screenshots/watchos222/face-05-timelapse-switcher.png" width="138" alt="Time-Lapse preview">
+  <img src="watchos/screenshots/timelapse-lake.png" width="138" alt="Lake at dusk">
+  <img src="watchos/screenshots/watchos222-face-timelapse.png" width="138" alt="Lake in daylight">
+</p>
+
+Early Motion with time only, Butterfly on Motion, Time-Lapse preview, Lake at dusk, Lake in daylight.
+
+Motion and Time-Lapse play H.264 video. The player crops the sides to fill the display without stretching the image.
+
+<p>
+  <img src="watchos/screenshots/watchos222/face-12-mickey-switcher.png" width="138" alt="Mickey preview">
+  <img src="watchos/screenshots/watchos222/mickey.png" width="138" alt="Mickey full screen">
+  <img src="watchos/screenshots/watchos222/album.png" width="138" alt="Photo Album">
+  <img src="watchos/screenshots/watchos222/photo.png" width="138" alt="Photo">
+  <img src="watchos/screenshots/watchos222/face-08-09-photos-empty.png" width="138" alt="Prompt when no photos are available">
+</p>
+
+Mickey preview, Mickey full screen, Photo Album, Photo, Prompt when no photos are available.
+
+### Timing and alarms
+
+<p>
+  <img src="watchos/screenshots/watchos222/stopwatch.png" width="138" alt="Analog stopwatch">
+  <img src="watchos/screenshots/watchos222/stopwatch-styles.png" width="138" alt="Stopwatch styles">
+  <img src="watchos/screenshots/watchos222/timer.png" width="138" alt="Timer controls">
+  <img src="watchos/screenshots/watchos222/alarm.png" width="138" alt="Alarm list">
+</p>
+
+Analog stopwatch, Stopwatch styles, Timer controls, Alarm list.
+
+The release candidate opens Timer and Alarm. We still need to add an alarm from the list and check both alerts with the display asleep.
+
+<p>
+  <img src="watchos/screenshots/watchos222/app-worldclock.png" width="138" alt="Empty World Clock">
+  <img src="watchos/screenshots/watchos222/cities.png" width="138" alt="City list">
+  <img src="watchos/screenshots/watchos222/tokyo.png" width="138" alt="Sunrise and sunset in Tokyo">
+</p>
+
+Empty World Clock, City list, Sunrise and sunset in Tokyo.
+
+The list depends on the data in the test image. Tapping Tokyo opens a map and the local time.
+
+### Music and headphones
+
+<p>
+  <img src="watchos/screenshots/watchos222/app-music.png" width="138" alt="Music menu">
+  <img src="watchos/screenshots/music-cold-start.png" width="138" alt="Menu after a cold start in the experimental build">
+</p>
+
+Music menu, Menu after a cold start in the experimental build.
+
+A Mac tool writes songs and playlists into the image. Finder sync is experimental. On December 14, 2026, two cold starts of Music took about 140 and 143 seconds to reach the menu. When the system preloaded Music in another test, opening it timed out.
+
+NanoEmu recorded WAV and AAC tones at the 3.5 mm output at about 440 Hz and 665 Hz respectively. A separate kernel handles virtual Lightning EarPods volume controls and pauses playback on unplug. The next test is to pick a song from the library and hear the next track start automatically.
+
+### Calendar, Photos and Activity
+
+<p>
+  <img src="watchos/screenshots/watchos222/calendar-loading.png" width="138" alt="Fetching events">
+  <img src="watchos/screenshots/watchos222/app-calendar.png" width="138" alt="Empty week">
+  <img src="watchos/screenshots/watchos222/app-photos.png" width="138" alt="No photos">
+  <img src="watchos/screenshots/watchos222/activity-loading.png" width="138" alt="Activity loading">
+</p>
+
+Fetching events, Empty week, No photos, Activity loading.
+
+Activity reached the spinner and timed out before showing any data.
+
+### Settings and Bluetooth
+
+<p>
+  <img src="watchos/screenshots/watchos222/app-settings.png" width="138" alt="Settings">
+  <img src="watchos/screenshots/watchos222/settings-scroll.png" width="138" alt="After scrolling with the buttons">
+  <img src="watchos/screenshots/watchos222/app-settings-general.png" width="138" alt="General">
+  <img src="watchos/screenshots/watchos222/app-settings-reduce-motion.png" width="138" alt="Reduce Motion">
+  <img src="watchos/screenshots/watchos222/app-settings-nightstand.png" width="138" alt="Nightstand Mode">
+</p>
+
+Settings, After scrolling with the buttons, General, Reduce Motion, Nightstand Mode.
+
+<p>
+  <img src="watchos/screenshots/watchos222/airplane.png" width="138" alt="Airplane Mode">
+  <img src="watchos/screenshots/watchos222/bluetooth-off.png" width="138" alt="Bluetooth off">
+  <img src="watchos/screenshots/watchos222/scan.png" width="138" alt="NanoPad detected">
+  <img src="watchos/screenshots/watchos222/forget.png" width="138" alt="Forget Device option">
+  <img src="watchos/screenshots/watchos222/disconnected.png" width="138" alt="Not connected">
+  <img src="watchos/screenshots/watchos222/pairing-error.png" width="138" alt="Connection error">
+</p>
+
+Airplane Mode, Bluetooth off, NanoPad detected, Forget Device option, Not connected, Connection error.
+
+NanoPad is a virtual test device. Bluetooth audio playback and internet tethering remain unverified.
+
+Earlier runs show [Astronomy](watchos/screenshots/watchos222-face-astronomy.png), [Modular](watchos/screenshots/watchos222-face-modular.png), [Photos](watchos/screenshots/watchos222-face-photos.png) and [General settings](watchos/screenshots/watchos222-settings-general.png).
+
+## Try 2.2.2 on a Mac
+
+You need Python 3 and about 8 GB of free space. Download the source and three files from the [test release](../../releases/tag/watchos-2.2.2). Put `xnu_watchos.bin`, `libn31ui.dylib` and `libn31bb.dylib` in `~/Downloads`. If your early download lacked `libn31bb.dylib`, get it and rebuild the image to avoid a black screen.
+
+Extract the source to a path without spaces or colons. Run these commands from its root. The script downloads and verifies the system update from Apple.
+
+```sh
+brew install ninja pkg-config glib pixman ffmpeg
+watchos/rebuild-watchos222.sh --shim ~/Downloads/libn31ui.dylib --out ~/watchos-2.2.2
+cp ~/Downloads/xnu_watchos.bin ~/watchos-2.2.2/
+third_party/NanoEmu/emulator/build.sh
+watchos/run/run-emu-window.sh ~/watchos-2.2.2/xnu_watchos.bin ~/watchos-2.2.2/"watchOS 2.2.2.img"
+```
+
+Click to tap. Press and hold the face, swipe sideways and select a face. If the first press doesn’t register, release and try again. Press `⌘E` to save a screenshot.
+
+| NanoEmu | nano button | Action |
+|---|---|---|
+| `h` | Home | Press the crown |
+| `=` / `-` | Volume Up / Down | Turn the crown to scroll a list or zoom the App Grid |
+| Space | Play/Pause | Go back |
+| `p` | Power | Sleep or wake |
+
+The launcher uses a temporary copy of the image. Changes won’t persist after you close the window.
+
+## Other versions
+
+<details>
+<summary>Earlier builds and videos</summary>
+
+### watchOS 2.2 and 2.2.1
+
+<p>
+  <img src="watchos/screenshots/watchos22-appgrid.png" width="160" alt="watchOS 2.2 App Grid">
+  <img src="watchos/screenshots/watchos221-settings.png" width="160" alt="watchOS 2.2.1 Settings">
+  <img src="watchos/screenshots/watchos221-stopwatch.png" width="160" alt="watchOS 2.2.1 Stopwatch">
+  <img src="watchos/screenshots/watchos221-alarm.png" width="160" alt="watchOS 2.2.1 Alarm">
+</p>
+
+App Grid in 2.2, followed by Settings, Stopwatch and Alarm in 2.2.1.
 
 ### watchOS 2.1
 
@@ -53,56 +203,6 @@ Every screenshot below was taken from a running NanoEmu at the nano's native 240
 
 App Grid, X-Large face, Settings, Settings scrolled with the crown, General, Stopwatch and Alarm.
 
-### watchOS 2.2.2: every watch face
-
-All 14 faces in the face library come from one start of watchOS 2.2.2 (13V604). Where a face was not captured full screen, the table says so instead of borrowing a screenshot from another version.
-
-| Face | Screenshot | Status |
-| --- | --- | --- |
-| Utility | <img src="watchos/screenshots/watchos222/face-01-utility.png" width="120" alt="Utility"> | Full screen |
-| Modular | <img src="watchos/screenshots/watchos222/face-02-modular.png" width="120" alt="Modular"> | Full screen |
-| Simple | <img src="watchos/screenshots/watchos222/face-03-simple.png" width="120" alt="Simple"> | Full screen |
-| Motion | <img src="watchos/screenshots/watchos222/face-04-motion.png" width="120" alt="Motion"> | Video plays full screen through the H.264 decoder (test release, NanoEmu); the screenshot predates it |
-| Time-Lapse | <img src="watchos/screenshots/watchos222/face-05-timelapse-switcher.png" width="120" alt="Time-Lapse"> | Video plays full screen through the H.264 decoder (test release, NanoEmu); the screenshot is the face switcher |
-| Astronomy | <img src="watchos/screenshots/watchos222/face-06-astronomy.png" width="120" alt="Astronomy"> | Full screen |
-| Color | <img src="watchos/screenshots/watchos222/face-07-color.png" width="120" alt="Color"> | Full screen |
-| Photo Album and Photos | <img src="watchos/screenshots/watchos222/face-08-09-photos-empty.png" width="120" alt="Photo Album and Photos"> | Empty state: no photos can be added without an iPhone yet |
-| Solar | <img src="watchos/screenshots/watchos222/face-10-solar.png" width="120" alt="Solar"> | Full screen |
-| Chronograph | <img src="watchos/screenshots/watchos222/face-11-chronograph.png" width="120" alt="Chronograph"> | Full screen |
-| Mickey Mouse | <img src="watchos/screenshots/watchos222/face-12-mickey-switcher.png" width="120" alt="Mickey Mouse"> | Face switcher only; the full-screen face was not captured in this run |
-| X-Large | <img src="watchos/screenshots/watchos222/face-13-xlarge.png" width="120" alt="X-Large"> | Full screen |
-| Hermès | <img src="watchos/screenshots/watchos222/face-14-hermes.png" width="120" alt="Hermès"> | Full screen |
-
-### watchOS 2.2.2 apps
-
-<p>
-  <img src="watchos/screenshots/watchos222/app-appgrid.png" width="120" alt="App Grid">
-  <img src="watchos/screenshots/watchos222/app-settings.png" width="120" alt="Settings">
-  <img src="watchos/screenshots/watchos222/app-settings-general.png" width="120" alt="Settings › General">
-  <img src="watchos/screenshots/watchos222/app-settings-reduce-motion.png" width="120" alt="Settings › Reduce Motion">
-  <img src="watchos/screenshots/watchos222/app-settings-nightstand.png" width="120" alt="Settings › Nightstand Mode">
-  <img src="watchos/screenshots/watchos222/app-music.png" width="120" alt="Music">
-  <img src="watchos/screenshots/watchos222/app-worldclock.png" width="120" alt="World Clock">
-  <img src="watchos/screenshots/watchos222/app-calendar.png" width="120" alt="Calendar">
-  <img src="watchos/screenshots/watchos222/app-photos.png" width="120" alt="Photos">
-</p>
-
-App Grid, Settings, General, Reduce Motion, Nightstand Mode, Music, World Clock, Calendar and Photos, from several starts of the same build. Music opens its main menu with no iPhone; picking a song from the library does not work yet. World Clock, Calendar and Photos open on their own empty screens, because nothing has been synced to them yet. Timer, Alarm, Activity, and Music on its first open, did not reach their first screen in the emulator; see Not done yet. The 2.2.1 Stopwatch and Alarm below show what two of them look like.
-
-Sound cannot be screenshotted, so it was measured. On watchOS 2.2.2 in NanoEmu, the system audio player played a 440 Hz WAV and a 660 Hz AAC file to the headphone route. The emulator's audio output recorded tones measured at about 440 Hz and 665 Hz, at the levels in the files.
-
-### watchOS 2.2, 2.2.1 and 2.2.2
-
-<p>
-  <img src="watchos/screenshots/watchos22-appgrid.png" width="160" alt="watchOS 2.2 App Grid">
-  <img src="watchos/screenshots/watchos221-settings.png" width="160" alt="watchOS 2.2.1 Settings">
-  <img src="watchos/screenshots/watchos221-stopwatch.png" width="160" alt="watchOS 2.2.1 Stopwatch">
-  <img src="watchos/screenshots/watchos221-alarm.png" width="160" alt="watchOS 2.2.1 Alarm">
-  <img src="watchos/screenshots/watchos222-settings-general.png" width="160" alt="watchOS 2.2.2 Settings, General">
-</p>
-
-The 2.2 App Grid, 2.2.1 Settings, Stopwatch and Alarm, and 2.2.2 Settings, General. Apps that need an iPhone, such as Messages, Mail, Maps and Weather, are left out of these images to save memory.
-
 ### watchOS 1.0 NonUI builds
 
 <p>
@@ -116,23 +216,15 @@ SwitchBoard and its Console app on 12S12130e, and Sightglass on 12S34501f.
 ### Video
 
 - [A real nano running SwitchBoard and watchOS 2.1, on X](https://x.com/incenselamps/status/2130089286968156387)
-- [A real nano running watchOS 2.1](watchos/screenshots/watchos21-real-device.mp4)
+
 - [The same build in NanoEmu](watchos/screenshots/watchos21-emulator.mp4)
 
-## Supported builds
+</details>
 
-| Build | Real nano 7G | NanoEmu |
-| --- | --- | --- |
-| watchOS 2.1 (13S661) | Works | Works |
-| watchOS 1.0 NonUI 12S12130e (SwitchBoard) | Works | Works |
-| watchOS 1.0 NonUI 12S34501f (Sightglass) | Works | Works |
-| watchOS 2.2 (13V144) | Not tested | Works |
-| watchOS 2.2.1 (13V420) | Not tested | Works |
-| watchOS 2.2.2 (13V604) | Not tested | Works, including watch faces. Starts on the watch face |
+<details>
+<summary>Install watchOS 2.1 on hardware or switch to a 1.0 factory build</summary>
 
-## Installing watchOS on your iPod nano
-
-This project does not ship any Apple software. You make the watchOS 2.1 system image on your own Mac from Apple's restore file, and the release gives you the parts that are ours.
+These steps install 2.1. Back up your nano first.
 
 You need:
 
@@ -142,7 +234,7 @@ You need:
 
 Then:
 
-1. From the [latest release](../../releases/latest), download `xnu_watchos.bin`, `libn31ui.dylib` and the source code.
+1. From the [watchOS 2.1 release](../../releases/tag/watchos-2.1), download `xnu_watchos.bin`, `libn31ui.dylib` and the source code.
 2. Make the system image. In the top folder of the source code, run:
 
    ```sh
@@ -166,14 +258,6 @@ The two watchOS 1.0 NonUI builds install the same way from their own releases. T
 
 If Auto-Boot does not start watchOS, open the iOS app on the nano and pick the image by hand.
 
-watchOS 2.2.2 has its own [test release](../../releases/tag/watchos-2.2.2), with every watch face and the H.264 video faces. It has been tested only in NanoEmu so far. Its release page has the steps, and it can run in NanoEmu on a Mac without a nano.
-
-## Frequently asked questions
-
-### Which version should I install?
-
-watchOS 2.1. It is the version with the full watch interface that has been tested on a real nano. The watchOS 1.0 NonUI builds are Apple's factory firmware and only have test apps.
-
 ### Can I keep watchOS 1.0 and 2.1 on the nano at the same time?
 
 Yes. Copy both, then switch with:
@@ -194,37 +278,25 @@ A few minutes. The screen stays dark while Carousel and its services start. An o
 - Make sure the file `/iOS/.autoboot` is on the nano. The copy scripts create it, and holding Home, Volume Up or Volume Down at power-on can delete it.
 - Make sure you used the kernel from the copy scripts. The nano's loader rewrites some boot arguments before it starts the kernel, and the scripts lock the ones watchOS needs.
 
-### How do I change watch faces, or use Force Touch?
-
-With a long press, the way Haptic Touch replaced 3D Touch on the iPhone. For now only watchOS 2.2.2 changes faces this way; watchOS 2.1 stays on the X-Large face.
-
-## Not done yet
-
-Each item below is a place to help. You do not need an iPod: NanoEmu runs every build on a Mac.
-
-- Long press opens the face switcher. Force Touch menus inside apps, such as Add Alarm, are not checked yet.
-- The first time the Music app opens, it can take longer than watchOS allows, and then it closes. Playing a song from the Music app is not checked yet.
-- The Photos and Photo Album faces stay on their empty state. Without an iPhone, there is no way yet to add photos.
-- The Motion and Time-Lapse faces play their H.264 video in NanoEmu. On a real nano the H.264 path is not tested yet.
-- The dark screen at startup lasts minutes, and frame rate and touch response are not measured yet.
-- Timer, Activity and Music do not reach their first screen on 2.2.2 in the emulator: watchOS stops waiting after 60 seconds and restarts the watch face. Alarm opens.
-- Apps that need an iPhone, such as Messages, Mail and Maps, do not work.
-- watchOS 3.0 and 4.3.2 do not reach their interface.
-- Lightning headphones are not supported; use the 3.5 mm jack. Supporting them needs USB Audio Class.
-
-The order of the work and the progress level of each build are in [ROADMAP.md](ROADMAP.md). The scripts, shims and deployment details are described in [watchos/README.md](watchos/README.md).
+</details>
 
 ## Technical overview
 
-watchOS on iPod nano uses the [iOSOniPodNano](https://github.com/nfzerox/iOSOniPodNano) kernel, an ARM XNU adapted to the nano's S5L8740 chip, and stretches it to run watchOS. watchOS 2 and later are built for the armv7k ABI. Behind the `n31_armv7k=1` boot argument, the kernel converts the system calls whose layout differs on armv7k. Memory compression is in [n31_zpager.c](xnu/osfmk/vm/n31_zpager.c).
+This independent derivative builds on [iOSOniPodNano](https://github.com/nfzerox/iOSOniPodNano) and its display, touch and audio drivers. We mapped crown gestures to buttons and adapted watch faces to the tall screen. We hope to share reusable fixes and reproducible test cases upstream.
 
-The CPU draws the screen. The kernel loads a small library, [caprobe.c](watchos/shims/caprobe.c), into every app. It draws Carousel and the app in front into one shared surface, which the [display driver](xnu/iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/IOS7LeoDisplay.cpp) shows. The button mapping, the Force Touch report and local playback in the Music app are in the same library.
+The nano has 64 MB of memory. The kernel uses LZ4 to compress idle pages. The [2.2.2 build script](watchos/rebuild-watchos222.sh) disables iPhone-dependent apps such as Messages, Mail and Maps.
+
+The nano can sense how long you press, but not how hard. When watchOS learns that Force Touch is unavailable, it uses its own long-press gesture. Tap to wake the screen. It stays lit for 70 seconds after the last touch.
+
+The kernel is an ARM XNU port for the nano’s S5L8740 chip. watchOS 2 and later are built for the armv7k ABI. Behind the `n31_armv7k=1` boot argument, the kernel converts the system calls whose layout differs on armv7k. Memory compression is in [n31_zpager.c](xnu/osfmk/vm/n31_zpager.c).
+
+The CPU draws the screen. The kernel loads a small library, [caprobe.c](watchos/shims/caprobe.c), into every app. It draws Carousel and the app in front into one shared surface, which the [display driver](xnu/iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/IOS7LeoDisplay.cpp) shows. The button mapping, the Force Touch report and the code for local playback in the Music app are in the same library.
 
 The OpenGL ES 2.0 that watch faces need is [ngl.c](watchos/nanogles/sw/ngl.c), which takes the place of Apple's inside Carousel. Its own [GLSL compiler](watchos/nanogles/sw/ngsl.c) handles shaders, and [ngsl_aotgen.c](watchos/nanogles/tools/ngsl_aotgen.c) can turn them into C code on the Mac ahead of time. Depth and stencil buffers get memory only when a draw uses them, which is how it fits in the nano's memory.
 
-Music sync has two parts. On the Mac, [sync_music.py](watchos/tools/sync_music.py) writes songs and playlists into the disk image, and [usbmux_sync.py](watchos/tools/usbmux_sync.py) copies them over USB. For Finder sync, [n31_sync_shim.c](watchos/shims/n31_sync_shim.c) makes the nano answer as an iPod, and [finder_bridge.py](watchos/tools/finder_bridge.py) translates the sync protocol on the Mac.
+[sync_music.py](watchos/tools/sync_music.py) writes the image. [usbmux_sync.py](watchos/tools/usbmux_sync.py) handles USB transfers. For experimental Finder sync, [n31_sync_shim.c](watchos/shims/n31_sync_shim.c) answers device queries and [finder_bridge.py](watchos/tools/finder_bridge.py) translates the protocol on the Mac.
 
-Both watchOS 1.0 builds are NonUI builds: the factory firmware Apple uses for engineering and production tests. Instead of the watch interface, they open a launcher for test apps. `12S12130e` opens SwitchBoard, the launcher of Apple's NonUI builds. It is built for armv7, not armv7k, which is why it was the first watch system to start on the nano. `12S34501f` opens Sightglass, Apple's diagnostics launcher, whose interface suits a watch screen better than SwitchBoard's. Sightglass lists test apps and scripts, and can restart the device or keep the display on. `12S12130e` does not contain Sightglass; `12S34501f` has both launchers. On the nano, Sightglass runs with [a small stand-in](watchos/shims/sg_avstub.c) for an audio service the nano does not have. [BetaWiki](https://betawiki.net/wiki/WatchOS_1) lists `12S12130e` as the earliest known watchOS build, seen on a December 2013 Apple Watch prototype, and its photos of `12S34500n` show Sightglass as well.
+Both 1.0 factory builds launch diagnostics. The armv7 build `12S12130e` starts SwitchBoard. Build `12S34501f` also includes Sightglass, which uses [a stand-in for a missing audio service](watchos/shims/sg_avstub.c). [BetaWiki](https://betawiki.net/wiki/WatchOS_1) has photos of early prototypes.
 
 Three side projects live in their own folders:
 
@@ -232,9 +304,11 @@ Three side projects live in their own folders:
 - [watchos/nanobridge/](watchos/nanobridge/) holds precompiled shaders, repeatable baseline runs, and the first kernel work for watchOS 4.3.2. Its page-table patch is now in the default 2.2.2 kernel.
 - [watchos/nanotranslate/](watchos/nanotranslate/) translates watchOS code ahead of time for the older iPod nano 6, whose CPU cannot run it directly. It is experimental, paused, and has never run on a real iPod.
 
+[Scripts and deployment notes](watchos/README.md)
+
 ## Building from source
 
-### Build the files for a real nano
+### Build watchOS 2.1 for a real nano
 
 ```sh
 ./watchos/package-watchos21.sh --kernel <build-tree>/build/xnu-obj/DEVELOPMENT_ARM_S5L8740_N31/mach_kernel
@@ -268,9 +342,9 @@ Set `NANO7_AUDIO_OUT=output.wav` to also save the sound as raw 44.1 kHz 16-bit s
 
 ### Lightning EarPods in NanoEmu (off by default)
 
-NanoEmu can plug in a pair of virtual Lightning EarPods. When they are plugged in, watchOS sends its sound to them, and their volume buttons turn the EarPods' own output level up or down. watchOS 2.2.2 ignores volume keys, so this level is separate from the watch's volume and its volume display does not move. Unplugging them pauses playback. Choose Lightning EarPods in NanoEmu's menu to plug or unplug them, or start NanoEmu with `NANO7_LIGHTNING=earpods` to begin with them plugged in.
+Choose Lightning EarPods in the NanoEmu menu to connect or disconnect them, or start with `NANO7_LIGHTNING=earpods`. The remote changes headphone gain without moving the watchOS volume indicator. The nano’s own buttons still turn the crown.
 
-This needs a kernel built with patches 0038, 0050 and 0051 in that order, booted with `n31_adsp=1 n31_lightning=1`:
+This needs a kernel built with patches 0038, 0050, 0051 and 0052 in that order, booted with `n31_adsp=1 n31_lightning=1`:
 
 ```sh
 P=$PWD/watchos/patches
@@ -279,7 +353,7 @@ N31_BOOTARGS_EXTRA="n31_adsp=1 n31_lightning=1" N31_KOUT=$PWD/xnu_earpods.bin \
   bash watchos/rebuild/21-build-kernel-all.sh
 ```
 
-The release kernel does not include it. Only mono sound has been checked so far; stereo is not verified.
+The public test kernel lacks this feature. Only mono output has been verified with virtual EarPods.
 
 ### Copy music over USB and sync from Finder
 
@@ -291,7 +365,7 @@ python3 watchos/tools/usbmux_sync.py ~/Music/MyPlaylist/
 python3 watchos/tools/finder_bridge.py --self-test
 ```
 
-### Check a real nano
+### Check watchOS 2.1 on a real nano
 
 ```sh
 watchos/acceptance-2.1.sh

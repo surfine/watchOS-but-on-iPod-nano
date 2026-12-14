@@ -2,24 +2,47 @@
 
 English | [正體中文](ROADMAP.zh-TW.md)
 
-The goal is a standalone music player and everyday tool on the iPod nano 7. It runs Apple's own watchOS, with no iPhone.
+**The priority is watchOS 2.2.2 on a real seventh-generation iPod nano.** Version 2.1 has run on hardware. In NanoEmu, 2.2.2 adds face switching, video backgrounds and a layout for the tall display. Both qualify for L5 because the scale measures what you can do with apps.
 
-## Goals, in order
+[See the captures](README.md#222-in-nanoemu) · [Try it on a Mac](README.md#try-222-on-a-mac) · [Public test release](../../releases/tag/watchos-2.2.2)
 
-1. **watchOS 2.2.2 for daily use on a real nano 7.** This is the first goal.
-2. **watchOS 3.0 and watchOS 4.3.2 on the nano 7.** 4.3.2 is the last release for the original Apple Watch.
-3. **Research on later releases.** This covers watchOS 5 to 7 and watchOS 8.8.2, the last release for Apple Watch Series 3. We do not yet know if these releases can run on the nano 7.
-4. **Research on the iPod nano 6.** The nano 6 has an older CPU (ARMv6). The plan is to translate watchOS 2 for that CPU on a Mac before it is copied to the device.
+## Status by build
 
-## What comes first
+| watchOS | NanoEmu | Real nano 7 |
+|---|---|---|
+| **2.2.2 · 13V604** | **L5**, see tests below | Untested |
+| 2.2.1 · 13V420 | L5 | Untested |
+| 2.2 · 13V144 | L5 | Untested |
+| 2.1 · 13S661 | L5 | [L5, hardware video](watchos/screenshots/watchos21-real-device.mp4) |
+| 1.0 · 12S12130e / 12S34501f | SwitchBoard / Sightglass | Factory diagnostics |
+| Internal 3.0 and 4.3.2 | Some services start, short of L3 | Untested |
+| 5 through 8.8.2 | Research has yet to start | Untested |
 
-| Priority | Features |
-|---|---|
-| First | Local music, playlists, album art, the 3.5 mm headphone jack, sync from a Mac. Watch faces, alarms, timer, stopwatch, world clock. The settings you need. |
-| Next | Photos, step counting, local calendar. |
-| Later | Internet through Bluetooth tethering, podcasts, other features that need a network. |
+## 2.2.2 tests · December 14, 2026
 
-Features that need hardware the nano does not have, such as GPS, heart rate, cellular or Apple Pay, are not planned. Streaming services and the App Store need their own accounts and protocols, so a working system does not make them work.
+All observations below come from NanoEmu. Candidate and experimental builds cover different features. No single public image has passed all these tests.
+
+| Task | Observed | Next test |
+|---|---|---|
+| Check the time | The picker lists 14 choices. Video plays. A long press sometimes takes two tries. | Switch faces and repeat sleep and wake on hardware. Measure touch latency and battery use. |
+| Set a reminder | The candidate opened [Timer](watchos/screenshots/watchos222/timer.png) and [Alarm](watchos/screenshots/watchos222/alarm.png). Stopwatch showed its style picker. | Set an alarm and a countdown. Check both alerts during sleep. Pause and resume the stopwatch. |
+| Check another time zone | A tap on the city list opened [Tokyo](watchos/screenshots/watchos222/tokyo.png). | Add cities offline and check that they survive a restart. |
+| Play local music | Two experimental cold starts reached the [menu](watchos/screenshots/music-cold-start.png). A preloaded launch timed out. | Resolve the timeout. Sync a playlist from a Mac and check track order and album art. |
+| Connect headphones | The 3.5 mm path delivered test tones. A custom kernel decoded MP3 and handled volume on virtual EarPods. | Check stereo channels, volume, pause on unplug and continuous playback on hardware. |
+| Connect over Bluetooth | Settings found a virtual NanoPad. Reconnection still failed. | Verify that pairing persists, then test reconnection and audio transport. |
+| Photos, Calendar and Activity | Photos and Calendar showed empty states. Activity stalled while loading. | Import photos and events locally. Test step counting separately. |
+
+## What daily use requires
+
+**L6 means completing a task from start to finish.** Copy an album from a Mac and disconnect the cable. Pick a track in Music and plug in wired headphones. Put the display to sleep and check that playback continues. Wake the nano, skip a track and check the time. Confirm that the alarm sounds on schedule.
+
+**L7 means repeating that on the same physical nano.** Record boot and wake times, playback duration and battery drain. Switch apps while listening and watch for interruptions or restarts under memory pressure. Reboot and check the library and settings. Report the build, kernel, conditions and failures alongside the results.
+
+## Later work
+
+Local features come first. Bluetooth tethering and podcasts come later. Apple Music, Spotify and the App Store have separate account and protocol requirements. None works here today. GPS, heart rate, cellular and Apple Pay require hardware the nano lacks and are outside the plan.
+
+The next targets are 3.0 and 4.3.2. Check newer kernels on this 32-bit processor before assessing 5 through 8.8.2. The sixth-generation nano reached L0 in emulation. Its ARMv6 translation experiment is paused and remains untested on hardware.
 
 ## Progress levels
 
@@ -30,32 +53,8 @@ Features that need hardware the nano does not have, such as GPS, heart rate, cel
 | L2 | launchd and basic system messaging work. |
 | L3 | The core background services run. |
 | L4 | The watch face or App Grid appears. |
-| L5 | You can open, use and close Apple's apps. |
+| L5 | You can open, use and close some Apple apps. |
 | L6 | Music, clock and other core features work. |
 | L7 | It survives sleep and wake, long playback and memory pressure. You can use it every day. |
 
-## Status
-
-| watchOS | Emulator | Real nano |
-|---|---|---|
-| 1.0 (internal factory build) | — | Shows its own screen |
-| 2.1 | L5 | L5 |
-| 2.2 | L5 | Not yet tested |
-| 2.2.1 | L5 | Not yet tested |
-| 2.2.2 | L5 (Timer, Alarm and Music do not open yet) | Not yet tested |
-| 3.0 (internal build) | L3, partly | Not yet tested |
-| 4.3.2 | L3, partly | Not yet tested |
-| 5 to 8.8.2 | Not yet studied | Not yet tested |
-| nano 6 (any release) | L0 | Not yet tested |
-
-## Work in progress
-
-- **Graphics and hardware for 2.2.2.** We are adding the nano's GPU and DMA engine to the graphics path, then the audio hardware and the system services that Timer, Alarm and Music need.
-- **A newer kernel.** We are checking if a newer Apple open-source kernel can still be built for this 32-bit CPU. The answer decides how we reach watchOS 4 and later.
-
-## Rules we keep
-
-- We run Apple's real system software. We do not imitate its interface.
-- We do not fake success. We do not hide errors, invent hardware, or turn off memory limits to make a boot look better.
-- Emulator results and results on a real nano are always reported apart.
-- We do not distribute Apple firmware.
+Tests use Apple’s system software. We identify emulated hardware, retain memory limits and report failures separately for NanoEmu and hardware. We do not distribute Apple firmware.
