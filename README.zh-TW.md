@@ -10,7 +10,7 @@
 
 **想看最新進展，從 [watchOS 2.2.2 測試版](../../releases/tag/watchos-2.2.2) 開始。** 在 Mac 上用 [NanoEmu](https://github.com/tenspav/NanoEmu) 就能試。2.1 固定顯示特大錶面，2.2.2 已能長按換錶面、播放動態背景，也把 App 圖示重新排進 nano 細長的螢幕。
 
-2.2.2 還沒在實機上驗證。想看真正的 nano 跑起來，可以看 [2.1 實機影片](watchos/screenshots/watchos21-real-device.mp4)。如果這是你每天聽歌的 iPod，建議先保留原系統。
+2.2.2 已經能在實機開機，但速度還慢；先不釋出預先建好的映像檔，等打磨好再說。實機證據：[Hermès 錶面](https://x.com/incenselamps/status/2132392161748639962)、[低耗電提示](https://x.com/incenselamps/status/2132420525398081691)。想看之前的實機畫面，可以看 [2.1 實機影片](watchos/screenshots/watchos21-real-device.mp4)。如果這是你每天聽歌的 iPod，建議先保留原系統。
 
 [在 Mac 上試用](#在-mac-上試用-222) · [模擬器截圖](#222-模擬器截圖) · [日用前還要驗證什麼](ROADMAP.zh-TW.md)
 

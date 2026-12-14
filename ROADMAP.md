@@ -2,7 +2,7 @@
 
 English | [正體中文](ROADMAP.zh-TW.md)
 
-**The priority is watchOS 2.2.2 on a real seventh-generation iPod nano.** Version 2.1 has run on hardware. In NanoEmu, 2.2.2 adds face switching, video backgrounds and a layout for the tall display. Both qualify for L5 because the scale measures what you can do with apps.
+**The priority is watchOS 2.2.2 on a real seventh-generation iPod nano.** Version 2.1 has run on hardware. 2.2.2 boots on hardware too, but slowly; the prebuilt image is not published yet. In NanoEmu, 2.2.2 adds face switching, video backgrounds and a layout for the tall display. Both qualify for L5 because the scale measures what you can do with apps.
 
 [See the captures](README.md#222-in-nanoemu) · [Try it on a Mac](README.md#try-222-on-a-mac) · [Public test release](../../releases/tag/watchos-2.2.2)
 
@@ -10,7 +10,7 @@ English | [正體中文](ROADMAP.zh-TW.md)
 
 | watchOS | NanoEmu | Real nano 7 |
 |---|---|---|
-| **2.2.2 · 13V604** | **L5**, see tests below | Untested |
+| **2.2.2 · 13V604** | **L5**, see tests below | Boots, slow (no prebuilt yet) |
 | 2.2.1 · 13V420 | L5 | Untested |
 | 2.2 · 13V144 | L5 | Untested |
 | 2.1 · 13S661 | L5 | [L5, hardware video](watchos/screenshots/watchos21-real-device.mp4) |
