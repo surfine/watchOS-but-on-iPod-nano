@@ -12,6 +12,13 @@ A seventh-generation iPod nano can run Apple’s watchOS without a paired iPhone
 
 2.2.2 boots on a real nano now, but it is slow. There is no prebuilt image yet; polish comes first. Hardware evidence: [the Hermès face](https://x.com/incenselamps/status/2132392161748639962) and [the Low Power popup](https://x.com/incenselamps/status/2132420525398081691). [Watch 2.1 run on a real nano](watchos/screenshots/watchos21-real-device.mp4). If you use your iPod for music every day, keep its original system for now.
 
+<p>
+  <img src="watchos/screenshots/hardware/hermes-face.jpg" width="320" alt="Hermès face on a real nano">
+  <img src="watchos/screenshots/hardware/low-power.jpg" width="240" alt="Low Power popup on a real nano">
+</p>
+
+The Hermès face and the Low Power popup on a real nano, December 2026.
+
 [Try it on a Mac](#try-222-on-a-mac) · [Screenshots](#222-in-nanoemu) · [What daily use requires](ROADMAP.md)
 
 ## 2.2.2 in NanoEmu
