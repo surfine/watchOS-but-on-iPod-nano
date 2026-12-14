@@ -1,0 +1,485 @@
+--- a/xnu/osfmk/vm/n31_zpager.c
++++ b/xnu/osfmk/vm/n31_zpager.c
+@@ -289,6 +289,7 @@
+     memory_object_control_t  control;
+     uint32_t                 obj_id;
+     uint32_t                 ref_count;
++    uint32_t                 stored_pages;
+     uint16_t                 head_entry;
+     uint16_t                 terminated;
+ } *n31_zobj_t;
+@@ -501,6 +502,7 @@
+     e->handle = 0u;
+     e->hash_next = gFreeEntryHead;
+     gFreeEntryHead = ei;
++    if (zp && zp->stored_pages > 0u) zp->stored_pages--;
+     if (gZpStats.stored_pages > 0u) gZpStats.stored_pages--;
+ }
+ 
+@@ -917,6 +919,7 @@
+                         if (zp->head_entry != ZNONE)
+                             gEntries[zp->head_entry].obj_prev = ei;
+                         zp->head_entry = ei;
++                        zp->stored_pages++;
+                         gZpStats.stored_pages++;
+                     }
+                     gZpStats.pageouts++;
+@@ -1214,4 +1217,15 @@
+             (uint32_t)((ZSLAB_MAX * sizeof(struct zslab) +
+                         ZENTRY_MAX * sizeof(struct zentry) +
+                         ZHASH_BUCKETS * sizeof(uint16_t)) / 1024u));
++}
++
++uint32_t n31_zpager_object_stored_pages(memory_object_t mo);
++uint32_t n31_zpager_object_stored_pages(memory_object_t mo)
++{
++    if (!gZpEnabled || mo == MEMORY_OBJECT_NULL)
++        return 0u;
++    n31_zobj_t zp = mo_to_zobj(mo);
++    if (zp->pager_ops != &n31_zpager_ops)
++        return 0u;
++    return zp->stored_pages;
+ }
+--- a/xnu/osfmk/vm/vm_map.c
++++ b/xnu/osfmk/vm/vm_map.c
+@@ -13333,5 +13333,81 @@
+ 	}
+ 	vm_map_unlock_read(map);
+ 	return n;
++}
++
++/*
++ * Patch 0055 (sysp0, read-only telemetry): per-process memory breakdown including
++ * dirty resident internal pages, zpager compressed pages (walking shadows and
++ * deduplicating vm_object pointers), shared internal pages, and file-backed pages.
++ */
++extern uint32_t n31_zpager_object_stored_pages(memory_object_t mo);
++void n31_vm_map_mem_stats(vm_map_t map, uint32_t *dirty_out, uint32_t *comp_out,
++    uint32_t *shared_out, uint32_t *file_out);
++void
++n31_vm_map_mem_stats(vm_map_t map, uint32_t *dirty_out, uint32_t *comp_out,
++    uint32_t *shared_out, uint32_t *file_out)
++{
++	vm_map_entry_t e;
++	vm_object_t seen[512];
++	uint32_t nseen = 0;
++	uint32_t dirty = 0, comp = 0, shared = 0, filep = 0;
++
++	if (map == VM_MAP_NULL) {
++		*dirty_out = *comp_out = *shared_out = *file_out = 0;
++		return;
++	}
++	vm_map_lock_read(map);
++	for (e = vm_map_first_entry(map); e != vm_map_to_entry(map); e = e->vme_next) {
++		vm_object_t o;
++		uint32_t epages;
++		int depth;
++		if (e->is_sub_map)
++			continue;
++		epages = (uint32_t)((e->vme_end - e->vme_start) >> PAGE_SHIFT);
++		o = e->object.vm_object;
++		for (depth = 0; o != VM_OBJECT_NULL && depth < 4; depth++, o = o->shadow) {
++			uint32_t i, rc, zc, r_share, z_share;
++			int refs;
++			boolean_t dup = FALSE;
++			for (i = 0; i < nseen; i++) {
++				if (seen[i] == o) { dup = TRUE; break; }
++			}
++			if (dup)
++				break;
++			if (nseen < 512u)
++				seen[nseen++] = o;
++			rc = o->resident_page_count;
++			if (depth == 0 && rc > epages)
++				rc = epages;
++			refs = o->ref_count;
++			if (o->internal) {
++				zc = n31_zpager_object_stored_pages(o->pager);
++				r_share = (refs > 1) ? (rc + (uint32_t)refs - 1u) / (uint32_t)refs : rc;
++				z_share = (refs > 1) ? (zc + (uint32_t)refs - 1u) / (uint32_t)refs : zc;
++				dirty += r_share;
++				comp += z_share;
++				if (refs > 1)
++					shared += r_share + z_share;
++			} else if (depth == 0) {
++				filep += (refs > 1) ? rc / (uint32_t)refs : rc;
++			}
++		}
++	}
++	vm_map_unlock_read(map);
++	*dirty_out = dirty;
++	*comp_out = comp;
++	*shared_out = shared;
++	*file_out = filep;
+ }
++
++void n31_sysp0_kern_offsets(uint32_t *off_thread_task, uint32_t *off_thread_id,
++    uint32_t *off_task_bsd);
++void
++n31_sysp0_kern_offsets(uint32_t *off_thread_task, uint32_t *off_thread_id,
++    uint32_t *off_task_bsd)
++{
++	*off_thread_task = (uint32_t)offsetof(struct thread, task);
++	*off_thread_id   = (uint32_t)offsetof(struct thread, thread_id);
++	*off_task_bsd    = (uint32_t)offsetof(struct task, bsd_info);
++}
+ #endif
+--- a/xnu/bsd/kern/kern_memorystatus.c
++++ b/xnu/bsd/kern/kern_memorystatus.c
+@@ -2542,6 +2542,110 @@
+ {
+ 	return note == NOTE_MEMORYSTATUS_PRESSURE_CRITICAL ? "CRITICAL" :
+ 	    note == NOTE_MEMORYSTATUS_PRESSURE_WARN ? "WARN" : "NORMAL";
++}
++
++extern volatile int gN31MemSnapReq;
++extern volatile int gN31IdsTrigger;
++SYSCTL_INT(_kern, OID_AUTO, n31_ids_trigger, CTLFLAG_RD | CTLFLAG_LOCKED, (int *)&gN31IdsTrigger, 0, "");
++
++extern void n31_vm_map_mem_stats(vm_map_t map, uint32_t *dirty_out, uint32_t *comp_out,
++    uint32_t *shared_out, uint32_t *file_out);
++extern void n31_vsync_dump_stats(uint32_t sec);
++
++struct n31_mem_row {
++	int pid;
++	int band;
++	uint32_t rss;
++	uint32_t dirty;
++	uint32_t comp;
++	uint32_t fp;
++	uint32_t shared;
++	uint32_t filep;
++	char comm[MAXCOMLEN + 1];
++};
++
++static struct n31_mem_row n31_mem_rows[96];
++static uint32_t n31_mem_nrows;
++static uint32_t n31_mem_sum_comp;
++static uint32_t n31_mem_sum_dirty;
++static uint32_t n31_mem_sum_rss;
++
++static int
++n31_mem_collect_cb(proc_t p, void *arg __unused)
++{
++	struct n31_mem_row *r;
++	uint32_t dirty = 0, comp = 0, shared = 0, filep = 0;
++
++	if ((p->p_lflag & P_LEXIT) || p->task == TASK_NULL || n31_mem_nrows >= 96u)
++		return PROC_RETURNED;
++	r = &n31_mem_rows[n31_mem_nrows++];
++	r->pid = p->p_pid;
++	r->band = n31_js_band(p->p_pid);
++	r->rss = memorystatus_task_page_count(p->task);
++	n31_vm_map_mem_stats(get_task_map(p->task), &dirty, &comp, &shared, &filep);
++	r->dirty = dirty;
++	r->comp = comp;
++	r->fp = dirty + comp;
++	r->shared = shared;
++	r->filep = filep;
++	strlcpy(r->comm, p->p_comm, sizeof(r->comm));
++	n31_mem_sum_comp += comp;
++	n31_mem_sum_dirty += dirty;
++	n31_mem_sum_rss += r->rss;
++	return PROC_RETURNED;
++}
++
++static void
++n31_mem_dump(uint32_t sec, const struct n31_mp_zstats *z, boolean_t dump_all, const char *reason)
++{
++	uint32_t i, j;
++
++	n31_mem_nrows = 0;
++	n31_mem_sum_comp = 0;
++	n31_mem_sum_dirty = 0;
++	n31_mem_sum_rss = 0;
++	proc_iterate(PROC_ALLPROCLIST, n31_mem_collect_cb, NULL, NULL, NULL);
++
++	/* Selection-sort by phys_footprint descending (n <= 96) */
++	for (i = 0; i < n31_mem_nrows; i++) {
++		uint32_t best = i;
++		for (j = i + 1u; j < n31_mem_nrows; j++) {
++			if (n31_mem_rows[j].fp > n31_mem_rows[best].fp ||
++			    (n31_mem_rows[j].fp == n31_mem_rows[best].fp &&
++			     n31_mem_rows[j].rss > n31_mem_rows[best].rss))
++				best = j;
++		}
++		if (best != i) {
++			struct n31_mem_row tmp = n31_mem_rows[i];
++			n31_mem_rows[i] = n31_mem_rows[best];
++			n31_mem_rows[best] = tmp;
++		}
++	}
++
++	if (dump_all) {
++		printf("[N31-MEMALL t=%us reason=%s n=%u z_stored=%u sum_comp=%u sum_dirty=%u z_slabs=%u ext=%u wire=%u free=%u]\n",
++		    sec, reason, n31_mem_nrows, z->stored, n31_mem_sum_comp, n31_mem_sum_dirty,
++		    z->slabs, z->ext_slabs, vm_page_wire_count, vm_page_free_count);
++		for (i = 0; i < n31_mem_nrows; i++) {
++			struct n31_mem_row *r = &n31_mem_rows[i];
++			printf("[N31-MPX t=%us] #%u pid=%d comm=%s band=%d rss=%uK dirty=%uK comp=%uK fp=%uK sh=%uK file=%uK\n",
++			    sec, i + 1u, r->pid, r->comm, r->band,
++			    r->rss * 4u, r->dirty * 4u, r->comp * 4u, r->fp * 4u,
++			    r->shared * 4u, r->filep * 4u);
++		}
++	} else {
++		uint32_t lim = n31_mem_nrows < 5u ? n31_mem_nrows : 5u;
++		printf("[N31-MEMTOP t=%us z_stored=%u sum_comp=%u sum_dirty=%u z_slabs=%u wire=%u free=%u]\n",
++		    sec, z->stored, n31_mem_sum_comp, n31_mem_sum_dirty,
++		    z->slabs, vm_page_wire_count, vm_page_free_count);
++		for (i = 0; i < lim; i++) {
++			struct n31_mem_row *r = &n31_mem_rows[i];
++			printf("[N31-M5 t=%us] #%u pid=%d comm=%s band=%d rss=%uK dirty=%uK comp=%uK fp=%uK sh=%uK file=%uK\n",
++			    sec, i + 1u, r->pid, r->comm, r->band,
++			    r->rss * 4u, r->dirty * 4u, r->comp * 4u, r->fp * 4u,
++			    r->shared * 4u, r->filep * 4u);
++		}
++	}
+ }
+ 
+ static void
+@@ -2549,6 +2653,7 @@
+ {
+ 	struct n31_mp_zstats z;
+ 	uint32_t last_pi = 0, calm = 0, since_post = 0, hot_crit = 0, hot_warn = 0;
++	uint32_t ticks = 0;
+ 	boolean_t first = TRUE;
+ 
+ 	for (;;) {
+@@ -2557,6 +2662,7 @@
+ 
+ 		assert_wait_timeout((event_t)&n31_mp_klist, THREAD_UNINT, N31_MP_TICK_MS, 1000 * NSEC_PER_USEC);
+ 		(void)thread_block(THREAD_CONTINUE_NULL);
++		ticks++;
+ 
+ 		bzero(&z, sizeof(z));
+ 		n31_zpager_get_stats(&z);
+@@ -2574,6 +2680,18 @@
+ 		hot_warn = (pi >= N31_MP_WARN_PI && used >= 25u) ? hot_warn + 1 : 0;
+ 		n31_js_tick(used, z.stored);
+ 		n31_stk_dump();
++
++		if (gN31MemSnapReq) {
++			gN31MemSnapReq = 0;
++			n31_mem_dump(ticks / 2u, &z, TRUE, "face");
++		} else if ((ticks % 120u) == 0u) {
++			n31_mem_dump(ticks / 2u, &z, TRUE, "60s");
++		} else if ((ticks % 20u) == 0u) {
++			n31_mem_dump(ticks / 2u, &z, FALSE, "10s");
++		}
++		if ((ticks % 20u) == 0u) {
++			n31_vsync_dump_stats(ticks / 2u);
++		}
+ 		if (used >= N31_MP_CRIT_USED || hot_crit >= 4)
+ 			want = NOTE_MEMORYSTATUS_PRESSURE_CRITICAL;
+ 		else if (used >= N31_MP_WARN_USED || hot_warn >= 4)
+--- a/xnu/bsd/kern/kern_exec.c
++++ b/xnu/bsd/kern/kern_exec.c
+@@ -892,6 +892,20 @@
+ #if defined(BOARD_CONFIG_S5L8740_N31)
+ 	{
+ 		extern int n31_debug_enabled(void);
++		extern void n31_sysp0_kern_offsets(uint32_t *, uint32_t *, uint32_t *);
++		if (p->p_pid == 1) {
++			uint32_t ott = 0, otid = 0, otb = 0;
++			n31_sysp0_kern_offsets(&ott, &otid, &otb);
++			printf("[N31-OFF] thread_task=%#x thread_id=%#x task_bsd=%#x proc_pid=%#x proc_comm=%#x\n",
++			       ott, otid, otb,
++			       (unsigned)offsetof(struct proc, p_pid),
++			       (unsigned)offsetof(struct proc, p_comm));
++		}
++		printf("[N31-PIE] pid=%d hdr=%#llx slide=%#llx path=%s\n",
++		       p->p_pid,
++		       (unsigned long long)load_result.mach_header,
++		       (unsigned long long)(load_result.mach_header >= 0x4000ULL ? load_result.mach_header - 0x4000ULL : 0ULL),
++		       imgp->ip_strings ? imgp->ip_strings : "?");
+ 		if (ios7_compat_ios_ver() >= 10 && p->p_pid == 1 && n31_debug_enabled())
+ 			printf("N31 init Mach-O: header=%llx entry=%llx\n",
+ 			       (unsigned long long)load_result.mach_header,
+--- a/xnu/pexpert/arm/pe_s5l8740_n31.c
++++ b/xnu/pexpert/arm/pe_s5l8740_n31.c
+@@ -285,6 +285,9 @@
+     *out = v;
+     return 1;
+ }
++
++volatile int gN31MemSnapReq = 0;
++volatile int gN31IdsTrigger = 0;
+ 
+ void n31_ctl_push_byte(uint8_t ch)
+ {
+@@ -305,6 +308,15 @@
+             uint32_t usage = 0, dn = 0;
+             if (n31_ctl_parse_u32(&p, &usage) && n31_ctl_parse_u32(&p, &dn))
+                 n31_pmu_inject_button(0x0cu, (uint16_t)usage, dn ? 1u : 0u);
++        } else if (gN31CtlLine[0] == 'M' && gN31CtlLine[1] == 'E' && gN31CtlLine[2] == 'M' &&
++                   gN31CtlLine[3] == 'S' && gN31CtlLine[4] == 'N' && gN31CtlLine[5] == 'A' &&
++                   gN31CtlLine[6] == 'P') {
++            gN31MemSnapReq = 1;
++            kprintf("[N31-CTL] MEMSNAP requested\n");
++        } else if (gN31CtlLine[0] == 'I' && gN31CtlLine[1] == 'D' && gN31CtlLine[2] == 'S' &&
++                   gN31CtlLine[3] == '_' && gN31CtlLine[4] == 'O' && gN31CtlLine[5] == 'N') {
++            gN31IdsTrigger = 1;
++            kprintf("[N31-CTL] IDS_ON triggered\n");
+         } else {
+             uint32_t next_tail = (gN31CtlQTail + 1u) % N31_CTL_QSIZE;
+             if (next_tail == gN31CtlQHead) {
+--- a/xnu/iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/IOS7LeoDisplay.cpp
++++ b/xnu/iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/IOS7LeoDisplay.cpp
+@@ -2233,7 +2233,58 @@
+ #if defined(BOARD_CONFIG_S5L8740_N31)
+ extern "C" void proc_selfname(char *buf, int size);
+ #endif
++
++#if defined(BOARD_CONFIG_S5L8740_N31)
++/* Patch 0055 (sysp0, read-only): per-client vsync send/drop accounting. */
++#define N31_VSYNC_MAX_SLOTS 32u
++struct n31_vsync_slot {
++    uint32_t active;
++    uint32_t client_id;
++    uint32_t pid;
++    uint32_t obj_ptr;
++    uint32_t port_ptr;
++    uint64_t callback;
++    uint64_t refcon;
++    uint64_t gen;
++    uint32_t enabled;
++    uint32_t closed;
++    volatile uint32_t sent_ok;
++    volatile uint32_t dropped;
++    volatile uint32_t failed;
++    uint32_t prev_ok;
++    uint32_t prev_drop;
++};
++static struct n31_vsync_slot gN31VsyncSlots[N31_VSYNC_MAX_SLOTS];
+ 
++static struct n31_vsync_slot *n31_vsync_slot_for(uint32_t client_id)
++{
++    if (client_id == 0u || client_id > N31_VSYNC_MAX_SLOTS)
++        return NULL;
++    return &gN31VsyncSlots[client_id - 1u];
++}
++
++extern "C" void n31_vsync_dump_stats(uint32_t sec);
++extern "C" void n31_vsync_dump_stats(uint32_t sec)
++{
++    for (uint32_t i = 0; i < N31_VSYNC_MAX_SLOTS; i++) {
++        struct n31_vsync_slot *s = &gN31VsyncSlots[i];
++        if (!s->active)
++            continue;
++        uint32_t ok = s->sent_ok;
++        uint32_t dr = s->dropped;
++        uint32_t dok = ok - s->prev_ok;
++        uint32_t ddr = dr - s->prev_drop;
++        s->prev_ok = ok;
++        s->prev_drop = dr;
++        IOLog("[N31-VSYNC-STAT t=%us] cli=%u pid=%u obj=%#x port=%#x cb=%#llx refcon=%#llx en=%u cl=%u gen=%llu ok=%u(+%u) drop=%u(+%u) fail=%u\n",
++              sec, s->client_id, s->pid, s->obj_ptr, s->port_ptr,
++              (unsigned long long)s->callback, (unsigned long long)s->refcon,
++              s->enabled, s->closed, (unsigned long long)s->gen,
++              ok, dok, dr, ddr, (uint32_t)s->failed);
++    }
++}
++#endif
++
+ bool IOS7LabFramebufferClient::initWithTask(task_t task, void *security,
+     UInt32 type, OSDictionary *properties)
+ {
+@@ -2298,6 +2349,17 @@
+     int pid=process?proc_pid((struct proc *)process):0;
+     graphicsOwnerPID=pid>0?(uint32_t)pid:0;
+     leo_graphics_open(graphicsClient,graphicsOwnerPID);
++#if defined(BOARD_CONFIG_S5L8740_N31)
++    if (struct n31_vsync_slot *vs = n31_vsync_slot_for(graphicsClient)) {
++        bzero(vs, sizeof(*vs));
++        vs->active = 1u;
++        vs->client_id = graphicsClient;
++        vs->pid = graphicsOwnerPID;
++        vs->obj_ptr = (uint32_t)(uintptr_t)this;
++        IOLog("[N31-VSYNC-EVT] open cli=%u pid=%u obj=%#x type=%u\n",
++              graphicsClient, graphicsOwnerPID, vs->obj_ptr, (uint32_t)type);
++    }
++#endif
+     return true;
+ }
+ 
+@@ -2512,7 +2574,29 @@
+         static volatile uint32_t dropped;
+         uint32_t n=__sync_add_and_fetch(&dropped,1);
+         if(n<=3 || !(n&(n-1)))IOLog("IOS7LAB vsync tick dropped (receiver queue full) total=%u\n",n);
++#if defined(BOARD_CONFIG_S5L8740_N31)
++        if (struct n31_vsync_slot *vs = n31_vsync_slot_for(graphicsClient)) {
++            __sync_add_and_fetch(&vs->dropped, 1);
++            vs->port_ptr = (uint32_t)(uintptr_t)port;
++            vs->callback = (uint64_t)callback;
++            vs->refcon = (uint64_t)refcon;
++        }
++#endif
+         result=kIOReturnSuccess;
++    } else if (result==kIOReturnSuccess) {
++#if defined(BOARD_CONFIG_S5L8740_N31)
++        if (struct n31_vsync_slot *vs = n31_vsync_slot_for(graphicsClient)) {
++            __sync_add_and_fetch(&vs->sent_ok, 1);
++            vs->port_ptr = (uint32_t)(uintptr_t)port;
++            vs->callback = (uint64_t)callback;
++            vs->refcon = (uint64_t)refcon;
++        }
++#endif
++    } else {
++#if defined(BOARD_CONFIG_S5L8740_N31)
++        if (struct n31_vsync_slot *vs = n31_vsync_slot_for(graphicsClient))
++            __sync_add_and_fetch(&vs->failed, 1);
++#endif
+     }
+     releaseNotificationPort(heldPort);
+     leo_graphics_send_result((uint32_t)result);
+@@ -2585,6 +2669,16 @@
+     if(IPC_PORT_VALID(oldPort))releaseNotificationPort(oldPort);
+     IOLog("IOS7LAB framebuffer notification-port type=%u port=%x refcon=%llx\n",
+           type, port, refCon);
++#if defined(BOARD_CONFIG_S5L8740_N31)
++    if (struct n31_vsync_slot *vs = n31_vsync_slot_for(graphicsClient)) {
++        vs->port_ptr = (uint32_t)(uintptr_t)port;
++        vs->gen = generation;
++        vs->enabled = enabled ? 1u : 0u;
++    }
++    IOLog("[N31-VSYNC-EVT] port cli=%u pid=%u type=%u port=%#x refcon=%#llx en=%u gen=%llu\n",
++          graphicsClient, graphicsOwnerPID, (uint32_t)type, (uint32_t)(uintptr_t)port,
++          (unsigned long long)refCon, enabled ? 1u : 0u, (unsigned long long)generation);
++#endif
+     return kIOReturnSuccess;
+ }
+ 
+@@ -2604,6 +2698,19 @@
+     if (vsyncLogs++ < 24)
+         IOLog("IOS7LAB framebuffer vsync %s callback=%llx refcon=%llx\n",
+               enable && result==kIOReturnSuccess?"enabled":"disabled",callback,refcon);
++#if defined(BOARD_CONFIG_S5L8740_N31)
++    if (struct n31_vsync_slot *vs = n31_vsync_slot_for(graphicsClient)) {
++        vs->callback = (uint64_t)callback;
++        vs->refcon = (uint64_t)refcon;
++        vs->gen = generation;
++        vs->enabled = (enable && result == kIOReturnSuccess) ? 1u : 0u;
++    }
++    IOLog("[N31-VSYNC-EVT] cb cli=%u pid=%u %s cb=%#llx refcon=%#llx port=%#x gen=%llu rc=%#x\n",
++          graphicsClient, graphicsOwnerPID,
++          (enable && result == kIOReturnSuccess) ? "on" : "off",
++          (unsigned long long)callback, (unsigned long long)refcon,
++          (uint32_t)(uintptr_t)vsyncPort, (unsigned long long)generation, (uint32_t)result);
++#endif
+     return result;
+ }
+ 
+@@ -2707,6 +2814,13 @@
+ {
+     stopVsync();
+ #if defined(BOARD_CONFIG_S5L8740_N31)
++    if (struct n31_vsync_slot *vs = n31_vsync_slot_for(graphicsClient)) {
++        vs->closed = 1u;
++        vs->enabled = 0u;
++        IOLog("[N31-VSYNC-EVT] close cli=%u pid=%u ok=%u drop=%u fail=%u\n",
++              graphicsClient, graphicsOwnerPID, (uint32_t)vs->sent_ok,
++              (uint32_t)vs->dropped, (uint32_t)vs->failed);
++    }
+     if (transactionLock) {
+         IOLockLock(transactionLock);
+         IOLockWakeup(transactionLock, &presentCond, false);

@@ -5045,6 +5045,55 @@ static void hook_ids_block_until(void *self, void *cmd)
     log1("[CAP] IDS blockUntilConnected skipped");
 }
 
+/* watchOS 2.2.2 ships identityservicesd in N31InactiveJobs: the daemon never
+ * starts, and -[IDSDaemonController blockUntilConnected] plus the 2-second
+ * reconnect turn every failed connection into a service lookup (about 580 per
+ * minute). The original -_makeConnectionWithLaunch:completionBlock: already has
+ * a synchronous NO branch that does not call completion; the caller handles NO
+ * itself, so refusing the connect here stops the loop without side effects. */
+static int g_ids_gate_inactive = -1;
+static int (*orig_ids_make_conn)(void *, void *, int, void *);
+static unsigned int g_ids_gate_refused;
+static const char g_ids_gate_msg_on[] __attribute__((used)) =
+    "[CAP] IDS gate: inactive=1";
+static const char g_ids_gate_msg_off[] __attribute__((used)) =
+    "[CAP] IDS gate: inactive=0";
+
+static void ids_gate_compute(void)
+{
+    int inactive = 0;
+    if (g_ids_gate_inactive >= 0) return;
+    if (p_open) {
+        int fd = p_open("/System/Library/LaunchDaemons/com.apple.identityservicesd.plist",
+                        O_RDONLY, 0);
+        if (fd < 0) {
+            int fd_inactive = p_open(
+                "/System/Library/N31InactiveJobs/LaunchDaemons/com.apple.identityservicesd.plist",
+                O_RDONLY, 0);
+            if (fd_inactive >= 0) {
+                if (p_close) p_close(fd_inactive);
+                inactive = 1;
+            }
+        } else if (p_close) {
+            p_close(fd);
+        }
+    }
+    g_ids_gate_inactive = inactive;
+    if (inactive) log1(g_ids_gate_msg_on);
+    else log1(g_ids_gate_msg_off);
+}
+
+static int hook_ids_make_conn(void *self, void *cmd, int launch, void *completion)
+{
+    if (g_ids_gate_inactive == 1) {
+        (void)self; (void)cmd; (void)launch; (void)completion;
+        if (g_ids_gate_refused++ < 3) log1("[CAP] IDS gate: refused connect");
+        return 0;
+    }
+    if (!orig_ids_make_conn) return 0;
+    return orig_ids_make_conn(self, cmd, launch, completion);
+}
+
 /* --- watchOS 3.0 startup trace table (CAP_HOOKS 0x10000) ---
  *
  * The previous probe only hooked *class* methods of CarouselStartup / CSLSetupAssistant, but
@@ -6194,6 +6243,32 @@ __attribute__((constructor)) static void caprobe_init(void)
                     (void **)&orig_mc_priv_xpc, (void *)hook_ids_block_until);
         else
             log1("[CAP] no IDSDaemonController");
+    }
+    /* IDS connect gate: deliberately outside the nativemc / 0x200000 test. */
+    if (g_is_carousel) {
+        ids_gate_compute();
+        if (g_ids_gate_inactive == 1) {
+            dlopen("/System/Library/PrivateFrameworks/IDS.framework/IDS", 2);
+            void *idsGate = p_objc_getClass("IDSDaemonController");
+            const char *idsSel = "_makeConnectionWithLaunch:completionBlock:";
+            if (!idsGate) {
+                log1("[CAP] no IDSDaemonController");
+            } else if (p_class_getInstanceMethod && p_sel_registerName) {
+                void *idsMethod = p_class_getInstanceMethod(idsGate, p_sel_registerName(idsSel));
+                if (!idsMethod) {
+                    log_s("[CAP] missing ", idsSel);
+                } else {
+                    const char *enc = p_method_getTypeEncoding
+                        ? p_method_getTypeEncoding(idsMethod) : 0;
+                    if (enc && enc[0] != 'B' && enc[0] != 'c') {
+                        log1("[CAP] IDS gate: type mismatch");
+                    } else {
+                        swizzle(idsGate, idsSel,
+                                (void **)&orig_ids_make_conn, (void *)hook_ids_make_conn);
+                    }
+                }
+            }
+        }
     }
 #if CAP_HOOKS & 0x4000000
     install_hasprefix_guard();

@@ -17,19 +17,21 @@ here="$(cd "$(dirname "$0")" && pwd)"
 repo="$(cd "$here/../.." && pwd)"
 root="$(cd "$repo/.." && pwd)"
 work=/private/tmp/n31all
-BOOTARGS="rd=disk0 serial=3 debug=0x144 ios4=0 ios_ver=9 fips_mode=0 n31_native=1 n31_wq_p80=0 n31_board=N27AAP/Watch1,1 n31_armv7k=1 n31_cpusubtype=12 n31_shim_sctl=1 n31_cpu_mhz=684 n31_bbinj=1 n31_volcrown=10 nb06_l2s=1 n31_blitpool=3${N31_BOOTARGS_EXTRA:+ $N31_BOOTARGS_EXTRA}"   # N31_BOOTARGS_EXTRA: e.g. n31_debug=1 for a diagnostic kernel (use with N31_KOUT)
+BOOTARGS="rd=disk0 serial=3 debug=0x144 ios_ver=9 n31_native=1 n31_wq_p80=0 n31_board=N27aAP/Watch1,1 n31_armv7k=1 n31_cpusubtype=12 n31_shim_sctl=1 n31_cpu_mhz=684 n31_bbinj=1 n31_volcrown=10 nb06_l2s=1 n31_blitpool=3 n31_avc=1 n31_js_ladder=1${N31_BOOTARGS_EXTRA:+ $N31_BOOTARGS_EXTRA}"   # N31_BOOTARGS_EXTRA: e.g. n31_debug=1 for a diagnostic kernel (use with N31_KOUT)
 
 rm -rf "$work"; mkdir -p "$work"
 cp -c -R "$root/build/2.1-kernel" "$work/k"
 mkdir -p /private/tmp/b21; ln -sfn "$work/k" /private/tmp/b21/src
 mkdir -p "$work/k/build"
-ln -sfn "$repo/build/cctools-port" "$work/k/build/cctools-port"
-ln -sfn "$repo/build/ld64" "$work/k/build/ld64"
+ln -sfn "$([ -d "$repo/build/cctools-port" ] && echo "$repo/build/cctools-port" || echo "$root/src/build/cctools-port")" "$work/k/build/cctools-port"
+ln -sfn "$([ -d "$repo/build/ld64" ] && echo "$repo/build/ld64" || echo "$root/src/build/ld64")" "$work/k/build/ld64"
 ln -sfn ../xnu-obj "$work/k/build/xnu-obj"
 cd "$work/k"
 for p in 0016-n31-bbinj-backboardd-inject 0017-n31-memorystatus-pressure \
-         0018-n31-thread-switch-oslock 0019-n31-armv7k-mk-timer-arm 0020-n31-getattrlistbulk 0021-n31-tap-to-wake 0022-n31-user-crash-backtrace 0023-n31-tccd-inject 0024-n31-volume-crown 0025-n31-abort-backtrace \
-         0027-n31-jetsam-app-bands 0028-nb06-pmap-l2-share 0029-n31-copypv-user-fault 0030-n31-blit-driver 0031-n31-blit-userclient 0032-n31-accel-screenoff 0033-n31-blit-irq37 0034-n31-stk-user-fp-bound 0035-n31-watch-bt-product-id; do
+         0018-n31-thread-switch-oslock 0019-n31-armv7k-mk-timer-arm 0020-n31-getattrlistbulk 0021-n31-tap-to-wake 0022-n31-user-crash-backtrace 0023-n31-tccd-inject 0024-n31-volume-crown 0025-n31-abort-backtrace 0026-n31-launchd-msg-census \
+         0027-n31-jetsam-app-bands 0028-nb06-pmap-l2-share 0029-n31-copypv-user-fault 0030-n31-blit-driver 0031-n31-blit-userclient 0032-n31-accel-screenoff 0033-n31-blit-irq37 0034-n31-stk-user-fp-bound 0035-n31-watch-bt-product-id \
+         0036-n31-dma-page-zero-copy 0037-n31-zero-page-pool 0038-n31-avc-engine 0039-n31-iosurface-planes 0040-n31-vsync-candrop 0041-n31-aks-lock-state 0042-n31-jetsam-ladder 0043-n31-timebase-watchos2 0045-n31-load-context-tls \
+         0053-n31-framelog-gate 0054-n31-aks-wrap-keyclass 0055-n31-sysp0-probe 0056-n31-fcntl-lock-timeout; do
     patch -p1 --forward --no-backup-if-mismatch < "$repo/watchos/patches/$p.patch" > /dev/null
 done
 # N31_EXTRA_PATCHES: more patch files on top, absolute paths separated by ':', for an A/B kernel;

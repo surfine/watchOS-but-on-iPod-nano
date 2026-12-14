@@ -175,10 +175,10 @@ dev=""
 # 5. The watchOS UI library and its settings, then owners (root:wheel, mobile:mobile under
 #    /private/var/mobile; 03-install-shim.sh runs hfs_fix_owners.py at the end).
 echo "[5/6] installing libn31ui.dylib"
-export N31_STANDALONE=1 N31_AUTOSCREENOFF=70 N31_ZEUS=1 N31_WARPFIT=1 N31_JETSAMPROPS="${N31_JETSAMPROPS:-0}"
+export N31_STANDALONE=1 N31_AUTOSCREENOFF=70 N31_ZEUS=1 N31_WARPFIT=1 N31_JETSAMPROPS="${N31_JETSAMPROPS:-1}" N31_PASTINITSYNC="${N31_PASTINITSYNC:-1}"
 export N31_INACTIVE_JOBS="com.apple.nanopassd"
 export N31_INACTIVE_GLANCES="HKHeartbeatGlance NanoMapsGlance NanoWeatherGlance"
-export N31_ACTIVE_JOBS="com.apple.syslogd com.apple.calaccessd com.apple.medialibraryd com.apple.managedconfiguration.profiled com.apple.appsupport.cplogd"
+export N31_ACTIVE_JOBS="com.apple.syslogd com.apple.calaccessd com.apple.medialibraryd com.apple.managedconfiguration.profiled com.apple.appsupport.cplogd com.apple.mobilegestalt.xpc com.apple.BTServer.le com.apple.accountsd"
 export N31_TCC_GRANTS="kTCCServiceCalendar:com.apple.NanoCalendar kTCCServiceCalendar:com.apple.Carousel kTCCServicePhotos:com.apple.Carousel kTCCServicePhotos:com.apple.NanoPhotos"
 bash "$here/rebuild/03-install-shim.sh" "$img" "$shim" "" "mode=${N31_FLAGS:-nglr img2x snappool drainvc sk2x zeuslist}" | grep -E '^== (job|app|standalone|warpfit|tcc|jetsam|done)' || true
 for d in $(hdiutil info | awk -v img="$img" '/^image-path/{p=substr($0, index($0,":")+2)} /^\/dev\/disk[0-9]+[ \t]/{ if (p == img) print $1 }' | sort -u); do

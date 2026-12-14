@@ -1,0 +1,51 @@
+--- a/xnu/iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/N31Peripherals.cpp	2026-12-13 20:58:00
++++ b/xnu/iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/N31Peripherals.cpp	2026-12-13 20:58:00
+@@ -1701,16 +1701,24 @@
+         if (args->scalarOutputCount >= 1) args->scalarOutput[0] = n31_aks_selector7_flags();
+         return kIOReturnSuccess;
+ 
+-    case 10: { /* KeyWrap: inKey (N bytes) -> outBuf (N + 8 bytes) */
++    case 10: { /* KeyWrap: inKey (N bytes) -> outBuf (N + 8 bytes), scalarOutput[0] = actual keyclass */
+         const uint8_t *in = (const uint8_t *)args->structureInput;
+         uint8_t *out = (uint8_t *)args->structureOutput;
+         uint32_t inLen = args->structureInputSize;
+-        if (!in || !out || args->structureOutputSize < inLen + 8u) return kIOReturnBadArgument;
+-        uint32_t kcls = (args->scalarInputCount >= 2) ? (uint32_t)args->scalarInput[1] : 0u;
++        if (!args->scalarInput || args->scalarInputCount < 2 ||
++            !args->scalarOutput || args->scalarOutputCount < 1 ||
++            !in || !out || args->structureOutputSize < 8u || inLen > args->structureOutputSize - 8u)
++            return kIOReturnBadArgument;
++        uint32_t kcls = (uint32_t)args->scalarInput[1];
+         memcpy(out, kN31AksMagic, 8u);
+         for (uint32_t i = 0; i < inLen; ++i)
+             out[8u + i] = (uint8_t)(in[i] ^ kN31AksMask[i & 31u] ^ (uint8_t)(kcls * 17u));
+-        args->structureOutputSize = inLen + 8u;
++        uint32_t outLen = inLen + 8u;
++        args->structureOutputSize = outLen;
++        args->scalarOutput[0] = (uint64_t)kcls;
++        args->scalarOutputCount = 1;
++        IOLog("AppleKeyStore: key op sel=%u class=%u in=%u out=%u\n",
++              (unsigned)selector, (unsigned)kcls, (unsigned)inLen, (unsigned)outLen);
+         return kIOReturnSuccess;
+     }
+ 
+@@ -1718,13 +1726,17 @@
+         const uint8_t *in = (const uint8_t *)args->structureInput;
+         uint8_t *out = (uint8_t *)args->structureOutput;
+         uint32_t inLen = args->structureInputSize;
+-        if (!in || !out || inLen < 8u || args->structureOutputSize < inLen - 8u) return kIOReturnBadArgument;
++        if (!args->scalarInput || args->scalarInputCount < 2 ||
++            !in || !out || inLen < 8u || args->structureOutputSize < inLen - 8u)
++            return kIOReturnBadArgument;
+         if (memcmp(in, kN31AksMagic, 8u) != 0) return kIOReturnError;
+-        uint32_t kcls = (args->scalarInputCount >= 2) ? (uint32_t)args->scalarInput[1] : 0u;
++        uint32_t kcls = (uint32_t)args->scalarInput[1];
+         uint32_t outLen = inLen - 8u;
+         for (uint32_t i = 0; i < outLen; ++i)
+             out[i] = (uint8_t)(in[8u + i] ^ kN31AksMask[i & 31u] ^ (uint8_t)(kcls * 17u));
+         args->structureOutputSize = outLen;
++        IOLog("AppleKeyStore: key op sel=%u class=%u in=%u out=%u\n",
++              (unsigned)selector, (unsigned)kcls, (unsigned)inLen, (unsigned)outLen);
+         return kIOReturnSuccess;
+     }
+ 

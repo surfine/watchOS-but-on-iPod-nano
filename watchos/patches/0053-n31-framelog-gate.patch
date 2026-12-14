@@ -1,0 +1,88 @@
+--- a/xnu/iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/IOS7LeoDisplay.cpp
++++ b/xnu/iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/IOS7LeoDisplay.cpp
+@@ -388,6 +388,7 @@
+ 
+ #if defined(BOARD_CONFIG_S5L8740_N31)
+ extern "C" int n31_debug_enabled(void);
++extern "C" int n31_framelog_enabled(void);
+ static const char ios7lab_fullscreen_surface_request[] =
+     "<dict><key>IOSurfaceWidth</key><integer size=\"32\">0x140</integer>"
+     "<key>IOSurfaceMemoryRegion</key><string>PurpleGfxMem</string>"
+@@ -1138,10 +1139,11 @@
+               ios7lab_owner_pid(ownerTask), id, (unsigned)acquireReference);
+         return kIOReturnBadArgument;
+     }
+-    IOLog("N31SURF lookup-offscreen pid=%d id=%u %ux%u row=%u bytes=%u fmt=0x%08x ref=%u va=%08x -> 0\n",
+-          ios7lab_owner_pid(ownerTask), id, geometry.width, geometry.height,
+-          geometry.bytesPerRow, geometry.allocationSize, geometry.pixelFormat,
+-          (unsigned)acquireReference, pixelsVA);
++    if (n31_framelog_enabled())
++        IOLog("N31SURF lookup-offscreen pid=%d id=%u %ux%u row=%u bytes=%u fmt=0x%08x ref=%u va=%08x -> 0\n",
++              ios7lab_owner_pid(ownerTask), id, geometry.width, geometry.height,
++              geometry.bytesPerRow, geometry.allocationSize, geometry.pixelFormat,
++              (unsigned)acquireReference, pixelsVA);
+ #else
+     uint32_t info[0x548 / 4];
+     bzero(info, sizeof(info));
+--- a/xnu/pexpert/arm/pe_s5l8740_n31.c
++++ b/xnu/pexpert/arm/pe_s5l8740_n31.c
+@@ -420,13 +420,16 @@
+         REG32(gN31TimerBase + TMR_B_BASE + TMR_CON) = 0x70000u;
+     }
+ }
++
++int n31_framelog_enabled(void);
+ 
+ void n31_lcd_present_fmt(uint32_t phys_fb, uint32_t lcd_fmt)
+ {
+     if (!gN31LcdBase || !gN31DsiBridgeBase || !gN31DsiHostBase)
+         return;
+ 
+-    kprintf(KPRINTF_PREFIX "N31 LCD-PRESENT phys=0x%08x fmt=0x%08x\n", phys_fb, lcd_fmt);
++    if (n31_framelog_enabled())
++        kprintf(KPRINTF_PREFIX "N31 LCD-PRESENT phys=0x%08x fmt=0x%08x\n", phys_fb, lcd_fmt);
+ 
+     /* Finish any in-flight MIPI-DSI command-mode transfer using the 1 MHz timer
+      * (never affected by gN31TimebaseOffset changes during early boot).
+@@ -790,6 +793,17 @@
+     if (cached < 0) {
+         int v = 0;
+         cached = (PE_parse_boot_argn("n31_debug", &v, sizeof(v)) && v != 0) ? 1 : 0;
++    }
++    return cached;
++}
++
++/* Boot-arg gated per-frame diagnostic log switch ("n31_framelog=1", default off) */
++int n31_framelog_enabled(void)
++{
++    static int cached = -1;
++    if (cached < 0) {
++        int v = 0;
++        cached = (PE_parse_boot_argn("n31_framelog", &v, sizeof(v)) && v != 0) ? 1 : 0;
+     }
+     return cached;
+ }
+@@ -971,9 +985,11 @@
+     gN31GraphicsActive = 1;
+     gN31DeadmanArmed = 0u; /* Real iOS UI has taken over the LCD; disarm bringup deadman */
+     if (n31_display_is_on()) {
+-        uint32_t nb = n31_frame_nonblack_count(pixels, bytes, row, is_565);
+-        kprintf(KPRINTF_PREFIX "N31 PRESENT-SAMPLE path=copy phys=0x%08x nonblack=%u bytes=%u row=%u fmt=0x%08x\n",
+-                scan_phys, nb, bytes, row, format);
++        if (n31_framelog_enabled()) {
++            uint32_t nb = n31_frame_nonblack_count(pixels, bytes, row, is_565);
++            kprintf(KPRINTF_PREFIX "N31 PRESENT-SAMPLE path=copy phys=0x%08x nonblack=%u bytes=%u row=%u fmt=0x%08x\n",
++                    scan_phys, nb, bytes, row, format);
++        }
+         n31_activity_kick();
+         n31_lcd_present_fmt(scan_phys, is_565 ? 0x002104ffu : 0x002107ffu);
+     }
+@@ -1055,7 +1071,7 @@
+         gN31ActiveFbFmt = zc_565 ? 0x4c353635u : 0x42475241u;
+         gN31GraphicsActive = 1;
+         gN31DeadmanArmed = 0u;
+-        {
++        if (n31_framelog_enabled()) {
+             uint32_t nb = kern_va ? n31_frame_nonblack_count(kern_va, bytes, row, zc_565) : 0u;
+             kprintf(KPRINTF_PREFIX "N31 PRESENT-SAMPLE path=zc phys=0x%08x nonblack=%u va=%d bytes=%u row=%u fmt=0x%08x\n",
+                     phys_addr, nb, kern_va ? 1 : 0, bytes, row, format);

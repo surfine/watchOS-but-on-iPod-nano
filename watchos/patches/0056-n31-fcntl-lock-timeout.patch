@@ -1,0 +1,526 @@
+--- a/xnu/bsd/sys/fcntl.h
++++ b/xnu/bsd/sys/fcntl.h
+@@ -245,6 +245,8 @@
+ #define	F_GETLK		7		/* get record locking information */
+ #define	F_SETLK		8		/* set record locking information */
+ #define	F_SETLKW	9		/* F_SETLK; wait if blocked */
++/* N31: Darwin ABI that watchOS 2.2.2's libsqlite3 uses; missing from this header. */
++#define	F_SETLKWTIMEOUT	10		/* F_SETLK; wait if blocked, return on timeout */
+ #if !defined(_POSIX_C_SOURCE) || defined(_DARWIN_C_SOURCE)
+ #define F_FLUSH_DATA    40
+ #define F_CHKCLEAN      41              /* Used for regression test */
+@@ -310,7 +312,14 @@
+ 
+ #define F_GETPROTECTIONLEVEL	77	/* Get the protection version number for this filesystem */
+ 
++/* N31: open file description locks (Darwin ABI numbers; kern_descrip.c handles them) */
++#define F_OFD_SETLK		90	/* acquire or release open file description lock */
++#define F_OFD_SETLKW		91	/* as F_OFD_SETLK, but block while a conflict exists */
++#define F_OFD_GETLK		92	/* examine an open file description lock */
++#define F_OFD_SETLKWTIMEOUT	93	/* as F_OFD_SETLKW, but return on timeout */
++#define F_OFD_GETLKPID		94	/* get record locking information, per-process */
+ 
++
+ // FS-specific fcntl()'s numbers begin at 0x00010000 and go up
+ #define FCNTL_FS_SPECIFIC_BASE  0x00010000
+ 
+--- a/xnu/bsd/sys/vnode_if.h
++++ b/xnu/bsd/sys/vnode_if.h
+@@ -1052,6 +1052,7 @@
+ 	struct flock *a_fl;
+ 	int a_flags;
+ 	vfs_context_t a_context;
++	struct timespec *a_timeout;	/* N31: NULL = wait forever; F_*SETLKWTIMEOUT only */
+ };
+ 
+ /*!
+@@ -1070,10 +1071,12 @@
+  @param flags F_FLOCK: use flock() semantics. F_POSIX: use POSIX semantics.  F_WAIT: sleep if necessary.  
+  F_PROV: Non-coelesced provisional lock (unused in xnu).
+  @param ctx Context to authenticate for advisory locking request.
++ @param timeout N31: deadline for a timed lock request; NULL means wait forever.
+  @return 0 for success, or an error code.  
+  */
+ #ifdef XNU_KERNEL_PRIVATE
+-extern errno_t VNOP_ADVLOCK(vnode_t, caddr_t, int, struct flock *, int, vfs_context_t);
++extern errno_t VNOP_ADVLOCK(vnode_t, caddr_t, int, struct flock *, int, vfs_context_t,
++    struct timespec *);
+ #endif /* XNU_KERNEL_PRIVATE */
+ 
+ struct vnop_allocate_args {
+--- a/xnu/bsd/vfs/kpi_vfs.c
++++ b/xnu/bsd/vfs/kpi_vfs.c
+@@ -5681,10 +5681,12 @@
+ 	struct flock *a_fl;
+ 	int a_flags;
+ 	vfs_context_t a_context;
++	struct timespec *a_timeout;	/* N31: NULL = wait forever */
+ };
+ #endif /* 0*/
+ errno_t 
+-VNOP_ADVLOCK(struct vnode *vp, caddr_t id, int op, struct flock *fl, int flags, vfs_context_t ctx)
++VNOP_ADVLOCK(struct vnode *vp, caddr_t id, int op, struct flock *fl, int flags,
++    vfs_context_t ctx, struct timespec *timeout)
+ {
+ 	int _err;
+ 	struct vnop_advlock_args a;
+@@ -5700,6 +5702,8 @@
+ 	a.a_fl = fl;
+ 	a.a_flags = flags;
+ 	a.a_context = ctx;
++	/* N31: all callers but the timed fcntl commands pass NULL (wait forever) */
++	a.a_timeout = timeout;
+ 
+ #if CONFIG_VFS_FUNNEL
+ 	thread_safe = THREAD_SAFE_FS(vp);
+--- a/xnu/bsd/vfs/vfs_vnops.c
++++ b/xnu/bsd/vfs/vfs_vnops.c
+@@ -1420,7 +1420,7 @@
+ 			lf.l_len = 0;
+ 			lf.l_type = F_UNLCK;
+ 
+-			(void)VNOP_ADVLOCK(vp, (caddr_t)fg, F_UNLCK, &lf, F_FLOCK, ctx);
++			(void)VNOP_ADVLOCK(vp, (caddr_t)fg, F_UNLCK, &lf, F_FLOCK, ctx, NULL);
+ 		}
+ 	        error = vn_close(vp, fg->fg_flag, ctx);
+ 
+--- a/xnu/bsd/vfs/vfs_xattr.c
++++ b/xnu/bsd/vfs/vfs_xattr.c
+@@ -3286,7 +3286,7 @@
+ 	lf.l_len = 0;
+ 	lf.l_type = locktype; /* F_WRLCK or F_RDLCK */
+ 	/* Note: id is just a kernel address that's not a proc */
+-	error = VNOP_ADVLOCK(xvp, (caddr_t)xvp, F_SETLK, &lf, F_FLOCK|F_WAIT, context);
++	error = VNOP_ADVLOCK(xvp, (caddr_t)xvp, F_SETLK, &lf, F_FLOCK|F_WAIT, context, NULL);
+ 	return (error == ENOTSUP ? 0 : error);
+ }
+ 
+@@ -3301,7 +3301,7 @@
+ 	lf.l_len = 0;
+ 	lf.l_type = F_UNLCK;
+ 	/* Note: id is just a kernel address that's not a proc */
+-	error = VNOP_ADVLOCK(xvp, (caddr_t)xvp, F_UNLCK, &lf, F_FLOCK, context);
++	error = VNOP_ADVLOCK(xvp, (caddr_t)xvp, F_UNLCK, &lf, F_FLOCK, context, NULL);
+ 	return (error == ENOTSUP ? 0 : error);
+ }
+ 
+--- a/xnu/bsd/vfs/vfs_syscalls.c
++++ b/xnu/bsd/vfs/vfs_syscalls.c
+@@ -3076,7 +3076,7 @@
+ 		if (error)
+ 			goto bad;
+ #endif
+-		if ((error = VNOP_ADVLOCK(vp, (caddr_t)fp->f_fglob, F_SETLK, &lf, type, ctx)))
++		if ((error = VNOP_ADVLOCK(vp, (caddr_t)fp->f_fglob, F_SETLK, &lf, type, ctx, NULL)))
+ 			goto bad;
+ 		fp->f_fglob->fg_flag |= FHASLOCK;
+ 	}
+--- a/xnu/bsd/kern/kern_descrip.c
++++ b/xnu/bsd/kern/kern_descrip.c
+@@ -74,6 +74,7 @@
+  */
+ 
+ #include <sys/param.h>
++#include <sys/_types/_timespec.h>
+ #include <arm/ios7_compat.h>
+ #include <sys/systm.h>
+ #include <sys/filedesc.h>
+@@ -112,6 +113,7 @@
+ 
+ #include <kern/ipc_misc.h>
+ #include <vm/vm_protos.h>
++#include <pexpert/pexpert.h>
+ 
+ #include <mach/mach_port.h>
+ 
+@@ -615,9 +617,60 @@
+ 	__pthread_testcancel(1);
+ 	return(fcntl_nocancel(p, (struct fcntl_nocancel_args *)uap, retval));
+ }
++
+ 
++#if defined(BOARD_CONFIG_S5L8740_N31)
++/*
++ * N31: user ABI of F_SETLKWTIMEOUT / F_OFD_SETLKWTIMEOUT.  Darwin's fcntl.h
++ * defines this as "struct flock fl; struct timespec timeout;"; this kernel's
++ * copy of the header has no <sys/_types/_timespec.h> in the shared export
++ * tree, so the structure is kept here, where it is the only consumer.
++ */
++struct flocktimeout {
++	struct flock	fl;		/* flock passed for file locking */
++	struct timespec	timeout;	/* timespec struct for timeout */
++};
+ 
+ /*
++ * N31: read-only fcntl lock probe ("n31_fcntlprobe=1").
++ *
++ * The first-boot data migration wedged with a thread parked inside fcntl and
++ * no timeout.  This kernel used to deliver F_SETLKWTIMEOUT as an unbounded
++ * wait, so the probe records which lock command the guest really issues, how
++ * long it waits and how the wait ends.  It never changes the result of the
++ * call and is off unless the boot argument asks for it.
++ */
++#define N31_FC_PROBE_MAX	2000
++static int n31_fc_probe_lines;
++
++int
++n31_fcntlprobe_enabled(void)
++{
++	static int cached = -1;
++
++	if (cached < 0) {
++		int v = 0;
++		cached = (PE_parse_boot_argn("n31_fcntlprobe", &v, sizeof(v)) && v != 0) ? 1 : 0;
++	}
++	return cached;
++}
++
++static int
++n31_fc_probe_take(void)
++{
++	if (n31_fc_probe_lines >= N31_FC_PROBE_MAX) {
++		if (n31_fc_probe_lines == N31_FC_PROBE_MAX) {
++			n31_fc_probe_lines++;
++			printf("N31FC truncated after %d lines\n", N31_FC_PROBE_MAX);
++		}
++		return 0;
++	}
++	n31_fc_probe_lines++;
++	return 1;
++}
++#endif /* BOARD_CONFIG_S5L8740_N31 */
++
++/*
+  * fcntl_nocancel
+  *
+  * Description:	A non-cancel-testing file control system call.
+@@ -680,6 +733,7 @@
+ 	struct vnode *vp = NULLVP;	/* for AUDIT_ARG() at end */
+ 	int i, tmp, error, error2, flg = F_POSIX;
+ 	struct flock fl;
++	struct timespec *timeout = NULL;	/* N31: set only by F_*SETLKWTIMEOUT */
+ 	struct vfs_context context;
+ 	off_t offset;
+ 	int newmin;
+@@ -687,6 +741,12 @@
+ 	unsigned int fflag;
+ 	user_addr_t argp;
+ 	boolean_t is64bit;
++#if defined(BOARD_CONFIG_S5L8740_N31)
++	struct flocktimeout flt;
++	struct timeval n31_fc_t0;
++	int n31_fc_on = 0;
++	int n31_fc_zero = 0;
++#endif
+ 
+ 	AUDIT_ARG(fd, uap->fd);
+ 	AUDIT_ARG(cmd, uap->cmd);
+@@ -846,16 +906,16 @@
+ 
+ 	case F_SETLKW:
+ #if defined(BOARD_CONFIG_S5L8740_N31)
+-	case 10: /* F_SETLKWTIMEOUT (struct flock at offset 0) */
+-	case 91: /* F_OFD_SETLKW */
+-	case 93: /* F_OFD_SETLKWTIMEOUT (iOS 9+ libsqlite3 lock) */
++	case F_SETLKWTIMEOUT:	/* timed lock: struct flocktimeout, not flock */
++	case F_OFD_SETLKW:
++	case F_OFD_SETLKWTIMEOUT:
+ #endif
+ 		flg |= F_WAIT;
+ 		/* Fall into F_SETLK */
+ 
+ 	case F_SETLK:
+ #if defined(BOARD_CONFIG_S5L8740_N31)
+-	case 90: /* F_OFD_SETLK */
++	case F_OFD_SETLK:
+ #endif
+ 		if (fp->f_type != DTYPE_VNODE) {
+ 			error = EBADF;
+@@ -868,11 +928,53 @@
+ 		proc_fdunlock(p);
+ 
+ 		/* Copy in the lock structure */
+-		error = copyin(argp, (caddr_t)&fl, sizeof(fl));
+-		if (error) {
+-			goto outdrop;
++#if defined(BOARD_CONFIG_S5L8740_N31)
++		if (uap->cmd == F_SETLKWTIMEOUT || uap->cmd == F_OFD_SETLKWTIMEOUT) {
++			/*
++			 * N31: these commands pass struct flocktimeout (the
++			 * flock followed by its timeout).  The old code copied
++			 * only the flock and then slept with no deadline; this
++			 * follows the ABI xnu-4570 implements.
++			 */
++			error = copyin(argp, (caddr_t)&flt, sizeof(flt));
++			if (error) {
++				goto outdrop;
++			}
++			fl = flt.fl;
++			timeout = &flt.timeout;
++			if (timeout->tv_sec < 0 || timeout->tv_nsec < 0 ||
++			    timeout->tv_nsec >= 1000000000L) {
++				error = EINVAL;
++				goto outdrop;
++			}
++			if (timeout->tv_sec == 0 && timeout->tv_nsec == 0) {
++				/*
++				 * A zero timeout asks for an immediate answer:
++				 * try the lock without sleeping and report a
++				 * conflict as the timeout it is.  A zero
++				 * timespec would make msleep() wait forever.
++				 */
++				flg &= ~F_WAIT;
++				n31_fc_zero = 1;
++			}
++		} else
++#endif /* BOARD_CONFIG_S5L8740_N31 */
++		{
++			error = copyin(argp, (caddr_t)&fl, sizeof(fl));
++			if (error) {
++				goto outdrop;
++			}
+ 		}
+ 
++#if defined(BOARD_CONFIG_S5L8740_N31)
++		if (n31_fcntlprobe_enabled() &&
++		    (uap->cmd == F_SETLKW || uap->cmd == F_SETLKWTIMEOUT ||
++		     (uap->cmd >= F_OFD_SETLK && uap->cmd <= F_OFD_GETLKPID))) {
++			n31_fc_on = 1;
++			microuptime(&n31_fc_t0);
++		}
++#endif /* BOARD_CONFIG_S5L8740_N31 */
++
+ 		volatile off_t affected_lock_area_set = 0;
+ 		affected_lock_area_set = fl.l_start + offset;
+ 		if ((fl.l_whence == SEEK_CUR) && (affected_lock_area_set < fl.l_start)) {
+@@ -898,40 +1000,67 @@
+ 
+ 		case F_RDLCK:
+ 			if ((fflag & FREAD) == 0) {
+-				(void)vnode_put(vp);
+ 				error = EBADF;
+-				goto outdrop;
++				break;
+ 			}
+ 			// XXX UInt32 unsafe for LP64 kernel
+ 			OSBitOrAtomic(P_LADVLOCK, &p->p_ladvflag);
+-			error = VNOP_ADVLOCK(vp, (caddr_t)p, F_SETLK, &fl, flg, &context);
+-			(void)vnode_put(vp);
+-			goto outdrop;
++			error = VNOP_ADVLOCK(vp, (caddr_t)p, F_SETLK, &fl, flg,
++			    &context, timeout);
++			break;
+ 
+ 		case F_WRLCK:
+ 			if ((fflag & FWRITE) == 0) {
+-				(void)vnode_put(vp);
+ 				error = EBADF;
+-				goto outdrop;
++				break;
+ 			}
+ 			// XXX UInt32 unsafe for LP64 kernel
+ 			OSBitOrAtomic(P_LADVLOCK, &p->p_ladvflag);
+-			error = VNOP_ADVLOCK(vp, (caddr_t)p, F_SETLK, &fl, flg, &context);
+-			(void)vnode_put(vp);
+-			goto outdrop;
++			error = VNOP_ADVLOCK(vp, (caddr_t)p, F_SETLK, &fl, flg,
++			    &context, timeout);
++			break;
+ 
+ 		case F_UNLCK:
+ 			error = VNOP_ADVLOCK(vp, (caddr_t)p, F_UNLCK, &fl,
+-				F_POSIX, &context);
+-			(void)vnode_put(vp);
+-			goto outdrop;
++				F_POSIX, &context, timeout);
++			break;
+ 
+ 		default:
+-			(void)vnode_put(vp);
+ 			error = EINVAL;
+-			goto outdrop;
++			break;
+ 		}
+ 
++		(void)vnode_put(vp);
++#if defined(BOARD_CONFIG_S5L8740_N31)
++		if (n31_fc_zero && error == EAGAIN) {
++			/* A zero timeout that found the lock taken timed out */
++			error = ETIMEDOUT;
++		}
++		if (n31_fc_on) {
++			struct timeval t1;
++			long ms;
++
++			microuptime(&t1);
++			ms = (long)((t1.tv_sec - n31_fc_t0.tv_sec) * 1000 +
++			    (t1.tv_usec - n31_fc_t0.tv_usec) / 1000);
++			/*
++			 * Print only waits that actually slept or failed:
++			 * the 1 ns timeouts sqlite issues on every open would
++			 * otherwise fill the buffer before the first migration.
++			 */
++			if ((ms >= 50 || error != 0 || n31_fc_zero) &&
++			    n31_fc_probe_take()) {
++				printf("N31FC pid=%d comm=%s cmd=%d type=%d wait=%d to=%ld.%09ld err=%d ms=%ld\n",
++				    p->p_pid, p->p_comm, uap->cmd, (int)fl.l_type,
++				    (flg & F_WAIT) ? 1 : 0,
++				    timeout ? (long)timeout->tv_sec : 0L,
++				    timeout ? (long)timeout->tv_nsec : 0L,
++				    error, ms);
++			}
++		}
++#endif /* BOARD_CONFIG_S5L8740_N31 */
++		goto outdrop;
++
+ 	case F_GETLK:
+ #if defined(BOARD_CONFIG_S5L8740_N31)
+ 	case 92: /* F_OFD_GETLK */
+@@ -1003,9 +1132,9 @@
+ 			if (error == 0)
+ #endif
+ #if defined(BOARD_CONFIG_S5L8740_N31)
+-			error = VNOP_ADVLOCK(vp, (caddr_t)p, (uap->cmd == 92) ? F_GETLK : uap->cmd, &fl, F_POSIX, &context);
++			error = VNOP_ADVLOCK(vp, (caddr_t)p, (uap->cmd == 92) ? F_GETLK : uap->cmd, &fl, F_POSIX, &context, NULL);
+ #else
+-			error = VNOP_ADVLOCK(vp, (caddr_t)p, uap->cmd, &fl, F_POSIX, &context);
++			error = VNOP_ADVLOCK(vp, (caddr_t)p, uap->cmd, &fl, F_POSIX, &context, NULL);
+ #endif
+ 
+ 			(void)vnode_put(vp);
+@@ -4683,7 +4812,7 @@
+ 		vp = (struct vnode *)fg->fg_data;
+ 
+ 		if ( (error = vnode_getwithref(vp)) == 0 ) {
+-			(void) VNOP_ADVLOCK(vp, (caddr_t)p, F_UNLCK, &lf, F_POSIX, &context);
++			(void) VNOP_ADVLOCK(vp, (caddr_t)p, F_UNLCK, &lf, F_POSIX, &context, NULL);
+ 			(void)vnode_put(vp);
+ 		}
+ 		proc_fdlock(p);
+@@ -4854,7 +4983,7 @@
+ 	if (how & LOCK_UN) {
+ 		lf.l_type = F_UNLCK;
+ 		fp->f_flag &= ~FHASLOCK;
+-		error = VNOP_ADVLOCK(vp, (caddr_t)fp->f_fglob, F_UNLCK, &lf, F_FLOCK, ctx);
++		error = VNOP_ADVLOCK(vp, (caddr_t)fp->f_fglob, F_UNLCK, &lf, F_FLOCK, ctx, NULL);
+ 		goto out;
+ 	}
+ 	if (how & LOCK_EX)
+@@ -4872,10 +5001,10 @@
+ #endif
+ 	fp->f_flag |= FHASLOCK;
+ 	if (how & LOCK_NB) {
+-		error = VNOP_ADVLOCK(vp, (caddr_t)fp->f_fglob, F_SETLK, &lf, F_FLOCK, ctx);
++		error = VNOP_ADVLOCK(vp, (caddr_t)fp->f_fglob, F_SETLK, &lf, F_FLOCK, ctx, NULL);
+ 		goto out;	
+ 	}
+-	error = VNOP_ADVLOCK(vp, (caddr_t)fp->f_fglob, F_SETLK, &lf, F_FLOCK|F_WAIT, ctx);
++	error = VNOP_ADVLOCK(vp, (caddr_t)fp->f_fglob, F_SETLK, &lf, F_FLOCK|F_WAIT, ctx, NULL);
+ out:
+ 	(void)vnode_put(vp);
+ out1:
+--- a/xnu/bsd/kern/kern_lockf.c
++++ b/xnu/bsd/kern/kern_lockf.c
+@@ -76,6 +76,11 @@
+ #include <sys/malloc.h>
+ #include <sys/fcntl.h>
+ #include <sys/lockf.h>
++#if defined(BOARD_CONFIG_S5L8740_N31)
++#include <sys/proc_internal.h>
++extern int n31_fcntlprobe_enabled(void);
++static int n31_fc_wait_logs;
++#endif
+ 
+ /*
+  * This variable controls the maximum number of processes that will
+@@ -130,7 +135,7 @@
+ 	    struct lockf *, int, struct lockf ***, struct lockf **);
+ static struct lockf *lf_getblock(struct lockf *, pid_t);
+ static int	 lf_getlock(struct lockf *, struct flock *, pid_t);
+-static int	 lf_setlock(struct lockf *);
++static int	 lf_setlock(struct lockf *, struct timespec *timeout);
+ static int	 lf_split(struct lockf *, struct lockf *);
+ static void	 lf_wakelock(struct lockf *, boolean_t);
+ 
+@@ -271,7 +276,7 @@
+ 	 */
+ 	switch(ap->a_op) {
+ 	case F_SETLK:
+-		error = lf_setlock(lock);
++		error = lf_setlock(lock, ap->a_timeout);
+ 		break;
+ 
+ 	case F_UNLCK:
+@@ -440,7 +445,7 @@
+  *		requestors in the blocker search mechanism.
+  */
+ static int
+-lf_setlock(struct lockf *lock)
++lf_setlock(struct lockf *lock, struct timespec *timeout)
+ {
+ 	struct lockf *block;
+ 	struct lockf **head = lock->lf_head;
+@@ -578,8 +583,40 @@
+ 			lf_printlist("lf_setlock(block)", block);
+ 		}
+ #endif /* LOCKF_DEBUGGING */
+-		error = msleep(lock, &vp->v_lock, priority, lockstr, 0);
++		/* N31: F_SETLKWTIMEOUT passes a deadline here; NULL waits forever */
++#if defined(BOARD_CONFIG_S5L8740_N31)
++		/*
++		 * N31: a lock request that is about to sleep is the only place
++		 * that sees both sides of a conflict.  Record who waits and who
++		 * holds the lock, so a permanent wait names its blocker instead
++		 * of leaving just a bare PC inside fcntl.
++		 */
++		if (n31_fcntlprobe_enabled() && n31_fc_wait_logs < 100) {
++			proc_t wp = current_proc();
++			proc_t bp = NULL;
++			pid_t bpid = -1;
++			char bcomm[24];
+ 
++			bcomm[0] = '\0';
++			if ((block->lf_flags & F_POSIX) && block->lf_id != NULL) {
++				bp = (proc_t)block->lf_id;
++				proc_lock(bp);
++				bpid = bp->p_pid;
++				memcpy(bcomm, bp->p_comm, sizeof(bp->p_comm));
++				bcomm[sizeof(bp->p_comm)] = '\0';
++				proc_unlock(bp);
++			}
++			printf("N31FCLK wait pid=%d comm=%s by pid=%d comm=%s type=%d to=%ld.%09ld\n",
++			    wp ? wp->p_pid : -1, wp ? wp->p_comm : "?",
++			    bpid, bcomm, (int)lock->lf_type,
++			    timeout ? (long)timeout->tv_sec : -1L,
++			    timeout ? (long)timeout->tv_nsec : 0L);
++			n31_fc_wait_logs++;
++		}
++#endif /* BOARD_CONFIG_S5L8740_N31 */
++		/* N31: F_SETLKWTIMEOUT passes a deadline here; NULL waits forever */
++		error = msleep(lock, &vp->v_lock, priority, lockstr, timeout);
++
+ 		if (error == 0 && (lock->lf_flags & F_ABORT) != 0)
+ 			error = EBADF;
+ 
+@@ -614,6 +651,10 @@
+ 			if (!TAILQ_EMPTY(&lock->lf_blkhd))
+ 			        lf_wakelock(lock, TRUE);
+ 			FREE(lock, M_LOCKF);
++			/* N31: a timed lock that ran out of time reports ETIMEDOUT */
++			if (error == EWOULDBLOCK && timeout != NULL) {
++				error = ETIMEDOUT;
++			}
+ 			return (error);
+ 		}
+ 	}
+--- a/xnu/bsd/nfs/nfs_syscalls.c
++++ b/xnu/bsd/nfs/nfs_syscalls.c
+@@ -623,7 +623,7 @@
+ 		type = F_FLOCK;
+ 		if ((fmode & FNONBLOCK) == 0)
+ 			type |= F_WAIT;
+-		if ((error = VNOP_ADVLOCK(vp, (caddr_t)fp->f_fglob, F_SETLK, &lf, type, ctx))) {
++		if ((error = VNOP_ADVLOCK(vp, (caddr_t)fp->f_fglob, F_SETLK, &lf, type, ctx, NULL))) {
+ 			struct vfs_context context = *vfs_context_current();
+ 			/* Modify local copy (to not damage thread copy) */
+ 			context.vc_ucred = fp->f_fglob->fg_cred;
