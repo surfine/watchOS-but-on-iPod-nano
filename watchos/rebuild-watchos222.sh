@@ -9,7 +9,7 @@
 #   - only the launchd jobs the nano can run stay in LaunchDaemons; the rest move to
 #     System/Library/N31InactiveJobs/LaunchDaemons (nothing is deleted)
 #   - apps that need an iPhone, Wi-Fi or a camera move to System/Library/N31InactiveApps
-#   - mediaserverd and powerd lose KeepAlive; the data migrator is parked
+#   - mediaserverd and powerd lose KeepAlive; the data migrator is parked (IMDPersistenceAgent stays)
 #   - two Carousel patches: skip the IDSService device query, always pick small.warpcache
 #   - the watchOS UI library /usr/lib/libn31ui.dylib and its settings (rebuild/03-install-shim.sh)
 #
@@ -118,8 +118,9 @@ for a in sorted(apps.glob("*.app")):
 print(f"      kept {len(list(apps.glob('*.app')))} apps")
 
 # The data migrator would run on the first boot and Carousel would wait for it forever.
-for rel in ["System/Library/PrivateFrameworks/DataMigration.framework/XPCServices/com.apple.datamigrator.xpc/com.apple.datamigrator",
-            "System/Library/PrivateFrameworks/IMDPersistence.framework/XPCServices/IMDPersistenceAgent.xpc/IMDPersistenceAgent"]:
+# IMDPersistenceAgent stays in place: the first-boot data migration waits on it, so a
+# first boot with the data migrator enabled needs its executable (and accountsd).
+for rel in ["System/Library/PrivateFrameworks/DataMigration.framework/XPCServices/com.apple.datamigrator.xpc/com.apple.datamigrator"]:
     p = root / rel
     if p.exists():
         dst = root / "System/Library/N31InactiveBinaries" / rel
