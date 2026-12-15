@@ -1,0 +1,29 @@
+--- a/xnu/osfmk/conf/Makefile.arm
++++ b/xnu/osfmk/conf/Makefile.arm
+@@ -27,3 +27,9 @@
+ sched_prim.o_CFLAGS_ADD += -O0
+ thread_call.o_CFLAGS_ADD += -O0
+ device_server.o_CFLAGS_ADD += -O0
++
++# 0065: lz4.c's always-inline compressor expands to a 15,616-byte stack frame
++# when built at the -O0 above; kernel stacks are 16 KiB (mach/arm/vm_param.h),
++# so the pageout call path aborts on its guard page.  Build the codec at -O2
++# (LZ4_compress_fast_extState path: ~150 bytes of stack).
++lz4.o_CFLAGS_ADD += -O2
+--- a/xnu/osfmk/vm/lz4.c
++++ b/xnu/osfmk/vm/lz4.c
+@@ -148,6 +148,14 @@
+ #    endif /* __STDC_VERSION__ */
+ #  endif  /* _MSC_VER */
+ #endif /* LZ4_FORCE_INLINE */
++
++/* NanoVM 0065: clang -O0 expands always_inline and gives
++ * LZ4_compress_fastReset_unguarded a 15,616-byte stack frame (16 KiB kernel
++ * stack).  Do not force inlining when unoptimized.  Inert at -O2. */
++#if defined(__clang__) && !defined(__OPTIMIZE__)
++#  undef LZ4_FORCE_INLINE
++#  define LZ4_FORCE_INLINE static
++#endif
+ 
+ /* LZ4_FORCE_NOINLINE : keeps a rarely used function out of its callers' hot loops */
+ #ifndef LZ4_FORCE_NOINLINE
