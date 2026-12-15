@@ -1,0 +1,15 @@
+--- a/xnu/bsd/kern/kern_memorystatus.c
++++ b/xnu/bsd/kern/kern_memorystatus.c
+@@ -2352,7 +2352,11 @@
+ 	if (stage == 0) {
+ 		if (n31_js_core(p))
+ 			return PROC_RETURNED;
+-		lim = n31_js_limit_mb(p, band);
++		/* 0060 test: foreground Carousel report at 18 MiB, no enforcement. */
++		if (strncmp(p->p_comm, "Carousel", MAXCOMLEN) == 0)
++			lim = 18;
++		else
++			lim = n31_js_limit_mb(p, band);
+ 		if (lim <= 0)
+ 			return PROC_RETURNED;
+ 		pages = n31_js_footprint(p);

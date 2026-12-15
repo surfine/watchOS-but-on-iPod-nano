@@ -17,7 +17,8 @@ here="$(cd "$(dirname "$0")" && pwd)"
 repo="$(cd "$here/../.." && pwd)"
 root="$(cd "$repo/.." && pwd)"
 work=/private/tmp/n31all
-BOOTARGS="rd=disk0 serial=3 debug=0x144 ios_ver=9 n31_native=1 n31_wq_p80=0 n31_board=N27aAP/Watch1,1 n31_armv7k=1 n31_cpusubtype=12 n31_shim_sctl=1 n31_cpu_mhz=684 n31_bbinj=1 n31_volcrown=10 nb06_l2s=1 n31_blitpool=3 n31_avc=1 n31_js_ladder=1${N31_BOOTARGS_EXTRA:+ $N31_BOOTARGS_EXTRA}"   # N31_BOOTARGS_EXTRA: e.g. n31_debug=1 for a diagnostic kernel (use with N31_KOUT)
+# N31_SERIAL / N31_DEBUG allow a quiet kernel variant; defaults keep the diagnostic console.
+BOOTARGS="rd=disk0 serial=${N31_SERIAL:-3} debug=${N31_DEBUG:-0x144} ios_ver=9 n31_native=1 n31_wq_p80=0 n31_board=N27aAP/Watch1,1 n31_armv7k=1 n31_cpusubtype=12 n31_shim_sctl=1 n31_cpu_mhz=684 n31_bbinj=1 n31_volcrown=10 nb06_l2s=1 n31_blitpool=3 n31_avc=1 n31_js_ladder=1${N31_BOOTARGS_EXTRA:+ $N31_BOOTARGS_EXTRA}"   # n31_avc/n31_js_ladder match the release bundle; N31_BOOTARGS_EXTRA adds experiment switches
 
 rm -rf "$work"; mkdir -p "$work"
 cp -c -R "$root/build/2.1-kernel" "$work/k"
