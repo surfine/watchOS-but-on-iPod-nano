@@ -299,6 +299,8 @@ static int g_acceltest;   /* probe word "acceltest": ask the accelerometer for 5
 static int g_blitgl;      /* probe word "blitgl": NanoGLES drawables and glClear on the blitter */
 static int g_blitu;       /* probe word "blitu": user-space N31Blit self-test (ng_blit.c) */
 static int g_audiotest;   /* probe word "audiotest": Carousel plays a generated 440 Hz tone (minimal sound test) */
+static int g_anim_pct;    /* probe word "anim=NN": scale CAAnimation/CATransaction durations to NN% */
+static int g_fps_cap;     /* probe word "fps=NN": cap CADisplayLink frame interval to 60/NN */
 static void *(*p_malloc)(unsigned long);
 static int (*p_IOSurfaceLock)(void *, unsigned, unsigned *);
 static int (*p_IOSurfaceUnlock)(void *, unsigned, unsigned *);
@@ -2276,6 +2278,29 @@ static int flag_on(void) {
         if (n <= 0) continue;
         b[n] = 0;
         for (int k = 0; b[k]; k++) if (b[k] >= 'A' && b[k] <= 'Z') b[k] = (char)(b[k] + 32);
+        {   /* anim=NN: animation duration percentage (5..400), parsed here so it works
+             * with or without the existing nglr flag. No token = feature off. */
+            const char *q = b;
+            for (; *q; q++) {
+                if (q[0] == 'a' && q[1] == 'n' && q[2] == 'i' && q[3] == 'm' && q[4] == '=') {
+                    int v = 0; const char *r = q + 5;
+                    while (*r >= '0' && *r <= '9') v = v * 10 + (*r++ - '0');
+                    if (v >= 5 && v <= 400) g_anim_pct = v;
+                    break;
+                }
+            }
+        }
+        {   /* fps=NN: target display-link rate (5..60). frameInterval = round(60/NN). */
+            const char *q = b;
+            for (; *q; q++) {
+                if (q[0] == 'f' && q[1] == 'p' && q[2] == 's' && q[3] == '=') {
+                    int v = 0; const char *r = q + 4;
+                    while (*r >= '0' && *r <= '9') v = v * 10 + (*r++ - '0');
+                    if (v >= 5 && v <= 60) g_fps_cap = v;
+                    break;
+                }
+            }
+        }
         for (int k = 0; b[k]; k++) {
             const char *t = "snapgen="; int j = 0;
             while (t[j] && b[k + j] == t[j]) j++;
@@ -3911,6 +3936,67 @@ static void install_hexpack(void) {
     lg(orig_hp_load && orig_hp_def ? "hexpack installed (compact honeycomb)" : "hexpack: CSLIconPositionsStore methods missing");
 }
 
+/* anim=NN: shorten animations in Carousel.  Measured on the 13V604 release shim
+ * (trace1): CAAnimation -setDuration: is called on CASpringAnimation instances with
+ * 400/506 ms while the face redraws; CATransaction +setAnimationDuration: was not
+ * called on this path.  Both are wrapped so the knob covers either route. */
+static int g_anim_dur_logged;
+static IMP g_anim_dur_o, g_anim_tx_dur_o;
+static void hook_anim_dur(id self, SEL cmd, double d)
+{
+    double orig = d;
+    if (g_anim_pct > 0 && d > 0.0 && d < 3600.0)
+        d = d * (double)g_anim_pct / 100.0;
+    if (!g_anim_dur_logged++) {
+        g_ln = 0; lb_s("[NGLR] animdur first -setDuration ms "); lb_d((long)(orig * 1000.0 + 0.5));
+        lb_s(" -> "); lb_d((long)(d * 1000.0 + 0.5)); lb_flush();
+    }
+    ((void (*)(id, SEL, double))g_anim_dur_o)(self, cmd, d);
+}
+static void hook_anim_tx_dur(id self, SEL cmd, double d)
+{
+    if (g_anim_pct > 0 && d > 0.0 && d < 3600.0)
+        d = d * (double)g_anim_pct / 100.0;
+    ((void (*)(id, SEL, double))g_anim_tx_dur_o)(self, cmd, d);
+}
+static void install_animdur(void)
+{
+    Class ac = p_getClass("CAAnimation"), tc = p_getClass("CATransaction");
+    if (ac) g_anim_dur_o = p_replace(ac, SELR("setDuration:"), (IMP)hook_anim_dur, "v16@0:4d8");
+    if (tc) g_anim_tx_dur_o = p_replace(p_objGetClass((id)tc), SELR("setAnimationDuration:"), (IMP)hook_anim_tx_dur, "v16@0:4d8");
+    g_ln = 0; lb_s("[NGLR] animdur pct "); lb_d(g_anim_pct);
+    lb_s(" CAAnimation "); lb_s(g_anim_dur_o ? "ok" : "missing");
+    lb_s(" CATransaction "); lb_s(g_anim_tx_dur_o ? "ok" : "missing"); lb_flush();
+}
+
+/* fps=NN: cap CADisplayLink in Carousel.  The 13V604 face creates a CADisplayLink
+ * whose target is SKDisplayLink; frameInterval N means one callback every N vsyncs
+ * (N=2 -> 30 fps, 3 -> 20 fps on the 60 Hz grid). */
+static int g_dl_fps_n;
+static IMP g_dl_fps_o;
+static id hook_dl_fps(id cls, SEL cmd, id target, SEL action)
+{
+    id link = ((id (*)(id, SEL, id, SEL))g_dl_fps_o)(cls, cmd, target, action);
+    if (link && g_fps_cap > 0) {
+        long iv = (60 + g_fps_cap / 2) / g_fps_cap;
+        if (iv < 1) iv = 1;
+        MSG(void, id, SEL, long)(link, SELR("setFrameInterval:"), iv);
+        if (g_dl_fps_n++ < 6) {
+            g_ln = 0; lb_s("[NGLR] fpscap link #"); lb_d(g_dl_fps_n);
+            lb_s(" target "); lb_s(target && p_objGetClass && p_className ? p_className(p_objGetClass(target)) : "?");
+            lb_s(" fps "); lb_d(g_fps_cap); lb_s(" interval "); lb_d((long)iv); lb_flush();
+        }
+    }
+    return link;
+}
+static void install_fpscap(void)
+{
+    Class dl = p_getClass("CADisplayLink");
+    if (dl) g_dl_fps_o = p_replace(p_objGetClass((id)dl), SELR("displayLinkWithTarget:selector:"), (IMP)hook_dl_fps, "@16@0:4@8:12");
+    g_ln = 0; lb_s("[NGLR] fpscap fps "); lb_d(g_fps_cap); lb_s(" CADisplayLink ");
+    lb_s(g_dl_fps_o ? "ok" : "missing"); lb_flush();
+}
+
 __attribute__((constructor)) static void ng_route_init(void) {
     RS(p_open, "open"); RS(p_write, "write"); RS(p_read, "read"); RS(p_close, "close");
     if (!p_open || !p_read || !p_close || !p_write) return;
@@ -3931,7 +4017,7 @@ __attribute__((constructor)) static void ng_route_init(void) {
         if (streq(pn, "NanoCalendar")) install_icsimport();
     }
     if (!pn || !streq(pn, "Carousel")) return;
-    if (!flags) return;
+    if (!flags && g_anim_pct <= 0) return;
 
     RS(p_getpid, "getpid"); RS(p_mprotect, "mprotect"); RS(p_dflush, "sys_dcache_flush"); RS(p_iflush, "sys_icache_invalidate");
     RS(p_key_create, "pthread_key_create"); RS(p_getspecific, "pthread_getspecific"); RS(p_setspecific, "pthread_setspecific");
@@ -3954,6 +4040,8 @@ __attribute__((constructor)) static void ng_route_init(void) {
     if (p_key_create(&g_key_obj, NULL) || p_key_create(&g_key_ngl, NULL)) { lg("pthread_key_create failed; NOTHING installed"); return; }
     ngl_set_tls(tls_ngl, tls_ngl_set);
     ngl_set_log(ngl_log_sink);
+    if (g_anim_pct > 0) install_animdur();
+    if (g_fps_cap > 0) { RS(p_className, "class_getName"); install_fpscap(); }
     {   /* perf counters: low 32 bits of mach_absolute_time, ticks per microsecond */
         int (*tbi)(unsigned *); RS(tbi, "mach_timebase_info"); RS(p_mat, "mach_absolute_time");
         unsigned tb[2] = { 0, 0 };
