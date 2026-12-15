@@ -4009,12 +4009,15 @@ __attribute__((constructor)) static void ng_route_init(void) {
         return;
     }
     int flags = flag_on();
-    if (pn && !(flags & 256)) {
+    if (pn) {
         RS(p_getClass, "objc_getClass"); RS(p_sel, "sel_registerName"); RS(p_objGetClass, "object_getClass");
         RS(p_replace, "class_replaceMethod"); RS(p_msg, "objc_msgSend");
-        install_orblp(0);   /* every injected process, Carousel included; logging hooks come later */
+        if (!(flags & 256)) {
+            install_orblp(0);   /* every injected process, Carousel included; logging hooks come later */
+            if (streq(pn, "NanoCalendar")) install_icsimport();
+        }
+        /* uidump is a measurement tool: keep it available even when orblp is disabled. */
         if (flags & 2097152) install_uidump();
-        if (streq(pn, "NanoCalendar")) install_icsimport();
     }
     if (!pn || !streq(pn, "Carousel")) return;
     if (!flags && g_anim_pct <= 0) return;
