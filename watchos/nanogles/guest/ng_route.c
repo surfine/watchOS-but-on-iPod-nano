@@ -2429,10 +2429,17 @@ static void install_bbsw(void) {
  * clock face's switcher, Carousel's orb zoom and every PUICActionController menu then get the
  * stock long-press path. Default on in every injected process; "noorblp" in n31_probe turns it off. */
 static int g_orb_log;
+/* K12 targeted: keep the stock +supportOrb=YES answer in Carousel so the ORB
+ * long-press fallback cannot steal a honeycomb icon tap.  App processes keep
+ * the long-press fallback for Force Touch menus (the orb-long-press path),
+ * since +supportsOrb returns NO there. */
+static int g_orb_carousel;
 static int hook_supportsOrb(id cls, SEL cmd) {
     (void)cls; (void)cmd; static int n;
-    if (g_orb_log && ++n <= 3) lg("orblp: +supportsOrb asked -> NO");
-    return 0;
+    if (g_orb_log && ++n <= 3)
+        lg(g_orb_carousel ? "orblp: +supportsOrb asked -> YES (Carousel K12: stock path)"
+                          : "orblp: +supportsOrb asked -> NO");
+    return g_orb_carousel ? 1 : 0;
 }
 static IMP g_orb_tb_orig, g_orb_te_orig, g_orb_tc_orig;
 static void orb_tlog(const char *what, id self) {
@@ -4012,6 +4019,7 @@ __attribute__((constructor)) static void ng_route_init(void) {
     if (pn) {
         RS(p_getClass, "objc_getClass"); RS(p_sel, "sel_registerName"); RS(p_objGetClass, "object_getClass");
         RS(p_replace, "class_replaceMethod"); RS(p_msg, "objc_msgSend");
+        g_orb_carousel = streq(pn, "Carousel") ? 1 : 0;
         if (!(flags & 256)) {
             install_orblp(0);   /* every injected process, Carousel included; logging hooks come later */
             if (streq(pn, "NanoCalendar")) install_icsimport();
