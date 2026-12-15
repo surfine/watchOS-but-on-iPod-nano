@@ -27,7 +27,7 @@
 | 看時間、換錶面 | 有 14 個選項。影片背景可播放，長按偶爾要試第二次。 | 在實機反覆切換、睡眠、喚醒，量測觸控延遲和耗電。 |
 | 設定提醒 | 候選版開啟了[計時器](watchos/screenshots/watchos222/timer.png)和[鬧鐘](watchos/screenshots/watchos222/alarm.png)。碼錶能叫出樣式選單與 [Analog 樣式](watchos/screenshots/watchos222/stopwatch.png)；已在 NanoEmu 驗證 Start → Stop → Start（00:02.89 開始、00:07.29 凍結、00:11.41 續跑）。 | 新增鬧鐘、啟動倒數，在睡眠中驗證提示。 |
 | 查時差 | 從城市清單點進[東京](watchos/screenshots/watchos222/tokyo.png)。 | 驗證離線新增城市、重開機後保留設定。 |
-| 聽本機音樂 | 預設映像啟動仍會觸發交易 watchdog（medialibraryd 卡住不回覆）。在首次開機遷移已完成、且停用 healthd／healthlited／identityservicesd 的映像上，Music 能在 watchdog 內開到根選單（Now Playing、My Music、Playlists）：兩次開機 tap→選單 9.6 秒與 27.7 秒。冷啟動約兩分鐘可進入[選單](watchos/screenshots/music-cold-start.png)。 | 選曲從有線耳機播出；從 Mac 同步播放列表，核對曲序和封面。 |
+| 聽本機音樂 | release 配方現在會執行首次開機資料遷移；遷移完成後跑 watchos/park-after-migration.sh 停用遷移 daemon。在這樣的映像上，Music 能在 Carousel watchdog 內開到根選單（Now Playing、My Music、Playlists）：三次開機 tap→選單分別是 9.6、27.7、12.0 秒（NanoEmu）。沒跑遷移的舊映像仍會卡在 medialibraryd 而逾時。冷啟動約兩分鐘可進入[選單](watchos/screenshots/music-cold-start.png)。 | 選曲從有線耳機播出；從 Mac 同步播放列表，核對曲序和封面。 |
 | 接耳機 | 3.5 mm 路徑錄到測試音。另建的核心能解碼 MP3，虛擬 EarPods 線控可調音量。 | 實機驗證左右聲道、音量、拔線暫停和連續播放。 |
 | 連接藍牙 | 設定頁能找到虛擬 NanoPad，重連仍會失敗。 | 先驗證配對資料能保留，再測重新連線和音訊傳輸。 |
 | 照片、行事曆與活動 | 前兩者顯示空白頁，「活動」停在載入中。 | 匯入本機照片和行程，另行驗證計步。 |

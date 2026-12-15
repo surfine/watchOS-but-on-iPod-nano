@@ -167,6 +167,8 @@ third_party/NanoEmu/emulator/build.sh
 watchos/run/run-emu-window.sh ~/watchos-2.2.2/xnu_watchos.bin ~/watchos-2.2.2/"watchOS 2.2.2.img"
 ```
 
+第一次開機會執行 watchOS 的資料遷移。在 NanoEmu 上大約四分鐘後到錶面（資料遷移約 165 秒完成、Carousel 約 240 秒），之後的開機會比較快。首次開機完成後，對映像執行一次 `watchos/park-after-migration.sh ~/watchos-2.2.2/"watchOS 2.2.2.img"`：它會停用只有遷移需要的 healthd、healthlited 和 identityservicesd；這三個 daemon 在跑時，NanoMusic 的啟動會超過 Carousel 交易 watchdog，停用後就能開到選單（NanoEmu 已驗）。
+
 用滑鼠點螢幕。長按錶面後左右滑動，再點選想用的錶面。若第一次沒反應，放開再試。按 `⌘E` 儲存截圖。
 
 | NanoEmu | nano 按鍵 | 操作 |

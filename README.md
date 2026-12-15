@@ -167,6 +167,8 @@ third_party/NanoEmu/emulator/build.sh
 watchos/run/run-emu-window.sh ~/watchos-2.2.2/xnu_watchos.bin ~/watchos-2.2.2/"watchOS 2.2.2.img"
 ```
 
+The first boot runs watchOS's data migration. In NanoEmu it takes about four minutes to reach the face (the data migrator finishes around 165 s, Carousel around 240 s); later boots are faster. After that first boot, run `watchos/park-after-migration.sh ~/watchos-2.2.2/"watchOS 2.2.2.img"` once: it parks healthd, healthlited and identityservicesd, which only the migration needs. With them running, NanoMusic's launch misses the Carousel transaction watchdog; with them parked it opens its menu (verified in NanoEmu).
+
 Click to tap. Press and hold the face, swipe sideways and select a face. If the first press doesn’t register, release and try again. Press `⌘E` to save a screenshot.
 
 | NanoEmu | nano button | Action |
