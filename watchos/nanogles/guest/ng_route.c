@@ -2337,6 +2337,9 @@ static int flag_on(void) {
         g_mbx = has_sub(b, "nombx") ? 0 : has_sub(b, "mbxchk") ? 2 : 1;
         /* "mbxrej" counts why a draw is not offered to MBX; report-only, no draw change */
         ngl_mbx_rej_enabled = has_sub(b, "mbxrej");
+        /* A/B switches for the two low-risk NGL fast paths */
+        ngl_clearfast_disable = has_sub(b, "noclearfast");
+        ngl_blendfast_disable = has_sub(b, "noblendfast");
         g_wdlog = has_sub(b, "wdlog");
         g_vidlog = has_sub(b, "vidlog");
         g_novidfix = has_sub(b, "novidfix");

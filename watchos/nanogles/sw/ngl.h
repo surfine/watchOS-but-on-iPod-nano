@@ -90,6 +90,8 @@ typedef struct ngl_mbx_quad {
 extern int (*ngl_mbx_draw)(const ngl_mbx_quad *q, int copy);
 extern void (*ngl_mbx_compare)(const ngl_mbx_quad *q, int ring_changed);   /* ring: CPU pixels drawn just outside [cx0,cx1) x [cy0,cy1) */
 extern int ngl_mbx_check;                   /* > 0: compare this many draws, CPU result kept */
+extern int ngl_clearfast_disable;           /* probe "noclearfast": disable 32-bit full-mask clear fast path */
+extern int ngl_blendfast_disable;           /* probe "noblendfast": disable GL_ONE/ONE_MINUS_SRC_ALPHA fast path */
 extern unsigned long ngl_mbx_stats[4];      /* offered, drawn by MBX, rejected by the hook, compared */
 extern int ngl_mbx_rej_enabled;             /* "mbxrej" probe: count why a draw is not offered to MBX */
 extern unsigned long ngl_mbx_rej[16];       /* nohook, noctex, nolin, blend, depth, cmask, wrap, texsize,

@@ -1421,7 +1421,18 @@ void ngl_glClear(unsigned mask) {
         int all = C->cmask[0] && C->cmask[1] && C->cmask[2] && C->cmask[3];
         uint32_t px = (uint32_t)v[0] | (uint32_t)v[1] << 8 | (uint32_t)v[2] << 16 | (uint32_t)v[3] << 24;
         if (all && g_hw && g_hw->fill && T.cw == T.w && T.ch == T.h && g_hw->fill(T.color, T.cw, T.ch, x0, y0, x1, y1, px)) C->st.hw_clear_px += (unsigned long long)(x1 - x0) * (unsigned long long)(y1 - y0);
-        else for (int y = y0; y < y1; y++) {
+        else if (all && !ngl_clearfast_disable && (((uintptr_t)T.color & 3u) == 0u)) {
+            /* Fast path: full colour mask and 4-byte aligned target.  One 32-bit
+             * store per pixel (same little-endian RGBA value as the byte loop). */
+            uint8_t *row = T.color + ((long)y0 * T.w + x0) * 4;
+            for (int y = y0; y < y1; y++) {
+                uint32_t *q = (uint32_t *)row;
+                int n = x1 - x0;
+                while (n >= 4) { q[0] = q[1] = q[2] = q[3] = px; q += 4; n -= 4; }
+                while (n-- > 0) *q++ = px;
+                row += (long)T.w * 4;
+            }
+        } else for (int y = y0; y < y1; y++) {
             uint8_t *p = T.color + ((long)y * T.w + x0) * 4;
             for (int x = x0; x < x1; x++, p += 4) for (int k = 0; k < 4; k++) if (C->cmask[k]) p[k] = v[k];
         }
@@ -2172,10 +2183,13 @@ typedef struct rstate {
     int rect_tri;         /* stats: this triangle is half of a screen-aligned rectangle */
     int ctex;             /* FS is out = vec4 * texture2D(unit, uv): run without the VM (ngsl_match_ctex) */
     ngsl_ctex cm; const tex *ct; int clin;   /* its registers, the bound texture (NULL: samples 0,0,0,1), GL_LINEAR */
+    int blendfast;        /* common UI blend: GL_ONE / GL_ONE_MINUS_SRC_ALPHA, GL_FUNC_ADD, full mask */
 } rstate;
 int ngl_ctex_disable;    /* nonzero: always run the VM (A/B) */
 int ngl_ctex_check;      /* > 0: also run the VM on a copy and compare, this many fragments */
 void (*ngl_ctex_report)(int same);
+int ngl_clearfast_disable;  /* A/B: disable full-mask 32-bit clear */
+int ngl_blendfast_disable;  /* A/B: disable GL_ONE/GL_ONE_MINUS_SRC_ALPHA blend fast path */
 
 static float bf(unsigned f, int ch, const float *s, const float *d, const float *k) {
     switch (f) {
@@ -2294,7 +2308,13 @@ shaded:
     for (int k = 0; k < 4; k++) s[k] = src[k] < 0 ? 0 : src[k] > 1 ? 1 : src[k];
     if (C->en_blend) {
         float d[4] = { dp[0] / 255.f, dp[1] / 255.f, dp[2] / 255.f, dp[3] / 255.f };
-        for (int k = 0; k < 4; k++) {
+        if (R->blendfast) {
+            /* GL_ONE / GL_ONE_MINUS_SRC_ALPHA, GL_FUNC_ADD: sf=1, df=1-srcA.
+             * Same arithmetic order and f2u8 conversion as the generic path. */
+            float a = 1.f - s[3];
+            out[0] = s[0] + d[0] * a; out[1] = s[1] + d[1] * a;
+            out[2] = s[2] + d[2] * a; out[3] = s[3] + d[3] * a;
+        } else for (int k = 0; k < 4; k++) {
             int a = k == 3;
             float sf = bf(C->blend_src[a], k, s, d, C->blend_c), df = bf(C->blend_dst[a], k, s, d, C->blend_c);
             float v;
@@ -2816,6 +2836,11 @@ static void do_draw(unsigned mode, int count, unsigned itype, const void *indice
             R.ctex = 1;
         }
         R.C = C; R.p = p; R.FS = FS; R.FR = FR; R.env = env; R.E = &E; R.nvary = nv;
+        R.blendfast = !ngl_blendfast_disable && C->en_blend &&
+            C->blend_src[0] == GL_ONE && C->blend_src[1] == GL_ONE &&
+            C->blend_dst[0] == GL_ONE_MINUS_SRC_ALPHA && C->blend_dst[1] == GL_ONE_MINUS_SRC_ALPHA &&
+            C->blend_eq[0] == GL_FUNC_ADD && C->blend_eq[1] == GL_FUNC_ADD &&
+            C->cmask[0] && C->cmask[1] && C->cmask[2] && C->cmask[3];
         R.x0 = C->vp[0]; R.y0 = C->vp[1]; R.x1 = C->vp[0] + C->vp[2]; R.y1 = C->vp[1] + C->vp[3];
         intersect(&R.x0, &R.y0, &R.x1, &R.y1, 0, 0, R.T.w, R.T.h);
         if (C->en_scissor) intersect(&R.x0, &R.y0, &R.x1, &R.y1, C->sc[0], C->sc[1], C->sc[2], C->sc[3]);
