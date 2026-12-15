@@ -359,6 +359,18 @@ def populate_itunes_control(ic_root: Path, playlists_paths: dict[str, list[Path]
 
 
 def install_daemons_and_libs(mnt: Path) -> None:
+    # The bundled daemons, LaunchServices cache and shim are watchOS 2.1's (w2/).
+    # On a watchOS 2.2.2 image (ProductBuildVersion 13V604) they overwrite its own
+    # shim and daemons and the image no longer boots (12-15, release-test3/4).
+    # Keep the image's files there.
+    sv = mnt / "System/Library/CoreServices/SystemVersion.plist"
+    try:
+        build = plistlib.loads(sv.read_bytes()).get("ProductBuildVersion")
+    except Exception:
+        build = None
+    if build == "13V604":
+        print("  2.2.2 image: keeping its own shim and daemons")
+        return
     cs_dst = mnt / "private/var/mobile/Library/Caches/com.apple.LaunchServices-134.csstore"
     cs_dst.parent.mkdir(parents=True, exist_ok=True)
     shutil.copyfile(CSSTORE, cs_dst)
