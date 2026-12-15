@@ -117,15 +117,13 @@ for a in sorted(apps.glob("*.app")):
         a.rename(parked_apps / a.name)
 print(f"      kept {len(list(apps.glob('*.app')))} apps")
 
-# The data migrator would run on the first boot and Carousel would wait for it forever.
-# IMDPersistenceAgent stays in place: the first-boot data migration waits on it, so a
-# first boot with the data migrator enabled needs its executable (and accountsd).
-for rel in ["System/Library/PrivateFrameworks/DataMigration.framework/XPCServices/com.apple.datamigrator.xpc/com.apple.datamigrator"]:
-    p = root / rel
-    if p.exists():
-        dst = root / "System/Library/N31InactiveBinaries" / rel
-        dst.parent.mkdir(parents=True, exist_ok=True)
-        p.rename(dst)
+# The first boot runs the watchOS data migration (the data migrator stays enabled).
+# It needs IMDPersistenceAgent (kept below), accountsd and, for its last step, healthd
+# (both active in N31_ACTIVE_JOBS). Carousel waits for the migration, so the first
+# boot reaches the clock face a few minutes later; later boots are unaffected.
+# After the first boot has completed, run watchos/park-after-migration.sh to park the
+# migration daemons again: with them running NanoMusic misses the Carousel
+# transaction watchdog (de7258d, music10/music11).
 
 # launchd jobs
 ld = root / "System/Library/LaunchDaemons"
@@ -179,7 +177,7 @@ echo "[5/6] installing libn31ui.dylib"
 export N31_STANDALONE=1 N31_AUTOSCREENOFF=70 N31_ZEUS=1 N31_WARPFIT=1 N31_JETSAMPROPS="${N31_JETSAMPROPS:-1}" N31_PASTINITSYNC="${N31_PASTINITSYNC:-1}"
 export N31_INACTIVE_JOBS="com.apple.nanopassd"
 export N31_INACTIVE_GLANCES="HKHeartbeatGlance NanoMapsGlance NanoWeatherGlance"
-export N31_ACTIVE_JOBS="com.apple.syslogd com.apple.calaccessd com.apple.medialibraryd com.apple.managedconfiguration.profiled com.apple.appsupport.cplogd com.apple.mobilegestalt.xpc com.apple.BTServer.le com.apple.accountsd"
+export N31_ACTIVE_JOBS="com.apple.syslogd com.apple.calaccessd com.apple.medialibraryd com.apple.managedconfiguration.profiled com.apple.appsupport.cplogd com.apple.mobilegestalt.xpc com.apple.BTServer.le com.apple.accountsd com.apple.healthd com.apple.healthlited com.apple.identityservicesd"
 export N31_TCC_GRANTS="kTCCServiceCalendar:com.apple.NanoCalendar kTCCServiceCalendar:com.apple.Carousel kTCCServicePhotos:com.apple.Carousel kTCCServicePhotos:com.apple.NanoPhotos"
 bash "$here/rebuild/03-install-shim.sh" "$img" "$shim" "" "mode=${N31_FLAGS:-nglr img2x snappool drainvc sk2x zeuslist}" | grep -E '^== (job|app|standalone|warpfit|tcc|jetsam|done)' || true
 for d in $(hdiutil info | awk -v img="$img" '/^image-path/{p=substr($0, index($0,":")+2)} /^\/dev\/disk[0-9]+[ \t]/{ if (p == img) print $1 }' | sort -u); do
