@@ -91,6 +91,10 @@ extern int (*ngl_mbx_draw)(const ngl_mbx_quad *q, int copy);
 extern void (*ngl_mbx_compare)(const ngl_mbx_quad *q, int ring_changed);   /* ring: CPU pixels drawn just outside [cx0,cx1) x [cy0,cy1) */
 extern int ngl_mbx_check;                   /* > 0: compare this many draws, CPU result kept */
 extern unsigned long ngl_mbx_stats[4];      /* offered, drawn by MBX, rejected by the hook, compared */
+extern int ngl_mbx_rej_enabled;             /* "mbxrej" probe: count why a draw is not offered to MBX */
+extern unsigned long ngl_mbx_rej[16];       /* nohook, noctex, nolin, blend, depth, cmask, wrap, texsize,
+                                               target, geom, clip, rect, tri, dup, corner, empty */
+int ngl_mbx_rej_report(char *b, int cap);
 
 /* Rectangle census line i (0 sorts; largest pixel count first), 0 when there is no line i. */
 int ngl_rect_report(int i, char *buf, int cap);

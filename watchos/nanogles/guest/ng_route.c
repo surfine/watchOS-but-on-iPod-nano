@@ -585,6 +585,10 @@ static signed char imp_present(id self, SEL _cmd, unsigned target) {
         lb_s(" heapKB "); lb_d((long)(hb >> 10)); lb_s(" peakKB "); lb_d((long)(pk >> 10));
         long vk = 0, rk = rss_kb(&vk); lb_s(" rssKB "); lb_d(rk); lb_s(" vszKB "); lb_d(vk);
         lb_s(" main "); lb_d(p_pthread_main_np ? p_pthread_main_np() : -1); lb_flush();
+        if (ngl_mbx_rej_enabled) {
+            char rl[320];
+            if (ngl_mbx_rej_report(rl, sizeof rl)) { g_ln = 0; lb_s("[NGLR] mbxrej "); lb_s(rl); lb_flush(); }
+        }
     }
     if (d->presents == 120 || (d->presents % 600) == 0) {
         char rl[320];
@@ -2331,6 +2335,8 @@ static int flag_on(void) {
         /* MBX offload is on by default (D-036): "nombx" keeps every draw on the CPU, "mbxchk" runs
          * both and keeps the CPU result (comparison only) */
         g_mbx = has_sub(b, "nombx") ? 0 : has_sub(b, "mbxchk") ? 2 : 1;
+        /* "mbxrej" counts why a draw is not offered to MBX; report-only, no draw change */
+        ngl_mbx_rej_enabled = has_sub(b, "mbxrej");
         g_wdlog = has_sub(b, "wdlog");
         g_vidlog = has_sub(b, "vidlog");
         g_novidfix = has_sub(b, "novidfix");
