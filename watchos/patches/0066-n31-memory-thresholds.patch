@@ -1,0 +1,21 @@
+--- a/xnu/bsd/kern/kern_memorystatus.c
++++ b/xnu/bsd/kern/kern_memorystatus.c
+@@ -2010,8 +2010,16 @@
+ extern boolean_t n31_zpager_can_compress(void);
+ #define N31_MP_ZENTRY_MAX	12286u	/* n31_zpager.c ZENTRY_MAX */
+ #define N31_MP_TICK_MS		500u
+-#define N31_MP_WARN_USED	50u	/* % of pager entries */
+-#define N31_MP_CRIT_USED	75u
++#define N31_MP_WARN_USED	42u	/* % of entries; fit ~50% actual slab use */
++#define N31_MP_CRIT_USED	62u	/* % of entries; fit ~75% actual slab use */
++/*
++ * 0066: stored-entry % underestimates slab use by a workload-dependent factor.
++ * Measured slab%/stored% was 1.11-1.22 across the LZ4 A/B, base2, finalc1-3
++ * and the 810 s cp run (3.31-3.62 stored pages per slab).  Linear fits over
++ * HB + [N31-MP] samples put stored 42% at ~50% slab and 62% at ~75% slab
++ * (old 50/75 fired at ~58-62% / ~86% slab).  The hot_pi used floors (40/25)
++ * are anti-boot-flap gates, not WARN/CRIT aliases, and stay unchanged.
++ */
+ #define N31_MP_WARN_PI		50u	/* refaults per tick (100/s) */
+ #define N31_MP_CRIT_PI		150u	/* refaults per tick (300/s) */
+ #define N31_MP_CALM_TICKS	10u	/* 5 s below a level before stepping down */
