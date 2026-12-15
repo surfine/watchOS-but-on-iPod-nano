@@ -27,7 +27,7 @@ All observations below come from NanoEmu. Candidate and experimental builds cove
 | Check the time | The picker lists 14 choices. Video plays. A long press sometimes takes two tries. | Switch faces and repeat sleep and wake on hardware. Measure touch latency and battery use. |
 | Set a reminder | The candidate opened [Timer](watchos/screenshots/watchos222/timer.png) and [Alarm](watchos/screenshots/watchos222/alarm.png). Stopwatch showed its style picker and its [Analog face](watchos/screenshots/watchos222/stopwatch.png). Start, Stop and Start again were verified in NanoEmu (00:02.89 running, 00:07.29 frozen, 00:11.41 resumed). | Set an alarm and a countdown. Check both alerts during sleep. |
 | Check another time zone | A tap on the city list opened [Tokyo](watchos/screenshots/watchos222/tokyo.png). | Add cities offline and check that they survive a restart. |
-| Play local music | Cold starts reach the [menu](watchos/screenshots/music-cold-start.png) in about two minutes. A preloaded launch still times out. | Resolve the timeout. Sync a playlist from a Mac and check track order and album art. |
+| Play local music | On the default image a launch still trips the Carousel watchdog (medialibraryd stalls before it answers). On a first-boot-migrated image with healthd, healthlited and identityservicesd parked, Music opens its root menu (Now Playing, My Music, Playlists) within the watchdog: tap to menu 9.6 s and 27.7 s in two boots. Cold starts reach the [menu](watchos/screenshots/music-cold-start.png) in about two minutes. | Play a track into wired headphones. Sync a playlist from a Mac and check track order and album art. |
 | Connect headphones | The 3.5 mm path delivered test tones. A custom kernel decoded MP3 and handled volume on virtual EarPods. | Check stereo channels, volume, pause on unplug and continuous playback on hardware. |
 | Connect over Bluetooth | Settings found a virtual NanoPad. Reconnection still failed. | Verify that pairing persists, then test reconnection and audio transport. |
 | Photos, Calendar and Activity | Photos and Calendar showed empty states. Activity stalled while loading. | Import photos and events locally. Test step counting separately. |
@@ -35,7 +35,7 @@ All observations below come from NanoEmu. Candidate and experimental builds cove
 ## Near-term order
 
 1. Confirm the clock, Music, Timer, Alarm and Settings in one image.
-2. Music: remove the timeout when the system has preloaded the app, then pick a track and let it play into wired headphones.
+2. Music: pick a track and let it play into wired headphones (the timeout is gone on a migrated image with the migration daemons parked).
 3. Move a playlist from a Mac into the image and check track order and album art.
 4. Bluetooth: keep a pairing across a restart, then try audio.
 5. Photos, Calendar and step counting with local data.
