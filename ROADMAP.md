@@ -25,7 +25,7 @@ All observations below come from NanoEmu. Candidate and experimental builds cove
 | Task | Observed | Next test |
 |---|---|---|
 | Check the time | The picker lists 14 choices. Video plays. A long press sometimes takes two tries. | Switch faces and repeat sleep and wake on hardware. Measure touch latency and battery use. |
-| Set a reminder | The candidate opened [Timer](watchos/screenshots/watchos222/timer.png) and [Alarm](watchos/screenshots/watchos222/alarm.png). Stopwatch showed its style picker. | Set an alarm and a countdown. Check both alerts during sleep. Pause and resume the stopwatch. |
+| Set a reminder | The candidate opened [Timer](watchos/screenshots/watchos222/timer.png) and [Alarm](watchos/screenshots/watchos222/alarm.png). Stopwatch showed its style picker and its [Analog face](watchos/screenshots/watchos222/stopwatch.png). Start, Stop and Start again were verified in NanoEmu (00:02.89 running, 00:07.29 frozen, 00:11.41 resumed). | Set an alarm and a countdown. Check both alerts during sleep. |
 | Check another time zone | A tap on the city list opened [Tokyo](watchos/screenshots/watchos222/tokyo.png). | Add cities offline and check that they survive a restart. |
 | Play local music | Cold starts reach the [menu](watchos/screenshots/music-cold-start.png) in about two minutes. A preloaded launch still times out. | Resolve the timeout. Sync a playlist from a Mac and check track order and album art. |
 | Connect headphones | The 3.5 mm path delivered test tones. A custom kernel decoded MP3 and handled volume on virtual EarPods. | Check stereo channels, volume, pause on unplug and continuous playback on hardware. |

@@ -25,7 +25,7 @@
 | 使用情境 | 已觀察到的結果 | 下一步 |
 |---|---|---|
 | 看時間、換錶面 | 有 14 個選項。影片背景可播放，長按偶爾要試第二次。 | 在實機反覆切換、睡眠、喚醒，量測觸控延遲和耗電。 |
-| 設定提醒 | 候選版開啟了[計時器](watchos/screenshots/watchos222/timer.png)和[鬧鐘](watchos/screenshots/watchos222/alarm.png)。碼錶能叫出樣式選單。 | 新增鬧鐘、啟動倒數，在睡眠中驗證提示。檢查碼錶暫停與繼續。 |
+| 設定提醒 | 候選版開啟了[計時器](watchos/screenshots/watchos222/timer.png)和[鬧鐘](watchos/screenshots/watchos222/alarm.png)。碼錶能叫出樣式選單與 [Analog 樣式](watchos/screenshots/watchos222/stopwatch.png)；已在 NanoEmu 驗證 Start → Stop → Start（00:02.89 開始、00:07.29 凍結、00:11.41 續跑）。 | 新增鬧鐘、啟動倒數，在睡眠中驗證提示。 |
 | 查時差 | 從城市清單點進[東京](watchos/screenshots/watchos222/tokyo.png)。 | 驗證離線新增城市、重開機後保留設定。 |
 | 聽本機音樂 | 冷啟動約兩分鐘可進入[選單](watchos/screenshots/music-cold-start.png)。系統預先載入時仍會逾時。 | 解決啟動逾時，再從 Mac 同步播放列表，核對曲序和封面。 |
 | 接耳機 | 3.5 mm 路徑錄到測試音。另建的核心能解碼 MP3，虛擬 EarPods 線控可調音量。 | 實機驗證左右聲道、音量、拔線暫停和連續播放。 |
