@@ -1,0 +1,10 @@
+--- a/xnu/iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/N31BlitService.cpp
++++ b/xnu/iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/N31BlitService.cpp
+@@ -28,7 +28,7 @@
+  * fails (bh3: kIOReturnNoMemory), so drawables come from here first. */
+ #define N31_BLIT_POOL_MAX 4u
+-#define N31_BLIT_SLAB (240u * 432u * 4u)
++#define N31_BLIT_SLAB ((240u * 432u * 4u + PAGE_SIZE - 1u) & ~(PAGE_SIZE - 1u))
+ static struct { IOBufferMemoryDescriptor *md; bool inUse; } gPool[N31_BLIT_POOL_MAX];
+ static unsigned gPoolN;
+ 
