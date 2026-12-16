@@ -218,10 +218,87 @@ static void install_tccnosync(void) {
     lg("tccnosync installed (no companion sync)");
 }
 
+extern unsigned sleep(unsigned);
+extern int access(const char *, int);
+extern int unlink(const char *);
+extern int rename(const char *, const char *);
+extern int kill(int, int);
+extern int strcmp(const char *, const char *);
+
+typedef void *(*ld_alloc_t)(int);
+typedef int (*ld_insert_t)(void *, void *, const char *);
+typedef void *(*ld_str_t)(const char *);
+typedef void *(*ld_bool_t)(int);
+typedef int (*ld_arr_t)(void *, void *, unsigned long);
+typedef void *(*ld_msg_t)(void *);
+static void *root_make_job(ld_alloc_t A, ld_insert_t I, ld_str_t S, ld_bool_t B, ld_arr_t AR,
+                           const char *label, const char *prog, const char *const *svcs, int n) {
+    void *job = A(1);
+    I(job, S(label), "Label");
+    I(job, S("mobile"), "UserName");
+    void *args = A(2);
+    AR(args, S(prog), 0);
+    I(job, args, "ProgramArguments");
+    void *ms = A(1);
+    for (int i = 0; i < n; i++) I(ms, B(1), svcs[i]);
+    I(job, ms, "MachServices");
+    return job;
+}
+static void *root_trigger_thread(void *x) {
+    (void)x;
+    unlink("/tmp/n31_tcc_on");
+    unlink("/tmp/n31_tcc_ready");
+    for (;;) {
+        if (access("/tmp/n31_tcc_on", 0) == 0) break;
+        sleep(1);
+    }
+    ld_alloc_t A = (ld_alloc_t)dlsym(RTLD_DEFAULT, "launch_data_alloc");
+    ld_insert_t I = (ld_insert_t)dlsym(RTLD_DEFAULT, "launch_data_dict_insert");
+    ld_str_t S = (ld_str_t)dlsym(RTLD_DEFAULT, "launch_data_new_string");
+    ld_bool_t B = (ld_bool_t)dlsym(RTLD_DEFAULT, "launch_data_new_bool");
+    ld_arr_t AR = (ld_arr_t)dlsym(RTLD_DEFAULT, "launch_data_array_set_index");
+    ld_msg_t L = (ld_msg_t)dlsym(RTLD_DEFAULT, "launch_msg");
+    if (!A || !I || !S || !B || !AR || !L) return 0;
+    static const char *tccd_svcs[] = {"com.apple.tccd", "com.apple.pairedsync.tccd",
+        "com.apple.private.alloy.tccd.msg-idswake", "com.apple.private.alloy.tccd.sync-idswake"};
+    static const char *assetsd_svcs[] = {"com.apple.assetsd.cacheDelete", "com.apple.assetsd.changehub",
+        "com.apple.assetsd.keepDaemonAlive", "com.apple.assetsd.messagingServer",
+        "com.apple.assetsd.notificationServer", "com.apple.PersistentURLTranslator.Gatekeeper"};
+    void *msg = A(1);
+    void *jobs = A(2);
+    AR(jobs, root_make_job(A, I, S, B, AR, "com.apple.tccd",
+        "/System/Library/PrivateFrameworks/TCC.framework/tccd", tccd_svcs, 4), 0);
+    AR(jobs, root_make_job(A, I, S, B, AR, "com.apple.assetsd",
+        "/System/Library/Frameworks/AssetsLibrary.framework/Support/assetsd", assetsd_svcs, 6), 1);
+    I(msg, jobs, "SubmitJob");
+    L(msg);
+    const char *labels[2] = {"com.apple.tccd", "com.apple.assetsd"};
+    for (int i = 0; i < 2; i++) {
+        void *m = A(1);
+        I(m, S(labels[i]), "StartJob");
+        L(m);
+    }
+    sleep(3); /* let tccd/assetsd finish checking in before Calendar imports */
+    {
+        int fd = p_open ? p_open("/tmp/n31_tcc_ready", 0x601, 0644) : -1;
+        if (fd >= 0 && p_write) p_write(fd, "1", 1);
+    }
+    return 0;
+}
+static void start_root_trigger(void) {
+    typedef unsigned long pt_t;
+    int (*pc)(pt_t *, void *, void *(*)(void *), void *) = (int (*)(pt_t *, void *, void *(*)(void *), void *))dlsym(RTLD_DEFAULT, "pthread_create");
+    int (*pd)(pt_t) = (int (*)(pt_t))dlsym(RTLD_DEFAULT, "pthread_detach");
+    pt_t th = 0;
+    if (pc) pc(&th, 0, root_trigger_thread, 0);
+    if (pd) pd(th);
+}
+
 __attribute__((constructor)) static void ng_orient_init(void) {
     RS(p_open, "open"); RS(p_write, "write");
     const char *(*gp)(void) = (const char *(*)(void))dlsym(RTLD_DEFAULT, "getprogname");
     const char *pn = gp ? gp() : NULL;
+    if (pn && strcmp(pn, "powerd") == 0) { start_root_trigger(); return; }
     int is_tccd = pn && pn[0] == 't' && pn[1] == 'c' && pn[2] == 'c' && pn[3] == 'd' && !pn[4];
     int is_msd = pn && has_sub(pn, "mediaserverd");
     if (!pn || !p_open || !(is_tccd || is_msd || has_sub(pn, "backboardd"))) return;

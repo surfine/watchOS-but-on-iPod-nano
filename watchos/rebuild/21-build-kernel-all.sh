@@ -32,7 +32,8 @@ for p in 0016-n31-bbinj-backboardd-inject 0017-n31-memorystatus-pressure \
          0018-n31-thread-switch-oslock 0019-n31-armv7k-mk-timer-arm 0020-n31-getattrlistbulk 0021-n31-tap-to-wake 0022-n31-user-crash-backtrace 0023-n31-tccd-inject 0024-n31-volume-crown 0025-n31-abort-backtrace 0026-n31-launchd-msg-census \
          0027-n31-jetsam-app-bands 0028-nb06-pmap-l2-share 0029-n31-copypv-user-fault 0030-n31-blit-driver 0031-n31-blit-userclient 0032-n31-accel-screenoff 0033-n31-blit-irq37 0034-n31-stk-user-fp-bound 0035-n31-watch-bt-product-id \
          0036-n31-dma-page-zero-copy 0037-n31-zero-page-pool 0038-n31-avc-engine 0039-n31-iosurface-planes 0040-n31-vsync-candrop 0041-n31-aks-lock-state 0042-n31-jetsam-ladder 0043-n31-timebase-watchos2 0045-n31-load-context-tls \
-         0053-n31-framelog-gate 0054-n31-aks-wrap-keyclass 0055-n31-sysp0-probe 0056-n31-fcntl-lock-timeout; do
+         0053-n31-framelog-gate 0054-n31-aks-wrap-keyclass 0055-n31-sysp0-probe 0056-n31-fcntl-lock-timeout \
+         0069-n31-blit-slab-align; do
     patch -p1 --forward --no-backup-if-mismatch < "$repo/watchos/patches/$p.patch" > /dev/null
 done
 # N31_EXTRA_PATCHES: more patch files on top, absolute paths separated by ':', for an A/B kernel;

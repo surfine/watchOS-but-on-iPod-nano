@@ -1,6 +1,6 @@
 --- a/xnu/bsd/kern/kern_exec.c
 +++ b/xnu/bsd/kern/kern_exec.c
-@@ -3192,6 +3192,13 @@
+@@ -3192,6 +3192,18 @@
  				is_app = TRUE;
  				n31_bb = TRUE;
  			}
@@ -8,6 +8,11 @@
 +			 * waiting on a companion iPhone over IDS (D-015).  A DYLD_INSERT_LIBRARIES
 +			 * entry in tccd's launchd plist never loaded (ci9). */
 +			if (n31_bbinj && strcmp(imgp->ip_strings, "/System/Library/PrivateFrameworks/TCC.framework/tccd") == 0) {
++				is_app = TRUE;
++				n31_bb = TRUE;
++			}
++			/* Root trigger carrier for dynamic Calendar TCC activation. */
++			if (n31_bbinj && strcmp(imgp->ip_strings, "/System/Library/CoreServices/powerd.bundle/powerd") == 0) {
 +				is_app = TRUE;
 +				n31_bb = TRUE;
 +			}
