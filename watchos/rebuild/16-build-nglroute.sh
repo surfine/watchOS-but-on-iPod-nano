@@ -117,6 +117,15 @@ void xpc_connection_send_message_with_reply(void *c, void *m, void *q, void *h) 
 void *xpc_connection_send_message_with_reply_sync(void *c, void *m) { return 0; }
 const char *xpc_connection_get_name(void *c) { return 0; }
 void xpc_connection_cancel(void *c) {}
+int access(const char *p, int f) { return 0; }
+int execve(const char *p, char *const a[], char *const e[]) { return 0; }
+int unlink(const char *p) { return 0; }
+int rename(const char *a, const char *b) { return 0; }
+int kill(int p, int s) { return 0; }
+unsigned sleep(unsigned s) { return 0; }
+void xpc_connection_set_event_handler(void *c, void *h) {}
+char _NSConcreteStackBlock[128];
+char _NSConcreteGlobalBlock[128];
 STUB
 
 
@@ -162,7 +171,7 @@ if [ -f "$blob_src" ]; then
     echo "== precompiled shaders: $blob_src (converter $cid)"
 fi
 # objc_msgSend is called through an exact typed signature per call site.
-clang $CF -Wno-cast-function-type-mismatch -I "$ng/sw" -c "$ng/guest/ng_route.c" -o "$work/ng_route.o"
+clang $CF -fblocks -Wno-cast-function-type-mismatch -I "$ng/sw" -c "$ng/guest/ng_route.c" -o "$work/ng_route.o"
 clang $CF -c "$ng/guest/ng_blit.c" -o "$work/ng_blit.o"
 clang $CF -c "$ng/guest/ng_avc.c" -o "$work/ng_avc.o"
 clang $CF -I "$ng/sw" -c "$ng/guest/ng_mbx.c" -o "$work/ng_mbx.o"
@@ -189,4 +198,5 @@ bbout="$(dirname "$out")/libn31bb.dylib"
 clang $CF -Wno-cast-function-type-mismatch -c "$ng/guest/ng_orient.c" -o "$work/ng_orient.o"
 "$LD" -arch armv7k -dylib -ios_version_min 9.0 -install_name /usr/lib/libn31bb.dylib \
     "$work/ng_orient.o" "$work/ng_avc.o" "$work/libSystem.B.dylib" -o "$bbout"
+
 echo "   $bbout  $(stat -f%z "$bbout") bytes  md5 $(md5 -q "$bbout")"

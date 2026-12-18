@@ -18,7 +18,7 @@ repo="$(cd "$here/../.." && pwd)"
 root="$(cd "$repo/.." && pwd)"
 work=/private/tmp/n31all
 # N31_SERIAL / N31_DEBUG allow a quiet kernel variant; defaults keep the diagnostic console.
-BOOTARGS="rd=disk0 serial=${N31_SERIAL:-3} debug=${N31_DEBUG:-0x144} ios_ver=9 n31_native=1 n31_wq_p80=0 n31_board=N27aAP/Watch1,1 n31_armv7k=1 n31_cpusubtype=12 n31_shim_sctl=1 n31_cpu_mhz=684 n31_bbinj=1 n31_volcrown=10 nb06_l2s=1 n31_blitpool=3 n31_avc=1 n31_js_ladder=1${N31_BOOTARGS_EXTRA:+ $N31_BOOTARGS_EXTRA}"   # n31_avc/n31_js_ladder match the release bundle; N31_BOOTARGS_EXTRA adds experiment switches
+BOOTARGS="rd=disk0 serial=${N31_SERIAL:-3} debug=${N31_DEBUG:-0x144} ios_ver=9 n31_native=1 n31_wq_p80=0 n31_board=N27aAP/Watch1,1 n31_armv7k=1 n31_cpusubtype=12 n31_shim_sctl=1 n31_cpu_mhz=684 n31_bbinj=1 n31_volcrown=10 nb06_l2s=1 n31_blitpool=4 n31_avc=1 n31_js_ladder=1${N31_BOOTARGS_EXTRA:+ $N31_BOOTARGS_EXTRA}"   # n31_avc/n31_js_ladder match the release bundle; N31_BOOTARGS_EXTRA adds experiment switches
 
 rm -rf "$work"; mkdir -p "$work"
 cp -c -R "$root/build/2.1-kernel" "$work/k"
@@ -32,7 +32,8 @@ for p in 0016-n31-bbinj-backboardd-inject 0017-n31-memorystatus-pressure \
          0018-n31-thread-switch-oslock 0019-n31-armv7k-mk-timer-arm 0020-n31-getattrlistbulk 0021-n31-tap-to-wake 0022-n31-user-crash-backtrace 0023-n31-tccd-inject 0024-n31-volume-crown 0025-n31-abort-backtrace 0026-n31-launchd-msg-census \
          0027-n31-jetsam-app-bands 0028-nb06-pmap-l2-share 0029-n31-copypv-user-fault 0030-n31-blit-driver 0031-n31-blit-userclient 0032-n31-accel-screenoff 0033-n31-blit-irq37 0034-n31-stk-user-fp-bound 0035-n31-watch-bt-product-id \
          0036-n31-dma-page-zero-copy 0037-n31-zero-page-pool 0038-n31-avc-engine 0039-n31-iosurface-planes 0040-n31-vsync-candrop 0041-n31-aks-lock-state 0042-n31-jetsam-ladder 0043-n31-timebase-watchos2 0045-n31-load-context-tls \
-         0053-n31-framelog-gate 0054-n31-aks-wrap-keyclass 0055-n31-sysp0-probe 0056-n31-fcntl-lock-timeout; do
+         0053-n31-framelog-gate 0054-n31-aks-wrap-keyclass 0055-n31-sysp0-probe 0056-n31-fcntl-lock-timeout \
+         0069-n31-blit-slab-align; do
     patch -p1 --forward --no-backup-if-mismatch < "$repo/watchos/patches/$p.patch" > /dev/null
 done
 # N31_EXTRA_PATCHES: more patch files on top, absolute paths separated by ':', for an A/B kernel;

@@ -4013,6 +4013,91 @@ static void install_fpscap(void)
     lb_s(g_dl_fps_o ? "ok" : "missing"); lb_flush();
 }
 
+static void warm_xpc_once(void *ctx) {
+    (void)ctx;
+    void *mq = dlsym((void *)-2, "_dispatch_main_q");
+    void (*resume)(void *) = (void (*)(void *))dlsym((void *)-2, "xpc_connection_resume");
+    if (!mq || !resume) {
+        ngl_logf_once("warmxpc-miss", "[NGL] warmxpc: missing queue or resume");
+        return;
+    }
+    void *c1 = xpc_connection_create_mach_service("com.apple.calaccessd", mq, 0);
+    void *c2 = xpc_connection_create_mach_service("com.apple.medialibraryd.xpc", mq, 0);
+    void *c3 = xpc_connection_create_mach_service("com.apple.calaccessd.xpc", mq, 0);
+    extern void xpc_connection_set_event_handler(void *, void (^)(void *));
+    void *(*mkdict)(void *, void *, unsigned long) = (void *(*)(void *, void *, unsigned long))dlsym((void *)-2, "xpc_dictionary_create");
+    void (*sendmsg)(void *, void *) = (void (*)(void *, void *))dlsym((void *)-2, "xpc_connection_send_message");
+    if (c1) { xpc_connection_set_event_handler(c1, ^(void *ev) { (void)ev; }); resume(c1); }
+    if (c2) { xpc_connection_set_event_handler(c2, ^(void *ev) { (void)ev; }); resume(c2); }
+    if (c3) { xpc_connection_set_event_handler(c3, ^(void *ev) { (void)ev; }); resume(c3); }
+    if (mkdict && sendmsg) {
+        void *m = mkdict(0, 0, 0);
+        if (m) { if (c1) sendmsg(c1, m); if (c2) sendmsg(c2, m); if (c3) sendmsg(c3, m); }
+    }
+    ngl_logf_once("warmxpc-created", "[NGL] warmxpc: connections created");
+    ngl_logf_once("warmxpc-resumed", "[NGL] warmxpc: connections resumed");
+}
+
+/* Photos guard: with tccd + assetsd but no paired iPhone, NanoPhotos' locket
+ * observer keeps reconnecting to com.apple.nanophotos.progress and makes
+ * Carousel/launchd spin.  Stop that notification handler; local faces stay. */
+static IMP g_npto_sync_o;
+static void hook_npto_sync(id self, SEL cmd) { (void)self; (void)cmd; }
+static void install_photosguard(void) {
+    Class c = p_getClass("NPTOLocketSyncObserver");
+    if (!c) { lg("photosguard: class not found"); return; }
+    g_npto_sync_o = p_replace(c, SELR("_syncNotificationHandler"), (IMP)hook_npto_sync, "v@:");
+    lg(g_npto_sync_o ? "photosguard: _syncNotificationHandler disabled" : "photosguard: method not found");
+}
+
+static void trigger_tcc_on_calendar(void) {
+    {
+        int fd = p_open("/tmp/n31_tcc_on", 0x601, 0666);
+        if (fd >= 0) { p_write(fd, "1", 1); p_close(fd); lg("dyn tcc: trigger file written"); }
+    }
+    {
+        int (*acc)(const char *, int) = (int (*)(const char *, int))dlsym((void *)-2, "access");
+        int (*uslp)(unsigned) = (int (*)(unsigned))dlsym((void *)-2, "usleep");
+        for (int i = 0; acc && i < 100; i++) {
+            if (acc("/tmp/n31_tcc_ready", 0) == 0) break;
+            if (uslp) uslp(100000);
+        }
+        if (uslp) uslp(500000);
+    }
+}
+
+static void (*g_cal_vwa_orig)(id, SEL, signed char);
+static void hook_cal_view_will_appear(id self, SEL cmd, signed char animated) {
+    id app = MSG(id, id, SEL)((id)p_getClass("UIApplication"), SELR("sharedApplication"));
+    long st = app ? MSG(long, id, SEL)(app, SELR("applicationState")) : 2;
+    if (st == 0) trigger_tcc_on_calendar();
+    if (g_cal_vwa_orig) ((void (*)(id, SEL, signed char))g_cal_vwa_orig)(self, cmd, animated);
+}
+static void install_cal_trigger_hook(void) {
+    Class vc = p_getClass("UIViewController");
+    if (!vc) { lg("dyn tcc: UIViewController missing"); return; }
+    g_cal_vwa_orig = (void (*)(id, SEL, signed char))p_replace(vc, SELR("viewWillAppear:"), (IMP)hook_cal_view_will_appear, "v12@0:4c8");
+    lg(g_cal_vwa_orig ? "dyn tcc: viewWillAppear hook installed" : "dyn tcc: viewWillAppear hook failed");
+}
+
+static void install_cal_foreground_observer(void) {
+    Class nc = p_getClass("NSNotificationCenter");
+    if (!nc || !p_msg) { lg("dyn tcc: NSNotificationCenter missing"); return; }
+    id center = ((id (*)(id, SEL))p_msg)((id)nc, SELR("defaultCenter"));
+    id name = 0;
+    void **gp = (void **)dlsym((void *)-2, "UIApplicationWillEnterForegroundNotification");
+    if (gp && *gp) name = (id)*gp;
+    if (!name) {
+        Class sc = p_getClass("NSString");
+        if (sc) name = ((id (*)(id, SEL, const char *))p_msg)((id)sc, SELR("stringWithUTF8String:"), "UIApplicationWillEnterForegroundNotification");
+    }
+    if (!center || !name) { lg("dyn tcc: foreground notification unavailable"); return; }
+    void (^blk)(id) = ^(id n) { (void)n; trigger_tcc_on_calendar(); };
+    void (*add)(id, SEL, id, id, id, void (^)(id)) = (void (*)(id, SEL, id, id, id, void (^)(id)))p_msg;
+    add(center, SELR("addObserverForName:object:queue:usingBlock:"), name, 0, 0, blk);
+    lg("dyn tcc: foreground observer installed");
+}
+
 __attribute__((constructor)) static void ng_route_init(void) {
     RS(p_open, "open"); RS(p_write, "write"); RS(p_read, "read"); RS(p_close, "close");
     if (!p_open || !p_read || !p_close || !p_write) return;
@@ -4031,7 +4116,7 @@ __attribute__((constructor)) static void ng_route_init(void) {
         g_orb_carousel = streq(pn, "Carousel") ? 1 : 0;
         if (!(flags & 256)) {
             install_orblp(0);   /* every injected process, Carousel included; logging hooks come later */
-            if (streq(pn, "NanoCalendar")) install_icsimport();
+            if (streq(pn, "NanoCalendar")) { trigger_tcc_on_calendar(); install_icsimport(); install_cal_trigger_hook(); install_cal_foreground_observer(); }
         }
         /* uidump is a measurement tool: keep it available even when orblp is disabled. */
         if (flags & 2097152) install_uidump();
@@ -4174,8 +4259,17 @@ __attribute__((constructor)) static void ng_route_init(void) {
     if (flags & (131072 | 262144)) install_geolog();
     if (flags & 8) { g_memwarn_on = 1; lg("memwarn armed: UIKit memory warning every +6 MB of ngl heap past 8 MB"); }
     if (!(flags & 1)) { lg("nglr not in the flag: GL left on the stock stack"); return; }
+    {
+        void (*daf)(unsigned long long, void *, void *, void (*)(void *)) =
+            (void (*)(unsigned long long, void *, void *, void (*)(void *)))dlsym((void *)-2, "dispatch_after_f");
+        unsigned long long (*dtime)(unsigned long long, long long) =
+            (unsigned long long (*)(unsigned long long, long long))dlsym((void *)-2, "dispatch_time");
+        void *mq = dlsym((void *)-2, "_dispatch_main_q");
+        if (daf && dtime && mq) daf(dtime(0, 30000000000LL), mq, 0, warm_xpc_once);
+    }
     install_gl_routes();
     install_eagl_routes();
+    install_photosguard();
     if (flags & 2048) install_ctxrr();
     lg("install complete");
 }

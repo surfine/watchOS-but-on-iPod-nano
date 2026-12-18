@@ -190,13 +190,13 @@ if [ -n "${N31_STANDALONE:-}" ]; then
     # (NanoMusicCore NMCDefaults: domain com.apple.mobileipod, key PlaybackSource, Remote = iPhone,
     # the default, Local = the watch's own synced library).  With Remote and no iPhone,
     # My Music stays disabled (mu5).
-    if [ -n "${N31_MUSIC_SOURCE:-}" ]; then
+    if [ -n "${N31_MUSIC_SOURCE:-Local}" ]; then
         mp="$pd/com.apple.mobileipod.plist"
         [ -f "$mp" ] || plutil -create binary1 "$mp"
-        plutil -replace PlaybackSource -string "$N31_MUSIC_SOURCE" "$mp"
+        plutil -replace PlaybackSource -string "${N31_MUSIC_SOURCE:-Local}" "$mp"
         chown 501:501 "$mp" 2>/dev/null || true
         chmod 600 "$mp"
-        echo "== standalone: com.apple.mobileipod PlaybackSource=$N31_MUSIC_SOURCE"
+        echo "== standalone: com.apple.mobileipod PlaybackSource=${N31_MUSIC_SOURCE:-Local}"
     fi
 fi
 # N31_AUTOSCREENOFF=<seconds>: how long the screen stays on after the last touch.  This is
