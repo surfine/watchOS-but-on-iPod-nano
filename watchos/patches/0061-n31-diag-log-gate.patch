@@ -1,0 +1,89 @@
+--- a/xnu/pexpert/arm/pe_s5l8740_n31.c
++++ b/xnu/pexpert/arm/pe_s5l8740_n31.c
+@@ -809,6 +809,19 @@
+     return cached;
+ }
+ 
++/* Boot-arg gated periodic diagnostic log switch ("n31_diag=1", default off).
++ * N31-HB / N31-PROF / N31-DMA are silent unless this is set; the core counters,
++ * stack sampler and DVFS logic still run. */
++int n31_diag_enabled(void)
++{
++    static int cached = -1;
++    if (cached < 0) {
++        int v = 0;
++        cached = (PE_parse_boot_argn("n31_diag", &v, sizeof(v)) && v != 0) ? 1 : 0;
++    }
++    return cached;
++}
++
+ /* Boot-arg gated per-frame diagnostic log switch ("n31_framelog=1", default off) */
+ int n31_framelog_enabled(void)
+ {
+@@ -1591,7 +1604,8 @@
+             n31_zpager_get_stats(&zst);
+             arm_saved_state_t *st = (arm_saved_state_t *)context;
+             void *bp = current_task() ? get_bsdtask_info(current_task()) : NULL;
+-            kprintf("[N31-HB t=%us] free=%u act=%u inact=%u wire=%u thr=%u z=%u/%u(%ue,0=%u,po=%u,pi=%u) proc=%s(%d) pc=0x%08x\n",
++            if (n31_diag_enabled())
++                kprintf("[N31-HB t=%us] free=%u act=%u inact=%u wire=%u thr=%u z=%u/%u(%ue,0=%u,po=%u,pi=%u) proc=%s(%d) pc=0x%08x\n",
+                     gN31TickCount / gN31TickHz,
+                     vm_page_free_count, vm_page_active_count,
+                     vm_page_inactive_count, vm_page_wire_count,
+@@ -1615,7 +1629,8 @@
+                 }
+                 top_idx[r] = bi;
+             }
+-            kprintf("[N31-PROF] cpu=%uMHz idle:%u%% usr:%u%% krn:%u%% | flt=%u ex=%u(%s) blk_r=%u(%uK,%ums) blk_w=%u mbx=%u(%ums) disp=%u(%ums) | top=%s:%u%% %s:%u%% %s:%u%%\n",
++            if (n31_diag_enabled())
++                kprintf("[N31-PROF] cpu=%uMHz idle:%u%% usr:%u%% krn:%u%% | flt=%u ex=%u(%s) blk_r=%u(%uK,%ums) blk_w=%u mbx=%u(%ums) disp=%u(%ums) | top=%s:%u%% %s:%u%% %s:%u%%\n",
+                     gN31CpuMhz,
+                     (gN31ProfIdleTicks * 100u) / tot,
+                     (gN31ProfUsrTicks  * 100u) / tot,
+--- a/xnu/iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/n31_dma_hw.c
++++ b/xnu/iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/n31_dma_hw.c
+@@ -32,6 +32,8 @@
+ #include <libkern/OSAtomic.h>
+ #include <string.h>
+ 
++extern int n31_diag_enabled(void);
++
+ extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
+ extern void clean_dcache_region(vm_offset_t va, unsigned length);
+ extern void cleanflush_dcache_region(vm_offset_t va, unsigned length);
+@@ -82,7 +84,7 @@
+ 	gDma = ml_io_map(N31_DMA2_PHYS, 0x1000u);
+ 	gZeroPhys = (uint32_t)kvtophys((vm_offset_t)gZeroPage);
+ 	if (!gDma || !gZeroPhys) {
+-		kprintf("[N31-DMA] init failed (regs 0x%lx, zero page phys 0x%x): CPU only\n",
++		if (n31_diag_enabled()) kprintf("[N31-DMA] init failed (regs 0x%lx, zero page phys 0x%x): CPU only\n",
+ 		        (unsigned long)gDma, gZeroPhys);
+ 		n31_dma_mode = 0;
+ 		return;
+@@ -91,7 +93,7 @@
+ 	clean_dcache_region((vm_offset_t)gZeroPage, PAGE_SIZE);
+ 	CR(0x10) = 0u;
+ 	R(0x08) = 1u << CH;
+-	kprintf("[N31-DMA] engine 2 ch %u, mode %d (%s), zero page phys 0x%08x\n", CH, n31_dma_mode,
++	if (n31_diag_enabled()) kprintf("[N31-DMA] engine 2 ch %u, mode %d (%s), zero page phys 0x%08x\n", CH, n31_dma_mode,
+ 	        n31_dma_mode >= 2 ? "verify" : "dma", gZeroPhys);
+ }
+ 
+@@ -103,7 +105,7 @@
+ 	if (!gSt.last_s) { gSt.last_s = (uint32_t)secs; return; }
+ 	if ((uint32_t)secs - gSt.last_s < 10u) return;
+ 	gSt.last_s = (uint32_t)secs;
+-	kprintf("[N31-DMA] 10s: cpu zero %u copy %u | dma zero %u copy %u | fallback busy %u timeout %u err %u"
++	if (n31_diag_enabled()) kprintf("[N31-DMA] 10s: cpu zero %u copy %u | dma zero %u copy %u | fallback busy %u timeout %u err %u"
+ 	        " | verify bad %u seq bad %u (pages of %u B)\n",
+ 	        gSt.cpu_zero, gSt.cpu_copy, gSt.dma_zero, gSt.dma_copy, gSt.fb_busy, gSt.fb_timeout,
+ 	        gSt.fb_err, gSt.verify_bad, gSt.seq_bad, (unsigned)PAGE_SIZE);
+@@ -153,7 +155,7 @@
+ 	for (unsigned i = 0; i < PAGE_SIZE / 4u; i++) {
+ 		if (d[i] != (zero ? 0u : s[i])) {
+ 			if (gSt.verify_bad++ < 8)
+-				kprintf("[N31-DMA] VERIFY %s mismatch pa 0x%08x word %u: 0x%08x\n",
++				if (n31_diag_enabled()) kprintf("[N31-DMA] VERIFY %s mismatch pa 0x%08x word %u: 0x%08x\n",
+ 				        zero ? "zero" : "copy", dst_pa, i, d[i]);
+ 			return;
+ 		}

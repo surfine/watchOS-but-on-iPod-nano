@@ -1421,7 +1421,18 @@ void ngl_glClear(unsigned mask) {
         int all = C->cmask[0] && C->cmask[1] && C->cmask[2] && C->cmask[3];
         uint32_t px = (uint32_t)v[0] | (uint32_t)v[1] << 8 | (uint32_t)v[2] << 16 | (uint32_t)v[3] << 24;
         if (all && g_hw && g_hw->fill && T.cw == T.w && T.ch == T.h && g_hw->fill(T.color, T.cw, T.ch, x0, y0, x1, y1, px)) C->st.hw_clear_px += (unsigned long long)(x1 - x0) * (unsigned long long)(y1 - y0);
-        else for (int y = y0; y < y1; y++) {
+        else if (all && !ngl_clearfast_disable && (((uintptr_t)T.color & 3u) == 0u)) {
+            /* Fast path: full colour mask and 4-byte aligned target.  One 32-bit
+             * store per pixel (same little-endian RGBA value as the byte loop). */
+            uint8_t *row = T.color + ((long)y0 * T.w + x0) * 4;
+            for (int y = y0; y < y1; y++) {
+                uint32_t *q = (uint32_t *)row;
+                int n = x1 - x0;
+                while (n >= 4) { q[0] = q[1] = q[2] = q[3] = px; q += 4; n -= 4; }
+                while (n-- > 0) *q++ = px;
+                row += (long)T.w * 4;
+            }
+        } else for (int y = y0; y < y1; y++) {
             uint8_t *p = T.color + ((long)y * T.w + x0) * 4;
             for (int x = x0; x < x1; x++, p += 4) for (int k = 0; k < 4; k++) if (C->cmask[k]) p[k] = v[k];
         }
@@ -2172,10 +2183,13 @@ typedef struct rstate {
     int rect_tri;         /* stats: this triangle is half of a screen-aligned rectangle */
     int ctex;             /* FS is out = vec4 * texture2D(unit, uv): run without the VM (ngsl_match_ctex) */
     ngsl_ctex cm; const tex *ct; int clin;   /* its registers, the bound texture (NULL: samples 0,0,0,1), GL_LINEAR */
+    int blendfast;        /* common UI blend: GL_ONE / GL_ONE_MINUS_SRC_ALPHA, GL_FUNC_ADD, full mask */
 } rstate;
 int ngl_ctex_disable;    /* nonzero: always run the VM (A/B) */
 int ngl_ctex_check;      /* > 0: also run the VM on a copy and compare, this many fragments */
 void (*ngl_ctex_report)(int same);
+int ngl_clearfast_disable;  /* A/B: disable full-mask 32-bit clear */
+int ngl_blendfast_disable;  /* A/B: disable GL_ONE/GL_ONE_MINUS_SRC_ALPHA blend fast path */
 
 static float bf(unsigned f, int ch, const float *s, const float *d, const float *k) {
     switch (f) {
@@ -2294,7 +2308,13 @@ shaded:
     for (int k = 0; k < 4; k++) s[k] = src[k] < 0 ? 0 : src[k] > 1 ? 1 : src[k];
     if (C->en_blend) {
         float d[4] = { dp[0] / 255.f, dp[1] / 255.f, dp[2] / 255.f, dp[3] / 255.f };
-        for (int k = 0; k < 4; k++) {
+        if (R->blendfast) {
+            /* GL_ONE / GL_ONE_MINUS_SRC_ALPHA, GL_FUNC_ADD: sf=1, df=1-srcA.
+             * Same arithmetic order and f2u8 conversion as the generic path. */
+            float a = 1.f - s[3];
+            out[0] = s[0] + d[0] * a; out[1] = s[1] + d[1] * a;
+            out[2] = s[2] + d[2] * a; out[3] = s[3] + d[3] * a;
+        } else for (int k = 0; k < 4; k++) {
             int a = k == 3;
             float sf = bf(C->blend_src[a], k, s, d, C->blend_c), df = bf(C->blend_dst[a], k, s, d, C->blend_c);
             float v;
@@ -2405,16 +2425,22 @@ int ngl_rect_report(int i, char *b, int cap) {
 
 /* Program census (ngl_prog_report): shaded fragments per fragment program and blend state over
  * every draw, to size what a fixed-function (MBX texenv) path could take. 48 keys. */
+int ngl_mbx_rej_enabled;
+unsigned long ngl_mbx_rej[16];
+static const char *const mbx_rej_name[16] = {
+    "nohook", "noctex", "nolin", "blend", "depth", "cmask", "wrap", "texsize",
+    "target", "geom", "clip", "rect", "tri", "dup", "corner", "empty" };
 typedef struct prog_key { const ngsl_shader *fs; uint64_t phash; int ncode, blend; unsigned bs, bd;
-                          unsigned long long frags; unsigned draws; } prog_key;
+                          unsigned long long frags; unsigned draws; unsigned long mbx_rej[16]; } prog_key;
 static prog_key g_pk[48]; static int g_npk; static unsigned long long g_pk_other;
+static prog_key *g_pk_key;
 static void prog_census_begin(ngl_ctx *C, const ngsl_shader *FS) {
     unsigned bs = C->en_blend ? C->blend_src[0] : 0, bd = C->en_blend ? C->blend_dst[0] : 0;
     prog_key *k = NULL;
     for (int i = 0; i < g_npk; i++) if ((FS->phash ? g_pk[i].phash == FS->phash : g_pk[i].fs == FS) && g_pk[i].blend == C->en_blend && g_pk[i].bs == bs && g_pk[i].bd == bd) { k = &g_pk[i]; break; }
     if (!k && g_npk < 48) { k = &g_pk[g_npk++]; k->fs = FS; k->phash = FS->phash; k->ncode = FS->ncode; k->blend = C->en_blend; k->bs = bs; k->bd = bd; }
-    if (!k) { g_pk_cur = &g_pk_other; return; }
-    k->draws++; g_pk_cur = &k->frags;
+    if (!k) { g_pk_cur = &g_pk_other; g_pk_key = NULL; return; }
+    k->draws++; g_pk_cur = &k->frags; g_pk_key = k;
 }
 int ngl_prog_report(int i, char *b, int cap) {
     if (cap < 2) return 0;
@@ -2426,6 +2452,16 @@ int ngl_prog_report(int i, char *b, int cap) {
     n = rk_put(b, n, cap, " fs "); n = rk_num(b, n, cap, k->phash, 16);
     n = rk_put(b, n, cap, " ncode "); n = rk_num(b, n, cap, (unsigned)k->ncode, 10);
     n = rk_put(b, n, cap, k->blend ? " blend " : " noblend"); if (k->blend) { n = rk_num(b, n, cap, k->bs, 16); n = rk_put(b, n, cap, "/"); n = rk_num(b, n, cap, k->bd, 16); }
+    if (ngl_mbx_rej_enabled) {
+        int any = 0;
+        for (int r = 0; r < 16; r++) if (k->mbx_rej[r]) {
+            n = rk_put(b, n, cap, any ? "," : " mbxrej ");
+            n = rk_put(b, n, cap, mbx_rej_name[r]);
+            n = rk_put(b, n, cap, ":");
+            n = rk_num(b, n, cap, k->mbx_rej[r], 10);
+            any = 1;
+        }
+    }
     return 1;
 }
 
@@ -2608,6 +2644,27 @@ int (*ngl_mbx_draw)(const ngl_mbx_quad *q, int copy);
 void (*ngl_mbx_compare)(const ngl_mbx_quad *q, int ring_changed);
 int ngl_mbx_check;
 unsigned long ngl_mbx_stats[4];
+
+static void mbx_note_rej(int why)
+{
+    ngl_mbx_rej[why]++;
+    if (g_pk_key) g_pk_key->mbx_rej[why]++;
+}
+
+int ngl_mbx_rej_report(char *b, int cap)
+{
+    if (cap < 2) return 0;
+    int n = 0;
+    n = rk_put(b, n, cap, "offered "); n = rk_num(b, n, cap, ngl_mbx_stats[0], 10);
+    n = rk_put(b, n, cap, " drawn "); n = rk_num(b, n, cap, ngl_mbx_stats[1], 10);
+    n = rk_put(b, n, cap, " hookrej "); n = rk_num(b, n, cap, ngl_mbx_stats[2], 10);
+    n = rk_put(b, n, cap, " compared "); n = rk_num(b, n, cap, ngl_mbx_stats[3], 10);
+    for (int r = 0; r < 16; r++) if (ngl_mbx_rej[r]) {
+        n = rk_put(b, n, cap, " | "); n = rk_put(b, n, cap, mbx_rej_name[r]);
+        n = rk_put(b, n, cap, " "); n = rk_num(b, n, cap, ngl_mbx_rej[r], 10);
+    }
+    return 1;
+}
 static uint8_t mbx_u8(float c) { return (uint8_t)(c <= 0.f ? 0 : c >= 1.f ? 255 : (int)(c * 255.f + 0.5f)); }
 /* 1-pixel ring around [x0,x1) x [y0,y1), clipped to the draw's clip rect; returns its length */
 static int mbx_ring(const rstate *R, const ngl_mbx_quad *q, uint32_t *out, int cap) {
@@ -2624,28 +2681,33 @@ static int mbx_ring(const rstate *R, const ngl_mbx_quad *q, uint32_t *out, int c
 /* 1: the draw was done by MBX (skip the CPU); 0: rasterize on the CPU (*chk set: compare after) */
 static int mbx_try(rstate *R, const vout *verts, int count, unsigned mode, ngl_mbx_quad *q) {
     ngl_ctx *C = R->C;
-    if (!ngl_mbx_draw || !R->ctex || !R->ct || !R->clin) return 0;
-    if (C->en_blend || C->en_depth || C->en_stencil || !C->cmask[0] || !C->cmask[1] || !C->cmask[2] || !C->cmask[3]) return 0;
+#define MBX_REJ(code) do { if (ngl_mbx_rej_enabled) mbx_note_rej(code); return 0; } while (0)
+    if (!ngl_mbx_draw) MBX_REJ(0);
+    if (!R->ctex || !R->ct) MBX_REJ(1);
+    if (!R->clin) MBX_REJ(2);
+    if (C->en_blend) MBX_REJ(3);
+    if (C->en_depth || C->en_stencil) MBX_REJ(4);
+    if (!C->cmask[0] || !C->cmask[1] || !C->cmask[2] || !C->cmask[3]) MBX_REJ(5);
     const tex *t = R->ct;
-    if (t->wrap_s != GL_CLAMP_TO_EDGE || t->wrap_t != GL_CLAMP_TO_EDGE || !t->img[0][0]) return 0;
-    if (t->w[0][0] < 1 || t->h[0][0] < 1 || t->w[0][0] > 1024 || t->h[0][0] > 1024) return 0;
-    if (!R->T.color || R->T.cw < R->T.w) return 0;
-    if (!((mode == GL_TRIANGLE_STRIP || mode == GL_TRIANGLE_FAN) && count == 4) && !(mode == GL_TRIANGLES && count == 6)) return 0;
+    if (t->wrap_s != GL_CLAMP_TO_EDGE || t->wrap_t != GL_CLAMP_TO_EDGE || !t->img[0][0]) MBX_REJ(6);
+    if (t->w[0][0] < 1 || t->h[0][0] < 1 || t->w[0][0] > 1024 || t->h[0][0] > 1024) MBX_REJ(7);
+    if (!R->T.color || R->T.cw < R->T.w) MBX_REJ(8);
+    if (!((mode == GL_TRIANGLE_STRIP || mode == GL_TRIANGLE_FAN) && count == 4) && !(mode == GL_TRIANGLES && count == 6)) MBX_REJ(9);
     /* window positions; one 1/w; two distinct x and two distinct y */
     float wx[6], wy[6], wz, iw[6];
     for (int i = 0; i < count; i++) {
-        if (!(verts[i].clip[3] > 0.f)) return 0;
-        for (int pl = 0; pl < 6; pl++) if (!(plane_dist(verts[i].clip, pl) >= 0)) return 0;
+        if (!(verts[i].clip[3] > 0.f)) MBX_REJ(10);
+        for (int pl = 0; pl < 6; pl++) if (!(plane_dist(verts[i].clip, pl) >= 0)) MBX_REJ(10);
         to_window(R, verts[i].clip, &wx[i], &wy[i], &wz, &iw[i]);
-        if (iw[i] != iw[0]) return 0;
+        if (iw[i] != iw[0]) MBX_REJ(10);
     }
     float xa = wx[0], xb = wx[0], ya = wy[0], yb = wy[0];
     for (int i = 1; i < count; i++) { if (wx[i] < xa) xa = wx[i]; if (wx[i] > xb) xb = wx[i]; if (wy[i] < ya) ya = wy[i]; if (wy[i] > yb) yb = wy[i]; }
-    if (!(xa < xb && ya < yb)) return 0;
+    if (!(xa < xb && ya < yb)) MBX_REJ(11);
     int corner[6], seen[4] = { -1, -1, -1, -1 };
     for (int i = 0; i < count; i++) {
         int cx = wx[i] == xa ? 0 : wx[i] == xb ? 1 : -1, cy = wy[i] == ya ? 0 : wy[i] == yb ? 2 : -1;
-        if (cx < 0 || cy < 0) return 0;
+        if (cx < 0 || cy < 0) MBX_REJ(11);
         corner[i] = cx + cy;
     }
     /* the triangles: each has three distinct corners and the two missing corners are opposite */
@@ -2657,10 +2719,10 @@ static int mbx_try(rstate *R, const vout *verts, int count, unsigned mode, ngl_m
     for (int k = 0; k < nt; k++) {
         int m = 0;
         for (int j = 0; j < 3; j++) m |= 1 << corner[tri[k][j]];
-        if (m != 0xe && m != 0xd && m != 0xb && m != 0x7) return 0;
+        if (m != 0xe && m != 0xd && m != 0xb && m != 0x7) MBX_REJ(12);
         miss[k] = m == 0xe ? 0 : m == 0xd ? 1 : m == 0xb ? 2 : 3;
     }
-    if ((miss[0] ^ miss[1]) != 3) return 0;
+    if ((miss[0] ^ miss[1]) != 3) MBX_REJ(12);
     /* per corner: uv and colour; duplicates must agree (the quad is affine in them) */
     int other = R->cm.a == R->cm.tex ? R->cm.b : R->cm.a;
     float *FR = R->FR;
@@ -2672,9 +2734,9 @@ static int mbx_try(rstate *R, const vout *verts, int count, unsigned mode, ngl_m
         uint8_t c[4] = { mbx_u8(FR[other]), mbx_u8(FR[other + 1]), mbx_u8(FR[other + 2]), mbx_u8(FR[other + 3]) };
         int k = corner[i];
         if (seen[k] < 0) { seen[k] = i; q->u[k] = u; q->v[k] = v; memcpy(q->col[k], c, 4); }
-        else if (q->u[k] != u || q->v[k] != v || memcmp(q->col[k], c, 4)) return 0;
+        else if (q->u[k] != u || q->v[k] != v || memcmp(q->col[k], c, 4)) MBX_REJ(13);
     }
-    for (int k = 0; k < 4; k++) if (seen[k] < 0) return 0;
+    for (int k = 0; k < 4; k++) if (seen[k] < 0) MBX_REJ(14);
     q->uv01 = 1;
     for (int k = 0; k < 4; k++) if (!(q->u[k] >= 0.f && q->u[k] <= 1.f && q->v[k] >= 0.f && q->v[k] <= 1.f)) q->uv01 = 0;
     q->cpu_us = 0;
@@ -2686,9 +2748,10 @@ static int mbx_try(rstate *R, const vout *verts, int count, unsigned mode, ngl_m
     q->cy0 = (int)ceilf(ya - 0.5f); q->cy1 = (int)ceilf(yb - 0.5f);
     if (q->cx0 < R->x0) q->cx0 = R->x0; if (q->cy0 < R->y0) q->cy0 = R->y0;
     if (q->cx1 > R->x1) q->cx1 = R->x1; if (q->cy1 > R->y1) q->cy1 = R->y1;
-    if (q->cx0 >= q->cx1 || q->cy0 >= q->cy1) return 0;
+    if (q->cx0 >= q->cx1 || q->cy0 >= q->cy1) MBX_REJ(15);
     ngl_mbx_stats[0]++;
     return 1;
+#undef MBX_REJ
 }
 
 static void do_draw(unsigned mode, int count, unsigned itype, const void *indices, int first) {
@@ -2773,6 +2836,11 @@ static void do_draw(unsigned mode, int count, unsigned itype, const void *indice
             R.ctex = 1;
         }
         R.C = C; R.p = p; R.FS = FS; R.FR = FR; R.env = env; R.E = &E; R.nvary = nv;
+        R.blendfast = !ngl_blendfast_disable && C->en_blend &&
+            C->blend_src[0] == GL_ONE && C->blend_src[1] == GL_ONE &&
+            C->blend_dst[0] == GL_ONE_MINUS_SRC_ALPHA && C->blend_dst[1] == GL_ONE_MINUS_SRC_ALPHA &&
+            C->blend_eq[0] == GL_FUNC_ADD && C->blend_eq[1] == GL_FUNC_ADD &&
+            C->cmask[0] && C->cmask[1] && C->cmask[2] && C->cmask[3];
         R.x0 = C->vp[0]; R.y0 = C->vp[1]; R.x1 = C->vp[0] + C->vp[2]; R.y1 = C->vp[1] + C->vp[3];
         intersect(&R.x0, &R.y0, &R.x1, &R.y1, 0, 0, R.T.w, R.T.h);
         if (C->en_scissor) intersect(&R.x0, &R.y0, &R.x1, &R.y1, C->sc[0], C->sc[1], C->sc[2], C->sc[3]);

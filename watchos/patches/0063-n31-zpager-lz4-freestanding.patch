@@ -1,0 +1,72 @@
+--- a/xnu/osfmk/vm/lz4.h
++++ b/xnu/osfmk/vm/lz4.h
+@@ -34,7 +34,17 @@
+ */
+ /* --- Dependencies --- */
+ /* note : included before extern "C", since C++ forbids including headers within a linkage specification */
+-#include <stddef.h>   /* size_t */
++#if defined(LZ4_FREESTANDING) && (LZ4_FREESTANDING == 1)
++/* NanoVM 0063: freestanding kernel build has no stddef.h; use compiler types. */
++#  ifndef _SIZE_T
++#    define _SIZE_T
++     typedef __SIZE_TYPE__ size_t;
++#  endif
++#  ifndef _PTRDIFF_T
++#    define _PTRDIFF_T
++     typedef __PTRDIFF_TYPE__ ptrdiff_t;
++#  endif
++#endif
+ #if defined(__cplusplus) || (defined (__STDC_VERSION__) && (__STDC_VERSION__ >= 199901L) /* C99 */)
+ #  include <stdint.h>   /* private definitions */
+ #endif
+--- a/xnu/osfmk/vm/lz4.c
++++ b/xnu/osfmk/vm/lz4.c
+@@ -105,7 +105,17 @@
+ #ifdef LZ4LIB_VISIBILITY
+ #  define LZ4_CUSTOM_VISIBILITY   /* public functions may be static : see LZ4_SEPARATE_FUNCTION */
+ #endif
+-/* NanoVM 0062: kernel build has no malloc/calloc/free; stateless APIs do not need them. */
++/* NanoVM 0062/0063: freestanding kernel build; use compiler builtins, no libc headers. */
++#define LZ4_FREESTANDING 1
++#ifndef NULL
++#define NULL ((void *)0)
++#endif
++#ifndef assert
++#define assert(x) ((void)0)
++#endif
++#define LZ4_memcpy(d, s, n) __builtin_memcpy((d), (s), (n))
++#define LZ4_memset(p, v, n) __builtin_memset((p), (v), (n))
++#define LZ4_memmove(d, s, n) __builtin_memmove((d), (s), (n))
+ #define LZ4_STATIC_LINKING_ONLY_DISABLE_MEMORY_ALLOCATION 1
+ #include "lz4.h"
+ /* see also "memory routines" below */
+@@ -314,26 +324,15 @@
+ /*-************************************
+ *  Types
+ **************************************/
+-#include <limits.h>
+-#if defined(__cplusplus) || (defined (__STDC_VERSION__) && (__STDC_VERSION__ >= 199901L) /* C99 */)
+-# include <stdint.h>
++#ifndef UINT_MAX
++#define UINT_MAX __UINT_MAX__
++#endif
+   typedef unsigned char BYTE; /*uint8_t not necessarily blessed to alias arbitrary type*/
+   typedef uint16_t      U16;
+   typedef uint32_t      U32;
+   typedef  int32_t      S32;
+   typedef uint64_t      U64;
+   typedef uintptr_t     uptrval;
+-#else
+-# if UINT_MAX != 4294967295UL
+-#   error "LZ4 code (when not C++ or C99) assumes that sizeof(int) == 4"
+-# endif
+-  typedef unsigned char       BYTE;
+-  typedef unsigned short      U16;
+-  typedef unsigned int        U32;
+-  typedef   signed int        S32;
+-  typedef unsigned long long  U64;
+-  typedef size_t              uptrval;   /* generally true, except OpenVMS-64 */
+-#endif
+ 
+ #if defined(__x86_64__)
+   typedef U64    reg_t;   /* 64-bits in x32 mode */

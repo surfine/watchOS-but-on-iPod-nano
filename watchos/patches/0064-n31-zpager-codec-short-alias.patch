@@ -1,0 +1,12 @@
+--- a/xnu/osfmk/vm/n31_zpager.c
++++ b/xnu/osfmk/vm/n31_zpager.c
+@@ -1167,7 +1167,8 @@
+     {
+         uint32_t zcodec = 1u;
+         uint32_t zaccel = 4u;
+-        PE_parse_boot_argn("n31_zcodec", &zcodec, sizeof(zcodec));
++        if (!PE_parse_boot_argn("n31_zcodec", &zcodec, sizeof(zcodec)))
++            PE_parse_boot_argn("z", &zcodec, sizeof(zcodec));   /* short alias for 256-byte bootargs */
+         PE_parse_boot_argn("n31_zaccel", &zaccel, sizeof(zaccel));
+         if (zaccel < 1u) zaccel = 4u;
+         if (zaccel > 12u) zaccel = 12u;

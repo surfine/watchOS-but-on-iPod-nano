@@ -1,0 +1,53 @@
+--- a/xnu/iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/IOS7LeoDisplay.cpp
++++ b/xnu/iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/IOS7LeoDisplay.cpp
+@@ -2287,6 +2287,23 @@
+ }
+ #endif
+ 
++static int n31_vsync_divisor(void)
++{
++#if defined(BOARD_CONFIG_S5L8740_N31)
++    static int div = 0;
++    if (!div) {
++        int v = 1;
++        if (PE_parse_boot_argn("n31_vsync_div", &v, sizeof(v)) && v >= 1 && v <= 6)
++            div = v;
++        else
++            div = 1;
++    }
++    return div;
++#else
++    return 1;
++#endif
++}
++
+ bool IOS7LabFramebufferClient::initWithTask(task_t task, void *security,
+     UInt32 type, OSDictionary *properties)
+ {
+@@ -2332,7 +2349,7 @@
+         /* Genuine RT Time-Constraint policy (tight 1.0ms constraint) so 60 Hz VSync
+          * fires with <30us jitter even while SpringBoard RenderServer is active. */
+         AbsoluteTime p_abs, c_abs, x_abs;
+-        nanoseconds_to_absolutetime(16666667ULL, &p_abs);
++        nanoseconds_to_absolutetime(16666667ULL * (uint64_t)n31_vsync_divisor(), &p_abs);
+         nanoseconds_to_absolutetime(250000ULL, &c_abs);
+         nanoseconds_to_absolutetime(500000ULL, &x_abs);
+         uint64_t p64 = 0, c64 = 0, x64 = 0;
+@@ -2398,7 +2415,7 @@
+     IOReturn result=kIOReturnSuccess;
+     if(enabled){
+         AbsoluteTime intervalTime;
+-        clock_interval_to_absolutetime_interval(16667, NSEC_PER_USEC, &intervalTime);
++        clock_interval_to_absolutetime_interval(16667 * n31_vsync_divisor(), NSEC_PER_USEC, &intervalTime);
+         uint64_t interval = __OSAbsoluteTime(intervalTime);
+         uint64_t now = mach_absolute_time();
+ #if defined(BOARD_CONFIG_S5L8740_N31)
+@@ -2521,7 +2538,7 @@
+     OSAsyncReference64 reference;
+     uint64_t now = mach_absolute_time();
+     AbsoluteTime intervalTime;
+-    clock_interval_to_absolutetime_interval(16667, NSEC_PER_USEC, &intervalTime);
++    clock_interval_to_absolutetime_interval(16667 * n31_vsync_divisor(), NSEC_PER_USEC, &intervalTime);
+     uint64_t interval = __OSAbsoluteTime(intervalTime);
+     /* Guarantee reported VSync timestamp advances by >= interval (60.000 Hz) even if
+      * Timer B's 1 ms tick fires 1..999 us early; otherwise QuartzCore display server

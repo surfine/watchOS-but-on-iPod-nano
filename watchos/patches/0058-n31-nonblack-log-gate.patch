@@ -1,0 +1,12 @@
+--- a/xnu/iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/IOS7LeoDisplay.cpp
++++ b/xnu/iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/IOS7LeoDisplay.cpp
+@@ -3125,7 +3125,8 @@
+                     IOLockUnlock(primaryLock);
+                 }
+                 if (pick) {
+-                    IOLog("N31DIAG NONBLACK-PICK swap=%u surf=%u nonblack=%u\n", swapIdx, pick, pickNb);
++                    if (n31_debug_enabled())
++                        IOLog("N31DIAG NONBLACK-PICK swap=%u surf=%u nonblack=%u\n", swapIdx, pick, pickNb);
+                     surf = pick;
+                 } else {
+                     pick = w1ok ? w4[1] : (w3ok ? w4[3] : 0U);
