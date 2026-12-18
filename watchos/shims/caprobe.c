@@ -4052,6 +4052,68 @@ static int g_wd_thread_started = 0;
 static int g_wd_dispatched = 0;
 static char g_wd_target_name[80];
 
+/* Carousel transaction watchdog.  Besides the launch budget above, Carousel times every
+ * UI transaction (the launcher zoom into a launching app included) against its own
+ * -watchdogTimeout; when that runs out, Carousel raises "Transaction watchdog fired" and
+ * exits, which takes the launching app with it ("Terminating since there is no system
+ * app").  Under memory pressure on the emulated 684MHz CPU, Settings and Music launches
+ * outlive that timeout although the launch watchdog (scaled above) still allows them.
+ * Scale -watchdogTimeout, as the launch interval is scaled: a transaction that is really
+ * stuck still fires, only later. */
+#define N31_TXWD_MAX 8
+#define N31_TXWD_SCALE 8.0
+static void *g_txwd_cls[N31_TXWD_MAX];
+static void *g_txwd_imp[N31_TXWD_MAX];
+static int g_txwd_n;
+static unsigned g_txwd_logged;
+static double hook_tx_watchdog_timeout(void *self, void *sel)
+{
+    void *c = (self && p_object_getClass) ? p_object_getClass(self) : 0;
+    for (; c; c = p_class_getSuperclass ? p_class_getSuperclass(c) : 0) {
+        for (int i = 0; i < g_txwd_n; i++) {
+            if (g_txwd_cls[i] != c) continue;
+            double v = ((double (*)(void *, void *))g_txwd_imp[i])(self, sel);
+            double r = (v > 0.0 && v < 3600.0) ? v * N31_TXWD_SCALE : v;
+            if (g_txwd_logged++ < 16) log2("[CAP] transaction watchdog timeout ms=", (unsigned)(r * 1000.0));
+            return r;
+        }
+        if (!p_class_getSuperclass) break;
+    }
+    return 0.0;
+}
+static int g_txwd_installed;
+static void txwd_install(void)
+{
+    if (g_txwd_installed++) return;
+    if (!p_objc_getClassList || !p_class_copyMethodList || !p_method_getName || !p_sel_getName ||
+        !p_class_getName || !p_method_setImplementation || !p_method_getImplementation || !p_malloc) return;
+    int n = p_objc_getClassList(0, 0);
+    if (n <= 0 || n > 65536) return;
+    void **buf = (void **)p_malloc((unsigned long)n * sizeof(void *));
+    if (!buf) return;
+    n = p_objc_getClassList(buf, n);
+    for (int i = 0; i < n && g_txwd_n < N31_TXWD_MAX; i++) {
+        unsigned int mn = 0;
+        void *ms = p_class_copyMethodList(buf[i], &mn);
+        if (!ms) continue;
+        for (unsigned int k = 0; k < mn; k++) {
+            void *m = ((void **)ms)[k];
+            void *sel = m ? p_method_getName(m) : 0;
+            const char *nm = sel ? p_sel_getName(sel) : 0;
+            if (!nm || !streq(nm, "watchdogTimeout")) continue;
+            void *imp = p_method_getImplementation(m);
+            if (!imp) break;
+            g_txwd_cls[g_txwd_n] = buf[i];
+            g_txwd_imp[g_txwd_n] = imp;
+            g_txwd_n++;
+            p_method_setImplementation(m, (void *)hook_tx_watchdog_timeout);
+            log_s("[CAP] transaction watchdog timeout scaled on ", p_class_getName(buf[i]));
+            break;
+        }
+    }
+    log2("[CAP] transaction watchdog hooks=", (unsigned)g_txwd_n);
+}
+
 /* The install has to happen on the main thread: swizzling a Method from the
  * discovery thread races the main thread executing that very method, which is
  * exactly how try_vc_hooks() used to crash the app. */
@@ -4059,6 +4121,7 @@ static void wd_install_on_main(void *ctx)
 {
     void *cls = ctx;
     if (!cls) return;
+    txwd_install();
     if (!p_class_copyMethodList || !p_method_getName || !p_sel_getName) return;
     if (g_wd_n >= N31_WD_MAX) return;
     unsigned int mn = 0;
@@ -4671,6 +4734,43 @@ static void swizzle_classmethod(void *cls, const char *name, void **orig, void *
     log_s("[CAP] hook +[", name);
 }
 
+
+
+/* NanoMediaUI's now-playing screen builds @[ +[NMUTheme statusBarSourceIndicatorImage] ] when
+ * the playback source is unknown. That image comes from an asset catalog CoreUI cannot match
+ * here (no kMGArtworkDeviceIdiom answer), so it is nil and the array literal throws
+ * NSInvalidArgumentException as soon as playback starts. Hand back an empty image instead. */
+static void *(*orig_nmu_sbimg)(void *, void *);
+static void *g_nmu_empty_img;
+static void *hook_nmu_sbimg(void *self, void *sel)
+{
+    void *r = orig_nmu_sbimg ? orig_nmu_sbimg(self, sel) : 0;
+    if (r) return r;
+    if (!g_nmu_empty_img) {
+        void *ui = p_objc_getClass("UIImage");
+        void *a = ui ? p_objc_msgSend(ui, p_sel_registerName("alloc")) : 0;
+        g_nmu_empty_img = a ? p_objc_msgSend(a, p_sel_registerName("init")) : 0;
+        log1("[CAP] NMUTheme statusBarSourceIndicatorImage nil -> empty UIImage");
+    }
+    return g_nmu_empty_img;
+}
+
+/* A local track is playable only if -[MPMediaLibraryPlaybackItemMetadata
+ * _cachedLocalPlaybackAssetFilePathWithIntegrityCheck:YES ...] returns its file. With the check on,
+ * that needs ML3TrackPropertyVerifiedIntegrity, i.e. ML3TrackIntegrityVerify() against
+ * item_extra.integrity, a FairPlay digest (ML3TrackIntegrityCompute) that the paired phone's sync
+ * normally leaves behind. A library written on the host has no digest and FairPlay computes none
+ * here (-[ML3MusicLibrary updateTrackIntegrity] writes nothing), so every track reads as a damaged
+ * download: the method clears the cached path, deletes the .m4a and returns nil, and NanoMusic's
+ * queue ends empty ("don't have a current item after reload"). Ask for the path without the
+ * digest check; the temporary-cloud-download and streaming-quality checks still apply. */
+static void *(*orig_ml_cachedpath)(void *, void *, int, void *, void *, void *);
+static void *hook_ml_cachedpath(void *self, void *sel, int check, void *q, void *pt, void *ub)
+{
+    static int logged;
+    if (check && !logged) { logged = 1; log1("[CAP] local asset path: integrity check off"); }
+    return orig_ml_cachedpath(self, sel, 0, q, pt, ub);
+}
 
 /* dladdr() lets us name the image a return address belongs to (the 32-bit Dl_info layout is
  * four pointers, which matches the armv7 ABI). */
@@ -5852,6 +5952,30 @@ __attribute__((constructor)) static void caprobe_init(void)
         if (cbid && !streq(cbid, "com.apple.nanobuddy") && !streq(cbid, "com.apple.Setup") && !streq(cbid, "com.apple.PreBoard")) {
             /* probe word "nmnative": leave NanoMusic's playback-source and routing gates alone
              * (these three forced returns predate the measured wired-headphone route) */
+            if (streq(cbid, "com.apple.NanoMusic")) {
+                dlopen("/System/Library/PrivateFrameworks/NanoMediaUI.framework/NanoMediaUI", 2);
+                swizzle_classmethod(p_objc_getClass("NMUTheme"), "statusBarSourceIndicatorImage",
+                                    (void **)&orig_nmu_sbimg, (void *)hook_nmu_sbimg);
+                dlopen("/System/Library/Frameworks/MediaPlayer.framework/MediaPlayer", 2);
+                swizzle(p_objc_getClass("MPMediaLibraryPlaybackItemMetadata"),
+                        "_cachedLocalPlaybackAssetFilePathWithIntegrityCheck:returningAssetQuality:protectionType:usesPurchaseBundle:",
+                        (void **)&orig_ml_cachedpath, (void *)hook_ml_cachedpath);
+            }
+            if (streq(cbid, "com.apple.NanoMusic") && n31_probe_has("mpnocache")) {
+                /* Starting a local track queues setCachedLocalPlaybackAssetFilePath: writes through
+                 * medialibraryd's single writer connection; here each one takes minutes and playback
+                 * waits behind them. The base class does no caching and just calls the handler. */
+                dlopen("/System/Library/Frameworks/MediaPlayer.framework/MediaPlayer", 2);
+                void *sub = p_objc_getClass("MPMediaLibraryPlaybackItemMetadata");
+                void *base = p_objc_getClass("MPMediaPlaybackItemMetadata");
+                void *sel = p_sel_registerName("setCachedLocalPlaybackAssetFilePath:protectionType:assetQuality:withCompletionHandler:");
+                void *mb = base ? p_class_getInstanceMethod(base, sel) : 0;
+                void *ms = sub ? p_class_getInstanceMethod(sub, sel) : 0;
+                if (mb && ms && ms != mb) {
+                    p_method_setImplementation(ms, p_method_getImplementation(mb));
+                    log1("[CAP] mpnocache: local playback asset cache write skipped");
+                } else log1("[CAP] mpnocache: method missing");
+            }
             if (streq(cbid, "com.apple.NanoMusic") && n31_probe_has("nmnative")) log1("[CAP] NanoMusic: nmnative, no gate hooks");
             else if (streq(cbid, "com.apple.NanoMusic")) {
                 dlopen("/System/Library/PrivateFrameworks/NanoMusicCore.framework/NanoMusicCore", 2);

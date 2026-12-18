@@ -294,6 +294,55 @@ static void start_root_trigger(void) {
     if (pd) pd(th);
 }
 
+
+/* AudioToolbox's in-mediaserverd RPCs (AQClient_Prime and friends) wait GetMediaServerRPCTimeout()
+ * ms, a private global that defaults to 9000; past it _ReportRPCTimeout() declares mediaserverd
+ * deadlocked and abort()s it, and every AVPlayer item fails with AVErrorMediaServicesWereReset.
+ * Priming the first local track here (codec bundle load and decode under paging) takes longer
+ * than 9 s. No preference sets this value, so find the getter by its code and give the global
+ * 8x the stock value, like the other watchdogs this port scales by 8. */
+struct n31_dlinfo { const char *fname; void *fbase; const char *sname; void *saddr; };
+static void msd_scale_rpc_timeout(void) {
+    int (*da)(const void *, struct n31_dlinfo *) = (int (*)(const void *, struct n31_dlinfo *))dlsym(RTLD_DEFAULT, "dladdr");
+    void *aqp = dlsym(RTLD_DEFAULT, "AudioQueuePrime");
+    struct n31_dlinfo di = { 0, 0, 0, 0 };
+    if (!da || !aqp || !da(aqp, &di) || !di.fbase) { avc_lg("[N31] AQ rpc timeout: AudioToolbox not found", 0); return; }
+    const unsigned char *mh = (const unsigned char *)di.fbase;
+    unsigned ncmds = *(const unsigned *)(mh + 16), off = 28;
+    unsigned long text_vm = 0, sect_addr = 0, sect_size = 0;
+    for (unsigned c = 0; c < ncmds && c < 128; c++) {
+        unsigned cmd = *(const unsigned *)(mh + off), sz = *(const unsigned *)(mh + off + 4);
+        if (cmd == 1 /* LC_SEGMENT */ && !strcmp((const char *)(mh + off + 8), "__TEXT")) {
+            text_vm = *(const unsigned *)(mh + off + 24);
+            unsigned ns = *(const unsigned *)(mh + off + 48);
+            for (unsigned i = 0; i < ns; i++) {
+                const unsigned char *sc = mh + off + 56 + i * 68;
+                if (!strcmp((const char *)sc, "__text")) { sect_addr = *(const unsigned *)(sc + 32); sect_size = *(const unsigned *)(sc + 36); }
+            }
+        }
+        off += sz;
+    }
+    if (!sect_size) { avc_lg("[N31] AQ rpc timeout: no __text", 0); return; }
+    /* add r1,pc; ldr r0,[r1]; cmp.w r0,#-1; itt le; movwle r0,#9000; strle r0,[r1]; bx lr */
+    static const unsigned char tail[18] = { 0x79,0x44,0x08,0x68,0xb0,0xf1,0xff,0x3f,0xdc,0xbf,0x42,0xf2,0x28,0x30,0x08,0x60,0x70,0x47 };
+    const unsigned char *t = (const unsigned char *)((unsigned long)mh + (sect_addr - text_vm));
+    int hits = 0; volatile int *g = 0;
+    for (unsigned long i = 8; i + 18 <= sect_size; i += 2) {
+        unsigned k = 0;
+        while (k < 18 && t[i + k] == tail[k]) k++;
+        if (k < 18) continue;
+        const unsigned short *w = (const unsigned short *)(t + i - 8);
+        if ((w[0] & 0xfbf0) != 0xf240 || ((w[1] >> 8) & 15) != 1 || (w[2] & 0xfbf0) != 0xf2c0 || ((w[3] >> 8) & 15) != 1) continue;
+        unsigned lo = ((w[0] & 15) << 12) | (((w[0] >> 10) & 1) << 11) | (((w[1] >> 12) & 7) << 8) | (w[1] & 255);
+        unsigned hi = ((w[2] & 15) << 12) | (((w[2] >> 10) & 1) << 11) | (((w[3] >> 12) & 7) << 8) | (w[3] & 255);
+        g = (volatile int *)((unsigned long)(t + i) + 4 + (lo | (hi << 16)));
+        hits++;
+    }
+    if (hits != 1) { avc_lg("[N31] AQ rpc timeout: getter matches", hits); return; }
+    int was = *g;
+    *g = 72000;
+    avc_lg("[N31] AQ rpc timeout ms 72000, was", was);
+}
 __attribute__((constructor)) static void ng_orient_init(void) {
     RS(p_open, "open"); RS(p_write, "write");
     const char *(*gp)(void) = (const char *(*)(void))dlsym(RTLD_DEFAULT, "getprogname");
@@ -305,6 +354,7 @@ __attribute__((constructor)) static void ng_orient_init(void) {
     g_con = p_open("/dev/console", 1 /* O_WRONLY */, 0);
     /* mediaserverd (kernel 0038 inserts this library when n31_avc=1): AVPlayer decodes here,
      * so the avc1 decoder for the H.264 engine registers here (ng_avc.c) */
+    if (is_msd) msd_scale_rpc_timeout();
     if (is_msd) { extern int ng_avc_register(void (*)(const char *, long)); ng_avc_register(avc_lg); return; }
     RS(p_getClass, "objc_getClass"); RS(p_sel, "sel_registerName"); RS(p_msg, "objc_msgSend");
     RS(p_replace, "class_replaceMethod"); RS(p_free, "free"); RS(p_malloc, "malloc");
