@@ -1,0 +1,69 @@
+--- a/xnu/bsd/kern/kern_memorystatus.c	2026-12-18 05:27:01
++++ b/xnu/bsd/kern/kern_memorystatus.c	2026-12-18 05:27:01
+@@ -1998,8 +1998,13 @@
+  * (refaults are the thrash signal, as in Linux PSI / Android lmkd).
+  *
+  * Delivery follows xnu-3248: EVFILT_MEMORYSTATUS knotes get NOTE_MEMORYSTATUS_PRESSURE_*
+- * on every level change, and again every 5 s while the level is not NORMAL (Apple re-notifies
+- * too).  memorystatus_get_level (syscall 453) returns n31_mp_level_pct.
++ * on every level change, once per level as in xnu-3248 bsd/kern/vm_pressure.c (a task that
++ * task_has_been_notified() for the level is skipped).  Until 2026-12-18 this re-posted every
++ * 5 s while the level was not NORMAL: UIKit then sent applicationDidReceiveMemoryWarning to the
++ * foreground app every 5 s, which dropped its image caches and kept its main thread decoding
++ * asset-catalog images (Music ignored taps for 15+ minutes).  A knote that attaches while the
++ * level is not NORMAL gets the current level at once, as Apple notifies a task it has not yet
++ * notified on its next pass.  memorystatus_get_level (syscall 453) returns n31_mp_level_pct.
+  * Thresholds are first guesses, to be calibrated against the P0 baseline.
+  */
+ #include <sys/event.h>
+@@ -2015,7 +2020,6 @@
+ #define N31_MP_WARN_PI		50u	/* refaults per tick (100/s) */
+ #define N31_MP_CRIT_PI		150u	/* refaults per tick (300/s) */
+ #define N31_MP_CALM_TICKS	10u	/* 5 s below a level before stepping down */
+-#define N31_MP_REPOST_TICKS	10u	/* re-notify every 5 s while under pressure */
+ 
+ static struct klist n31_mp_klist;
+ static lck_mtx_t *n31_mp_lock;
+@@ -2521,6 +2525,9 @@
+ 	lck_mtx_lock(n31_mp_lock);
+ 	KNOTE_ATTACH(&n31_mp_klist, kn);
+ 	n31_mp_attaches++;
++	/* kevent_register calls filt_ms(kn, 0) after attach: a set kn_fflags fires it now. */
++	if (n31_mp_note != NOTE_MEMORYSTATUS_PRESSURE_NORMAL && (kn->kn_sfflags & n31_mp_note))
++		kn->kn_fflags = n31_mp_note;
+ 	lck_mtx_unlock(n31_mp_lock);
+ 	p = kn->kn_kq ? kn->kn_kq->kq_p : NULL;
+ 	if (n31_mp_attaches <= 60)
+@@ -2652,7 +2659,7 @@
+ n31_mp_thread(void *param __unused, wait_result_t wr __unused)
+ {
+ 	struct n31_mp_zstats z;
+-	uint32_t last_pi = 0, calm = 0, since_post = 0, hot_crit = 0, hot_warn = 0;
++	uint32_t last_pi = 0, calm = 0, hot_crit = 0, hot_warn = 0;
+ 	uint32_t ticks = 0;
+ 	boolean_t first = TRUE;
+ 
+@@ -2709,9 +2716,7 @@
+ 			calm = 0;
+ 		}
+ 
+-		since_post++;
+-		if (want == n31_mp_note &&
+-		    (want == NOTE_MEMORYSTATUS_PRESSURE_NORMAL || since_post < N31_MP_REPOST_TICKS))
++		if (want == n31_mp_note)
+ 			continue;
+ 
+ 		lck_mtx_lock(n31_mp_lock);
+@@ -2719,11 +2724,9 @@
+ 			n++;
+ 		KNOTE(&n31_mp_klist, want);
+ 		lck_mtx_unlock(n31_mp_lock);
+-		if (want != n31_mp_note)
+-			printf("[N31-MP] level %s -> %s used=%u%% stored=%u slabs=%u refault/s=%u knotes=%u\n",
++		printf("[N31-MP] level %s -> %s used=%u%% stored=%u slabs=%u refault/s=%u knotes=%u\n",
+ 			    n31_mp_name(n31_mp_note), n31_mp_name(want), used, z.stored, z.slabs, pi * 2u, n);
+ 		n31_mp_note = want;
+-		since_post = 0;
+ 	}
+ }
+ #endif /* BOARD_CONFIG_S5L8740_N31 */
